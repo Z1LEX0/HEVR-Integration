@@ -957,7 +957,8 @@ namespace
         ReleaseHudIconCache();
     }
 
-    std::vector<std::wstring> HudVpkPaths()
+    // The VPKs of `names` (relative to bms.exe) that exist.
+    std::vector<std::wstring> ExistingVpks(std::initializer_list<const wchar_t*> names)
     {
         wchar_t exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -965,13 +966,6 @@ namespace
         const size_t slash = dir.find_last_of(L"\\/");
         if (slash != std::wstring::npos)
             dir.resize(slash);
-        const wchar_t* names[] = {
-            L"\\bms\\bms_textures_dir.vpk",
-            L"\\bms\\bms_misc_dir.vpk",
-            L"\\bms\\bms_materials_dir.vpk",
-            L"\\bms_textures_dir.vpk",
-            L"\\bms_misc_dir.vpk"
-        };
         std::vector<std::wstring> out;
         for (const wchar_t* n : names)
         {
@@ -982,27 +976,22 @@ namespace
         return out;
     }
 
+    std::vector<std::wstring> HudVpkPaths()
+    {
+        return ExistingVpks({
+            L"\\bms\\bms_textures_dir.vpk",
+            L"\\bms\\bms_misc_dir.vpk",
+            L"\\bms\\bms_materials_dir.vpk",
+            L"\\bms_textures_dir.vpk",
+            L"\\bms_misc_dir.vpk" });
+    }
+
     std::vector<std::wstring> BlueShiftHudVpkPaths()
     {
-        wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring dir(exe);
-        const size_t slash = dir.find_last_of(L"\\/");
-        if (slash != std::wstring::npos)
-            dir.resize(slash);
-        const wchar_t* names[] = {
+        return ExistingVpks({
             L"\\bshift\\bshift_materials_dir.vpk",
             L"\\bshift\\bshift_misc_dir.vpk",
-            L"\\bshift_materials_dir.vpk"
-        };
-        std::vector<std::wstring> out;
-        for (const wchar_t* n : names)
-        {
-            std::wstring p = dir + n;
-            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
-                out.push_back(std::move(p));
-        }
-        return out;
+            L"\\bshift_materials_dir.vpk" });
     }
 
     bool ExtractHudVtfByName(const std::vector<std::wstring>& vpks, const char* name,
@@ -1143,6 +1132,11 @@ namespace
             "hud_health_overlay.vtf",
             "hud_hev_overlay.vtf",
             "damage_drown.vtf",
+            "damage_burn.vtf",
+            "damage_shock.vtf",
+            "damage_poison.vtf",
+            "damage_radiation.vtf",
+            "damage_paralyze.vtf",
             "ammo_357.vtf",
             "ammo_buckshot.vtf",
             "ammo_bolt.vtf",
@@ -1221,7 +1215,7 @@ namespace
         char name[64]{};
         IDirect3DTexture9* tex = nullptr;
     };
-    constexpr int kHudIconCacheMax = 32;
+    constexpr int kHudIconCacheMax = 48;
     HudIconEntry g_HudIconCache[kHudIconCacheMax]{};
     int g_HudIconCount = 0;
     IDirect3DDevice9* g_HudIconDevice = nullptr;
@@ -1473,12 +1467,13 @@ void VR::MarkLog(const char* why, const char* verdict)
     static int s_mark;
     ++s_mark;
     if (verdict)
-    {
         Game::logMsg("========== LOG MARK #%d %s (%s) ==========", s_mark, verdict, why);
-        LogThrowVerdict(verdict);
-    }
     else
         Game::logMsg("========== LOG MARK #%d (%s) ==========", s_mark, why);
+    // Where the player was: a mark is about whatever happened there, found again from this line.
+    Vector at{};
+    if (m_Game && m_Game->LocalPlayerAbsOrigin(at))
+        Game::logMsg("LOG MARK #%d: player at (%.0f,%.0f,%.0f), view yaw %.0f", s_mark, at.x, at.y, at.z, m_HmdAngAbs.y);
     L4D2VR_RequestOpenXrHelperDebugMark(static_cast<uint32_t>(s_mark));   // helper log gets the same mark
     char text[32];
     if (verdict)
@@ -1532,6 +1527,18 @@ void VR::EnterEmptyHands(const char* why)
     }
     m_EmptyHands = true;
     Game::logMsg("%s: hands", why);
+}
+
+bool VR::IsThrowableEntity(int entityIndex)
+{
+    if (!m_Game || entityIndex <= 0)
+        return false;
+    Game::InventoryWeapon inv[kMaxMenuSlots]{};
+    const int n = m_Game->CollectInventoryWeapons(inv, kMaxMenuSlots);
+    for (int i = 0; i < n; ++i)
+        if (inv[i].entityIndex == entityIndex)
+            return KindIsThrowable(KindFromNames(inv[i].modelName, inv[i].networkName));
+    return false;
 }
 
 void VR::QueueWeaponSelect(int entityIndex)
@@ -1926,16 +1933,17 @@ void VR::UpdateWeaponMenu(bool stickClickHeld, float deltaMs)
         if (hitCircle && hover != prevHover && hover >= 0 && hover < m_WeaponMenuCount)
         {
             const WeaponMenuSlot& slot = m_WeaponMenuSlots[hover];
-            // A weapon with no ammo at all (red): the game refuses the switch
-            // and keeps the old weapon, which then came back out of the
-            // holster as if the wheel picked a random gun (user 2026-12-10,
-            // empty Glock). Don't select it; a "nope" pulse instead. With any
-            // ammo picked up it is no longer dry and selects as normal.
+            // A gun with no ammo at all stays red but can be drawn (user
+            // 2026-12-16). Empty throwables are skipped with a "nope" pulse, and
+            // so are empty guns where the game refuses the switch
+            // (CanDrawEmptyGuns): the old weapon would come back out of the
+            // holster as if the wheel picked a random gun (2026-12-10).
             // An empty satchel is still the detonator for the charges out
             // (user 2026-12-02: after the last throw it could not be taken
             // back); the game itself switches away if there is nothing to set off.
             const bool skipDry = slot.dry && slot.entityIndex > 0
-                && !slot.emptyHand && slot.kind != KindSatchel;
+                && !slot.emptyHand && slot.kind != KindSatchel
+                && (slot.throwable || !Hooks::CanDrawEmptyGuns());
             if (skipDry)
             {
                 StartDenyHaptic();
@@ -2355,30 +2363,10 @@ void VR::DrawWeaponMenu(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
         return;
     ApplyWeaponMenuWorldPose();
     EnsureWeaponIcons(device);
-    const float pixelAspect = (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : m_Aspect;
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : (bmvr::UseGbMatchViewLock() && m_Aspect > 0.1f) ? m_Aspect : pixelAspect;
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * kPi / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
         return;
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
-
-    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) -> bool {
-        const Vector delta = world - eyeOrig;
-        const float z = delta.Dot(fwd);
-        if (z < 0.5f)
-            return false;
-        rhw = 1.f / z;
-        const float x = delta.Dot(right);
-        const float y = delta.Dot(up);
-        const float ndcX = (x * rhw) / tanHalf * ocSx + ocOx;
-        const float ndcY = ((y * rhw) * aspect) / tanHalf * ocSy + ocOy;
-        sx = (ndcX * 0.5f + 0.5f) * static_cast<float>(w);
-        sy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(h);
-        return true;
-    };
+    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) { return ep.Project(world, sx, sy, rhw); };
 
     auto drawTexturedQuad = [&](IDirect3DTexture9* tex, const Vector& center,
         float halfW, float halfH, D3DCOLOR tint, bool mirrorU = false) {
@@ -2395,14 +2383,7 @@ void VR::DrawWeaponMenu(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
         if (!project(tl, x0, y0, r0) || !project(tr, x1, y1, r1)
             || !project(bl, x2, y2, r2) || !project(br, x3, y3, r3))
             return;
-        device->SetTexture(0, tex);
-        device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-        device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-        device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        VR::BindOverlayTexture(device, tex);
         MenuVertTex tv[4] = {
             { x0, y0, 0.f, r0, tint, mirrorU ? 1.f : 0.f, 0.f },
             { x1, y1, 0.f, r1, tint, mirrorU ? 0.f : 1.f, 0.f },
@@ -2453,10 +2434,7 @@ void VR::DrawWeaponMenu(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
     {
         const bool fresh = s_tick == ~0u || m_PresentTick - s_tick > 3;   // not drawn last frames: just opened
         s_tick = m_PresentTick;
-        LARGE_INTEGER f{}, c{};
-        QueryPerformanceFrequency(&f);
-        QueryPerformanceCounter(&c);
-        const float t = f.QuadPart ? static_cast<float>(std::fmod(static_cast<double>(c.QuadPart) / f.QuadPart, 600.0)) : 0.f;
+        const float t = OverlaySeconds();
         float dt = t - s_t;
         if (dt < 0.f || dt > 0.1f)
             dt = 0.011f;
@@ -2582,7 +2560,7 @@ void VR::DrawWeaponMenu(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
         const float hot[4] = { blue ? 0.72f : 1.f, blue ? 0.92f : 0.88f, blue ? 1.f : 0.50f, 1.f };
         const float dryCol[4] = { 1.f, 0.20f, 0.14f, 1.f };
         const float shape[4] = { kHexApothemR, kCursorRadiusHu / kRadiusHu, 0.f, 0.f };
-        const float proj[4] = { ocSx / tanHalf, ocSy * aspect / tanHalf, ocOx, ocOy };
+        const float proj[4] = { ep.sx / ep.tanHalf, ep.sy * ep.aspect / ep.tanHalf, ep.ox, ep.oy };
 
         IDirect3DVertexShader9* oldVs = nullptr;
         IDirect3DPixelShader9* oldPs = nullptr;

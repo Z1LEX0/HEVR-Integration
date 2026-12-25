@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-# interactables_audit.py: offline audit of every ladder, valve and lever the
-# VR hands can grab, in every map of Black Mesa and the installed addons.
+# interactables_audit.py: offline audit of every ladder, valve, lever, dial
+# knob, door, button, vent, charger and rail tram lever the VR hands can use, in every map of Black Mesa and the installed addons.
+# Also every sun and moon (kept round by the mod), with a spot to see it from.
 #
 #   python3 -I tools/interactables_audit.py [--game-root DIR] [--workshop DIR]
 #                                          [--json OUT.json] [--maps REGEX]
@@ -40,18 +41,38 @@ def load_tables():
     val = open(os.path.join(SRC, 'vr_valves.cpp')).read()
     wheels = re.findall(r'\{ "([\w.]+\.mdl)", [-\d.f]+, [-\d.f]+, [-\d.f]+, [-\d.f]+ \}', val)
     levers = {}
-    for n, x, y, z, stick in re.findall(r'\{ "([\w.]+\.mdl)", ([-\d.f]+), ([-\d.f]+), ([-\d.f]+), (true|false) \}', val):
+    for n, x, y, z, stick in re.findall(r'\{ "([\w.]+\.mdl)", ([-\d.f]+), ([-\d.f]+), ([-\d.f]+), (true|false), [^}]*\}', val):
         levers[n] = (float(x.rstrip('f')), float(y.rstrip('f')), float(z.rstrip('f')), stick == 'true')
     if not rungs or not wheels or not levers:
         sys.exit('could not read the model tables from src/ (format changed?)')
     return rungs, wheels, levers
+
+def load_hand_tables():
+    """Door, dial knob and drawn-button tables: (doors {(file, push bar hardware): row}, knobs, buttons)."""
+    val = open(os.path.join(SRC, 'vr_valves.cpp')).read()
+    doors = {}
+    body = val[val.index('kDoorModels[] = {'):]
+    body = re.sub(r'//[^\n]*', '', body[:body.index('\n    };')])
+    for name, tune, rest in re.findall(r'\{ "([\w.]+\.mdl)", "[^"]+", "([\w.]+\.mdl)",([^}]*)\}', body):
+        flags = re.findall(r'true|false', rest)
+        doors.setdefault(name.lower(), {})['pull' if 'pull' in tune else 'bar' if flags[:1] == ['true'] else 'knob' if 'locked' in tune else 'lever'] = tune
+    knobs = re.findall(r'\{ "([\w.]+\.mdl)", [-\d.f]+, [-\d.f]+, [-\d.f]+, [-\d.f]+, true', val)
+    btn = re.sub(r'//[^\n]*', '', open(os.path.join(SRC, 'vr_button_models.h')).read())
+    buttons = {}
+    for name, mn, mx, rest in re.findall(r'\{ "([\w.]+\.mdl)", \{([^}]*)\}, \{([^}]*)\}([^}]*)\}', btn):
+        f = lambda t: tuple(float(x.strip().rstrip('f')) for x in t.split(','))
+        buttons[name.lower()] = (f(mn), f(mx), rest.strip(' ,').startswith('true'))
+    if not doors or not knobs or not buttons:
+        sys.exit('could not read the door / knob / button tables from src/ (format changed?)')
+    return doors, knobs, buttons
+HAND = None   # load_hand_tables(), set in main
 
 # Valve-class entities that only drive scripted props (flying Xen creatures,
 # the bm_c4a1c1 teleporter crystals the console buttons turn by script).
 RIG = re.compile(r'harrier|manta|boid|teleporter_focus')
 
 # Lever kinds the mod keeps on the game's Use for now (ReadLever).
-LEVER_OFF = {'panel_leverhandle001a.mdl': 'substation breaker: on Use until the mirrored bar line is fixed'}
+LEVER_OFF = {}
 LEVER_DEV = {True: 'Xen stick lever: physical only with the developer row PhysicalXenLevers'}
 
 # ---------------------------------------------------------------- VPK / BSP reading
@@ -157,6 +178,7 @@ def axes(a):
 def add(a, b, s=1.0): return tuple(a[i] + b[i] * s for i in range(3))
 def sub(a, b): return tuple(a[i] - b[i] for i in range(3))
 def dot(a, b): return sum(a[i] * b[i] for i in range(3))
+def cross(a, b): return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 def length(a): return math.sqrt(dot(a, a))
 
 def ent_angles(e):
@@ -202,13 +224,36 @@ def find_maps(game_root, workshop, only):
 # that spot alone (geometry: gaps, distances, unknown shapes). Group keys
 # are stable strings; labels say what one test shows.
 GROUPS = {}
-def group(key, label):
+HOW = {}   # group key -> (what to try, which panel rows tune it)
+def group(key, label, how='', tune=''):
     GROUPS.setdefault(key, label)
+    if how or tune:
+        HOW.setdefault(key, (how, tune))
     return key
+
+BUTTON_NAME = {   # what the player sees, per vr_button_models.h model
+    'soda_machine_button.mdl': 'Vending machine buttons', 'shutterswitch01.mdl': 'Shutter wall switch',
+    'c1a4_powerconsole_button.mdl': 'Red emergency stop on a console', 'lift_button.mdl': 'Lift call post',
+    'microwave01.mdl': 'Microwave controls', 'desk_console2_wgh.mdl': 'Big red button on a desk console',
+    'wgh_firebutton.mdl': 'Fire box with a glass pane', 'hev_controlpanel.mdl': 'HEV suit cabinet knob',
+    'desk_console3.mdl': 'Emergency stop on a desk console', 'bs_desk_console1.mdl': 'Blue Shift desk console button',
+    'oar_launch_console.mdl': 'Rocket launch button', 'pu_gargkill_console_v2.mdl': 'Static discharge button (Gargantua)',
+    'qe_auxconsole.mdl': 'Laser fire console button', 'qe_dissection_control.mdl': 'Surgery machine button',
+    'qe_teslaconsole.mdl': 'Tesla discharge button', 'st_drain_bottomconsole.mdl': 'Hatch release button (storm drain)',
+    'bs_xen_survey_modbox_door_button.mdl': 'Xen survey box door button', 'fnahc_button.mdl': 'Hazard Course door button',
+}
+TUNE_LEVER = 'Hold it, then DEBUG > LEVER GRIP TUNING. Saved per handle model.'
+TUNE_VALVE = 'Hold it, then DEBUG > VALVE GRIP TUNING. Shared by all wheels and knobs.'
+LEVER_HOW = {
+    'panel_leverhandle001a.mdl': 'Grab the crossbar and pull it all the way over. Then let go halfway: it should spring back.',
+    'prison_throwswitchlever001.mdl': 'Grab the upper part of the stick and throw it. Then let go early once.',
+    'c1a2c_fridgelever_lever.mdl': 'Grab the red bar near its end and swing it down.',
+    'turntable_crank.mdl': 'Grab the knob on top and turn the crank a quarter turn.',
+}
 
 # Table entries measured offline but not tried in a headset yet: their spots
 # stay "check" (one group per model). Drop a name here once it is tested.
-UNTESTED_MODELS = {'bs_pipe_valvewheel_big.mdl', 'metal_pipe_001b_valve_handle.mdl', 'gasworks_64_ladder_top.mdl'}
+UNTESTED_MODELS = {'bs_pipe_valvewheel_big.mdl', 'metal_pipe_001b_valve_handle.mdl', 'gasworks_64_ladder_top.mdl'} | set(LEVER_HOW)
 
 # Preferred representatives (already being worked on / easy to reach).
 PREFERRED = {
@@ -216,6 +261,11 @@ PREFERRED = {
     'bm:bm_c1a2a:ladder:ceiling_hatch_ladder',
     'bm:bm_c1a2c:ladder:ladder_elevatorshaft',
     'bm:bm_c1a2c:valve:mrb_crank',
+    'bm:bm_c4a1a1:knob:P1_button',
+    'bm:bm_c1a4a:tram lever:c1a4a_tram_prop',
+    'bm:bm_c1a2c:lever:lever_rotate',
+    'bm:bm_c2a2c:sun or moon:moon', 'bm:bm_c1a3c:sun or moon:sun', 'bm:bm_c2a5a:sun or moon:sun',
+    'bm:bm_c4a1c:sun or moon:sun', 'bm:bm_c4a2a:sun or moon:sun', 'bm:bm_c4a3a1:sun or moon:sun',
 }
 
 PARENT_KIND = {'func_door': 'slide', 'func_movelinear': 'slide', 'func_door_rotating': 'swing', 'func_rotating': 'swing',
@@ -230,6 +280,7 @@ class Map:
     def __init__(self, game, name, b, tables):
         self.game, self.name = game, name
         self.rung_tab, self.wheels, self.lever_tab = tables
+        self.bsp = b
         self.ents = list(entities(b))
         self.props = list(staticprops(b))
         self.brushes = brush_models(b)
@@ -278,7 +329,7 @@ class Map:
             if not ps:
                 break
             x = ps[0]
-            if x.get('classname') != 'func_door_rotating' or pn not in self.spawn_open:
+            if x.get('classname') != 'func_door_rotating' or (pn not in self.spawn_open and x.get('spawnpos') != '1'):
                 continue
             sf = int(x.get('spawnflags', '0') or 0)
             dist = float(x.get('distance', '90') or 90) * (-1 if sf & 2 else 1)
@@ -310,7 +361,7 @@ class Map:
         ps = self.by_name.get(pn, [])
         return ps[0].get('classname', '?') if ps else None
 
-    def item(self, kind, e, pos, tier, reasons, info):
+    def item(self, kind, e, pos, tier, reasons, info, gated=False, stand=None, title=None):
         """reasons: list of (text, group key or None)."""
         name = e.get('targetname', '') or ''
         # Ids keep the compiled position: tracker marks are keyed by id.
@@ -321,9 +372,9 @@ class Map:
         groups = sorted({g for _, g in reasons if g}) if tier == 'check' else []
         self.items.append({
             'id': '%s:%s:%s:%s' % (self.game, self.name, kind, key),
-            'game': self.game, 'map': self.name, 'kind': kind, 'name': name or '(unnamed)',
+            'game': self.game, 'map': self.name, 'kind': kind, 'name': name or title or '(unnamed)',
             'hammerid': e.get('hammerid', ''), 'pos': [round(v) for v in pos],
-            'setpos': 'setpos %d %d %d' % (round(pos[0]), round(pos[1]), round(pos[2])),
+            'setpos': 'setpos %d %d %d' % tuple(round(v) for v in (stand or pos)), 'gated': bool(gated),
             'tier': tier, 'reasons': [t for t, _ in reasons], 'info': info,
             'groups': groups, 'solo': tier == 'check' and any(g is None for _, g in reasons),
         })
@@ -478,6 +529,8 @@ class Map:
             sf = int(e.get('spawnflags', '0') or 0)
             if not sf & 1024:
                 continue   # not usable by the player: the mod never lists it
+            if self.lever_kid(e):
+                continue   # a lever to the player: levers()
             reasons, info = [], []
             pos = self.centre(e)
             kids = self.children.get((e.get('targetname') or '#').lower(), [])
@@ -532,8 +585,222 @@ class Map:
                 info.append('long turn (%g deg)' % dist)
             self.item('valve', e, pos, 'check' if reasons else 'ok', reasons, info)
 
+    def kids(self, e):
+        return [k for k in self.children.get((e.get('targetname') or '#').lower(), []) if k.get('model', '').lower().endswith('.mdl')]
+
+    def lever_kid(self, e):
+        for k in self.kids(e):
+            if k['model'].lower().split('/')[-1] in self.lever_tab:
+                return k
+        return None
+
+    def new_lever(self, km, e):
+        """Reasons for a handle model not tried in a headset yet."""
+        if km not in UNTESTED_MODELS:
+            return []
+        key, label = 'lever:new-model:' + km, 'Levers with the %s handle' % km
+        ps = self.by_name.get(e.get('parentname', '').lower(), [])
+        if km.startswith('panel_') and ps and ps[0].get('spawnpos') == '1':
+            side = -1 if int(ps[0].get('spawnflags', '0') or 0) & 2 else 1
+            key += ':%d' % side
+            label = 'Substation breakers on the wall turned %+d deg (the two walls are turned opposite ways: the hand must sit the same on both)' % (side * float(ps[0].get('distance', '0') or 0))
+        return [('handle %s: new, not tried in a headset yet' % km, group(key, label, LEVER_HOW[km], TUNE_LEVER))]
+
+    # Lever handles on a func_rot_button (RotWheel drive) or a momentary_rot_button (valve drive).
+    def button_levers(self):
+        for e in self.ents:
+            c = e.get('classname')
+            if c not in ('func_rot_button', 'momentary_rot_button'):
+                continue
+            k = self.lever_kid(e)
+            if not k:
+                continue
+            km = k['model'].lower().split('/')[-1]
+            sf = int(e.get('spawnflags', '0') or 0)
+            x, y, z, stick = self.lever_tab[km]
+            f, l, u = axes(ent_angles(k))
+            grip = add(add(add(vec(k.get('origin')), f, x), l, y), u, z)
+            info = ['handle %s on a %s, throw %g deg' % (km, c, float(e.get('distance', '90') or 90))]
+            if not sf & 1024:
+                self.item('lever', e, grip, 'ignore', [('decoration: the map gives the player no Use on it', None)], info)
+                continue
+            if km == 'jumpplatform_lever.mdl':
+                self.item('lever', e, grip, 'use', [(LEVER_DEV[True], None)], info)
+                continue
+            if sf & 2048:
+                info.append('starts locked (a script unlocks it)')
+            reasons = self.new_lever(km, e)
+            self.item('lever', e, grip, 'check' if reasons else 'ok', reasons, info, sf & 2048)
+
+    # ---- dial knobs (kWheelModels knob on a func_rot_button)
+    def knobs(self):
+        for e in self.ents:
+            if e.get('classname') != 'func_rot_button' or not int(e.get('spawnflags', '0') or 0) & 1024:
+                continue
+            k = [k for k in self.kids(e) if k['model'].lower().split('/')[-1] in HAND[1]]
+            if not k or abs(float(e.get('distance', '90') or 90)) < 30:
+                continue
+            sf = int(e.get('spawnflags', '0') or 0)
+            info = ['turns %g deg' % float(e.get('distance', '90') or 90)] + (['starts locked (a script unlocks it)'] if sf & 2048 else [])
+            self.item('knob', e, vec(e.get('origin')), 'check', [('small round knob, turned by the wrist',
+                group('knob', 'Dial knobs that open doors (Xen camp airlocks, Blast Pit power / fuel / entry)',
+                      'Grip the knob, thumb on one side and fingers on the other, and turn your wrist a quarter turn. The other way should do nothing.', TUNE_VALVE))],
+                info, sf & 2048)
+
+    # ---- doors (DoorEligible)
+    DOOR_KIND = {
+        'lever': ('Doors with a lever handle', 'Grab the handle, press it down and swing the door. Try a slow pull, a quick push, both sides and letting go halfway.'),
+        'bar': ('Fire exit doors with a push bar', 'Push the bar with a flat hand or the gun and keep pushing. On double doors try each half. The other side is bare: Use.'),
+        'pull': ('Blue Shift doors with a push paddle and a pull handle', 'One side: push the paddle. Other side: grab the upright handle and pull.'),
+        'knob': ('Locked metal doors with a flat knob', 'Grab the knob: a locked one should rattle once. Once the map unlocks it, it opens by the knob.'),
+    }
+    def doors(self):
+        for e in self.ents:
+            if e.get('classname') != 'prop_door_rotating':
+                continue
+            km = e.get('model', '').lower().split('/')[-1]
+            hw, sf = e.get('hardware', '1'), int(e.get('spawnflags', '0') or 0)
+            o = vec(e.get('origin'))
+            rows = HAND[0].get(km)
+            info = ['model %s, hardware %s' % (km, hw)]
+            if not rows:
+                self.item('door', e, o, 'use', [('door model %s not in kDoorModels: Use only' % km, None)], info)
+                continue
+            kind = 'pull' if hw == '2' and 'pull' in rows else next(k for k in ('lever', 'bar', 'knob', 'pull') if k in rows)
+            f, l, u = axes(ent_angles(e))
+            along = l if not km.startswith('oc_door') else tuple(-v for v in f) if '_l' in km else f
+            out = f if not km.startswith('oc_door') else l
+            mid = add(o, along, 24)
+            floor = o[2] if km.startswith('oc_door') else o[2] - 52
+            spot = add(mid, out, 44)
+            stand = (spot[0], spot[1], floor + 2)
+            if sf & 32768:
+                self.item('door', e, mid, 'ignore', [('the map ignores Use on this door (opened by script)', None)], info, stand=stand)
+                continue
+            if kind == 'lever' and hw != '1':
+                self.item('door', e, mid, 'use', [('hardware %s: no lever handle on it' % hw, None)], info, stand=stand)
+                continue
+            if sf & 2048:
+                info.append('starts locked')
+            if e.get('slavename'):
+                info.append('double door with "%s"' % e['slavename'])
+            label, how = self.DOOR_KIND[kind]
+            tune = rows[kind]
+            self.item('door', e, mid, 'check', [('door by hand: ' + label[0].lower() + label[1:],
+                group('door:' + tune, '%s (tuned as %s)' % (label, tune), how, '' if kind == 'bar' else TUNE_LEVER))], info, sf & 2048, stand, 'Door')
+
+    # ---- buttons (PhysicalButtonServerTick)
+    def buttons(self):
+        props = [(n.split('/')[-1], o, a) for n, o, a in self.props]
+        props += [(e['model'].lower().replace('\\', '/').split('/')[-1], vec(e.get('origin')), ent_angles(e)) for e in self.ents
+                  if e.get('classname', '').startswith('prop_dynamic') and e.get('model', '').lower().endswith('.mdl')]
+        wheels = [o for n, o, a in props if n in self.wheels]
+        drawn = [(n, o, a) for n, o, a in props if n in HAND[2]]
+        usable = [e for e in self.ents if e.get('classname') in ('func_button', 'func_rot_button')
+                  and int(e.get('spawnflags', '0') or 0) & 1024 and self.brush(e)]
+        taken = set()   # buttons that work a lever (LeverButtons)
+        for d in self.ents:
+            bb = self.brush(d) if d.get('classname') == 'func_door_rotating' else None
+            if not bb or max(max(abs(v) for v in bb[0]), max(abs(v) for v in bb[1])) >= 40 or not self.children.get((d.get('targetname') or '#').lower()):
+                continue
+            o = vec(d.get('origin'))
+            near = sorted((length(sub(self.centre(b), o)), i) for i, b in enumerate(usable))
+            if near and near[0][0] < 72:
+                taken.add(near[0][1])
+        # Static lever handles (DummyLever, kDummyLeverHu): held by the handle, never move, no finger press.
+        for n, po, pa in [(n.split('/')[-1], o, a) for n, o, a in self.props]:
+            if n not in self.lever_tab or n == 'jumpplatform_lever.mdl':
+                continue
+            x, y, z, stick = self.lever_tab[n]
+            f, l, u = axes(pa)
+            grip = add(add(add(po, f, x), l, y), u, z)
+            near = sorted((length(sub(self.centre(b), grip)), i) for i, b in enumerate(usable)
+                          if i not in taken and not any('lever' in k['model'].lower() for k in self.kids(b)))
+            if near and near[0][0] < 14:
+                taken.add(near[0][1])
+                e = usable[near[0][1]]
+                self.item('lever', e, grip, 'check', [('handle %s is only drawn (static prop): held, never moves, a pull gives the locked sound and a buzz' % n,
+                    group('lever:dummy:' + n, 'Dummy levers (%s, only drawn)' % n,
+                        'Grab the handle: the hand must sit as on the lever that works. Pull: it stays put, with a locked sound and a buzz.', TUNE_LEVER))],
+                    ['starts locked'] if int(e.get('spawnflags', '0') or 0) & 2048 else [])
+        def dist(bb, p):   # local frame box
+            return math.sqrt(sum(max(bb[0][i] - p[i], p[i] - bb[1][i], 0) ** 2 for i in range(3)))
+        for i, e in enumerate(usable):
+            kid = [k['model'].lower().split('/')[-1] for k in self.kids(e)]
+            if i in taken or any('lever' in k or k in HAND[1] for k in kid):
+                continue
+            bb, o, (f, l, u) = self.brush(e), vec(e.get('origin')), axes(ent_angles(e))
+            loc = lambda p: (dot(sub(p, o), f), dot(sub(p, o), l), dot(sub(p, o), u))
+            if any(dist(bb, loc(w)) < 16 for w in wheels):
+                continue
+            sf = int(e.get('spawnflags', '0') or 0)
+            big = max(bb[1][k] - bb[0][k] for k in range(3)) > 32
+            info = ['starts locked'] if sf & 2048 else []
+            hits = {}
+            for n, po, pa in drawn:
+                mn, mx, slam = HAND[2][n]
+                if not big and not slam:
+                    continue
+                pf, pl, pu = axes(pa)
+                c = add(add(add(po, pf, (mn[0] + mx[0]) / 2), pl, (mn[1] + mx[1]) / 2), pu, (mn[2] + mx[2]) / 2)
+                if dist(bb, loc(po)) <= 4 or (slam and dist(bb, loc(c)) <= 4):
+                    hits.setdefault(n, []).append(c)
+            for n, cs in hits.items():
+                if len(cs) > 1:
+                    info.append('%d of them in this one Use box' % len(cs))
+                if n == 'wgh_firebutton.mdl':
+                    self.item('fire box', e, cs[0], 'check', [('fire box: glass, then the red button',
+                        group('button:' + n, BUTTON_NAME.get(n, n), 'Smash the glass with your hand or gun, wait a second, then slam the red button. Try it once after loading a save.', 'Slam speed: the "Big button: slam speed" row.'))], info, sf & 2048, title=BUTTON_NAME.get(n))
+                elif HAND[2][n][2]:
+                    self.item('big button', e, cs[0], 'check', [('big button drawn as %s: slammed with a flat hand' % n,
+                        group('button:' + n, BUTTON_NAME.get(n, n), 'Slam the button itself with a flat hand. A slow touch should do nothing.', 'Too hard or too easy: the "Big button: slam speed" row.'))], info, sf & 2048, title=BUTTON_NAME.get(n))
+                else:
+                    self.item('finger button', e, cs[0], 'check', [('drawn button %s in a large Use box: pressed with the finger' % n,
+                        group('button:' + n, BUTTON_NAME.get(n, n), 'Point and press the drawn button with your fingertip.'))], info, sf & 2048, title=BUTTON_NAME.get(n))
+            if not hits and big:
+                self.item('finger button', e, self.centre(e), 'use', [('large Use box with no known drawn button in it: Use only', None)], info)
+            elif not hits:
+                self.item('finger button', e, self.centre(e), 'ok', [], info + ['small button, pressed with the fingertip (headset OK 2026-12-20)'], sf & 2048)
+
+    # ---- breakable vents (ReadVent; a prop's health comes from its model, not the map)
+    def vents(self):
+        for e in self.ents:
+            c, m = e.get('classname', ''), e.get('model', '').lower().split('/')[-1]
+            prop = c.startswith('prop_physics')
+            if not prop and c != 'func_breakable':
+                continue
+            n = m if prop else e.get('targetname', '').lower()
+            if not ('vent' in n or 'grate' in n) or re.search(r'_piece|chunk|gib', n):
+                continue
+            how = 'Punch it with a flat hand, or hit it with the gun you hold. A slow touch should do nothing.'
+            if prop:
+                g = group('vent:prop', 'Vent covers (models)', how)
+            else:
+                g = group('vent:brush', 'Vent grates built into the map', how)
+            self.item('vent', e, self.centre(e), 'check', [('breakable vent, smashed by hand', g)], [m] if prop else [], title='Vent cover' if prop else 'Vent grate')
+
+    # ---- wall chargers
+    def chargers(self):
+        for e in self.ents:
+            c = e.get('classname')
+            if c in ('item_healthcharger', 'item_suitcharger'):
+                n = 'Health' if 'health' in c else 'HEV'
+                self.item('charger', e, vec(e.get('origin')), 'check', [('wall charger, worked by the palm',
+                    group('charger:' + n.lower(), n + ' wall chargers', 'Rest a flat hand on it: it charges with ticks in that hand, and stops when you take the hand off.'))], [], title=n + ' charger')
+
+    # ---- the orange rail trams' speed lever (vr_tram.cpp)
+    def trams(self):
+        for e in self.ents:
+            if e.get('classname') == 'prop_train_awesome':
+                f, l, u = axes(ent_angles(e))
+                grip = add(add(add(vec(e.get('origin')), f, 8.64), l, -69.87), u, 72.6)
+                self.item('tram lever', e, grip, 'check', [('orange rail tram, speed lever by hand',
+                    group('tram', 'Orange rail trams: the T bar that sets the speed',
+                          'Grab the bar with either hand. Push for forward, pull for reverse, middle to stop. Let go: it keeps driving. Look at how the glove sits on the bar.', TUNE_LEVER))], [])
+
     # ---- levers (PhysicalValveServerTick + ReadLever)
     def levers(self):
+        self.button_levers()
         buttons = [(e, self.centre(e)) for e in self.ents if e.get('classname') == 'func_button'
                    and int(e.get('spawnflags', '0') or 0) & 1024]
         for d in self.ents:
@@ -565,8 +832,8 @@ class Map:
                 self.item('lever', d, o, 'use', [('handle model %s not in kLeverModels: Use only' % km, None)], [])
                 continue
             x, y, z, stick = self.lever_tab[km]
-            reasons, info = [], []
-            off = LEVER_OFF.get(km) or (LEVER_DEV[True] if stick else None)
+            reasons, info = self.new_lever(km, d), []
+            off = LEVER_OFF.get(km) or (LEVER_DEV[True] if km == 'jumpplatform_lever.mdl' else None)
             dist = float(d.get('distance', '90') or 90)
             if abs(dist) < 3 or abs(dist) > 270:
                 reasons.append(('throw of %g deg: outside 3..270, the hands skip it' % dist, None))
@@ -587,9 +854,11 @@ class Map:
                 if int(best.get('spawnflags', '0') or 0) & 2048:
                     info.append('button starts locked (a script unlocks it)')
                 near = [b for b, c in buttons if b is not best and length(sub(c, o)) < 72]
-                if near:
+                if near and km == 'panel_leverhandle001a.mdl':
+                    info.append('%d more buttons near; the right one fired headless (2026-12-22)' % len(near))
+                elif near:
                     reasons.append(('%d more buttons within 72 u: the nearest one is taken, may be the wrong one' % len(near), None))
-            if d.get('parentname'):
+            if d.get('parentname') and not km.startswith('panel_'):
                 pc = self.parent_class(d) or 'missing parent'
                 reasons.append(('pivot parented to "%s" (%s): it moves' % (d['parentname'], pc),
                                 group('lever:moving:' + pc, 'Lever pivots on a moving part (%s)' % pc)))
@@ -602,13 +871,189 @@ class Map:
             else:
                 self.item('lever', d, grip, 'check' if reasons else 'ok', reasons, info)
 
+    # ---- suns and moons (panel "Round suns and moons": vr_godrays.cpp, hooks.cpp)
+    def suns(self):
+        by = {}
+        for e in self.ents:
+            c = e.get('classname', '')
+            if c == 'newLight_Dir' and e.get('enablegodrays') == '1':
+                by.setdefault('light', e)
+            elif c == 'env_lensflare' and e.get('flaretype') == '1':
+                by.setdefault('flare', e)
+            elif c == 'env_sun':
+                by.setdefault('glow', e)
+            elif c == 'info_particle_system' and e.get('effect_name', '').lower() == 'oar_nightsky_moon':
+                by.setdefault('moon', e)
+        light, flare, glow, moon = (by.get(k) for k in ('light', 'flare', 'glow', 'moon'))
+        disc = light is not None and float(light.get('diskradius', '0') or 0) > 0
+        if not (moon or flare or disc or glow):
+            return
+        # The way to the sun: against the light's / flare's own angles.
+        src = flare or (light if light and (disc or moon) and any(ent_angles(light)) else None) or glow or light or moon
+        a = ent_angles(src)
+        pitch = float(glow.get('pitch') or a[0]) if src is glow else a[0]
+        up = abs((pitch + 180) % 360 - 180)   # mappers mix signs; no sun shines from below
+        yaw = math.radians((a[1] + 180) % 360)
+        el = math.radians(up)
+        d = (math.cos(el) * math.cos(yaw), math.cos(el) * math.sin(yaw), math.sin(el))
+        name = 'moon' if moon else 'sun'
+        parts = [t for t, on in (('moon sprite', moon), ('god ray disc, radius %s' % (light or {}).get('diskradius'), disc),
+                                 ('sun flare layers', flare), ('glow sprite (env_sun)', glow)) if on]
+        xen = flare is not None and re.match(r'(bm_c4|bm_c5|bs_c4|as_c6)', self.name)
+        if moon:
+            key, label = 'sky:moon', 'Moon at the rocket launch'
+        elif xen and self.name.startswith('bm_c4a2'):
+            key, label = 'sky:gonarch', 'Xen sun, Gonarch maps'
+        elif xen and self.name.startswith(('bm_c4a3', 'bm_c5')):
+            key, label = 'sky:interloper', 'Xen sun, Interloper maps'
+        elif xen:
+            key, label = 'sky:xen', 'Xen sun, first Xen maps'
+        elif flare or not disc:
+            key, label = 'sky:addon', 'Surface sun with a flare or a glow sprite, addons'
+        elif up < 30:
+            key, label = 'sky:low', 'Surface sun low over the horizon'
+        else:
+            key, label = 'sky:high', 'Surface sun high in the sky'
+        spot, clear = SKY_SPOTS.get(self.name), True
+        if not spot:
+            spot, clear = SkyView(self).best(d)
+        info = ['drawn as: ' + ', '.join(parts), 'look %.0f deg up' % up]
+        if not clear:
+            info.append('no spot with a clear view found: fly up with noclip')
+        eye = add(spot, (0, 0, 64))
+        self.item('sun or moon', dict(src, targetname=name), eye, 'check', [('%s, kept round by the mod' % name,
+                  group(key, label, 'Look at it, then turn and tilt your head until it is near the edge of the view. It must stay round and level.',
+                        'DEBUG > GOD RAYS (developer rows) > Round suns and moons. Off = as in the flat game, to compare.'))], info, stand=spot)
+        self.items[-1]['look'] = [round(v) for v in add(eye, d, 20000.0)]
+
+# Standing spots with the sun in view, seen in a headless run.
+SKY_SPOTS = {'bm_c2a2c': (-370, -1582, 58), 'bm_c4a2a': (-296, 1830, 3163), 'bm_c4a3a1': (-7680, 0, -94)}
+
+class SkyView:
+    """Floor spots of a map (nodes, items, starts) from which a direction ends
+    in the sky. World brushes and displacements only: props are not looked at."""
+    def __init__(self, m):
+        up = lambda i, f: list(struct.iter_unpack(f, lump(m.bsp, i)))
+        self.ents = m.ents
+        self.planes, self.nodes, self.leaves = up(1, '<4fi'), up(5, '<3i6h2H2h'), up(10, '<ihH6h4Hhh')
+        self.leafbrushes = [x[0] for x in up(17, '<H')]
+        self.brushes, self.sides = up(18, '<3i'), up(19, '<Hhhh')
+        self.texflags = [x[0] for x in up(6, '<64xi4x')]
+        verts, edges, surf = up(3, '<3f'), up(12, '<2H'), up(13, '<i')
+        faces, dv = up(7, '<HBBihhhh40x'), up(33, '<5f')
+        self.disps = []
+        for x in up(26, '<3f6iH138x'):
+            start, first, power, face = x[:3], x[3], x[5], faces[x[9]]
+            c = [verts[edges[s][0] if s >= 0 else edges[-s][1]] for (s,) in surf[face[3]:face[3] + 4]]
+            k = min(range(4), key=lambda i: length(sub(c[i], start)))
+            c, n, g = c[k:] + c[:k], 2 ** power, []
+            for i in range(n + 1):
+                l, r = add(c[0], sub(c[1], c[0]), i / n), add(c[3], sub(c[2], c[3]), i / n)
+                for j in range(n + 1):
+                    v = dv[first + i * (n + 1) + j]
+                    g.append(add(add(l, sub(r, l), j / n), v[:3], v[3]))
+            mid = tuple((min(p[i] for p in g) + max(p[i] for p in g)) / 2 for i in range(3))
+            self.disps.append((mid, max(length(sub(p, mid)) for p in g), n, g))
+
+    def clip(self, brush, o, d):
+        """Entry distance of a ray into a solid brush and the side it hits."""
+        first, num, contents = self.brushes[brush]
+        if not contents & 1:
+            return None
+        t0, t1, hit = 0.0, 1e9, None
+        for s in self.sides[first:first + num]:
+            p = self.planes[s[0]]
+            dist, dn = dot(p, o) - p[3], dot(p, d)
+            if abs(dn) < 1e-9:
+                if dist > 0:
+                    return None
+            elif dn < 0:
+                if -dist / dn > t0:
+                    t0, hit = -dist / dn, s
+            else:
+                t1 = min(t1, -dist / dn)
+            if t0 > t1:
+                return None
+        return t0, hit
+
+    def sky(self, o, d):
+        stack, tested, best = [(0, 0.0, 60000.0)], set(), (1e9, None)
+        while stack:
+            n, a, b = stack.pop()
+            if a > best[0]:
+                continue
+            if n < 0:
+                leaf = self.leaves[-1 - n]
+                for x in self.leafbrushes[leaf[11]:leaf[11] + leaf[12]]:
+                    if x not in tested:
+                        tested.add(x)
+                        h = self.clip(x, o, d)
+                        if h and h[0] < best[0]:
+                            best = h
+                continue
+            nd = self.nodes[n]
+            p = self.planes[nd[0]]
+            dist, dn = dot(p, o) - p[3], dot(p, d)
+            da, db = dist + dn * a, dist + dn * b
+            near, far = (nd[1], nd[2]) if da >= 0 else (nd[2], nd[1])
+            if da * db < 0:
+                t = -dist / dn
+                stack += [(far, t, b), (near, a, t)]
+            else:
+                stack.append((near, a, b))
+        side = best[1]
+        if not side or side[1] < 0 or not self.texflags[side[1]] & 6:   # SURF_SKY | SURF_SKY2D
+            return False
+        for mid, rad, n, g in self.disps:
+            m = sub(mid, o)
+            t = dot(m, d)
+            if t < -rad or dot(m, m) - t * t > rad * rad:
+                continue
+            for i in range(n):
+                for j in range(n):
+                    q = i * (n + 1) + j
+                    for A, B, C in ((g[q], g[q + 1], g[q + n + 2]), (g[q], g[q + n + 2], g[q + n + 1])):
+                        e1, e2, s = sub(B, A), sub(C, A), sub(o, A)
+                        h = cross(d, e2)
+                        det = dot(e1, h)
+                        if abs(det) < 1e-9:
+                            continue
+                        u, w = dot(s, h) / det, cross(s, e1)
+                        v = dot(d, w) / det
+                        if u >= 0 and v >= 0 and u + v <= 1 and 0 < dot(e2, w) / det < best[0]:
+                            return False
+        return True
+
+    def best(self, d):
+        """(floor position, sun in view): the widest open sky around the sun wins."""
+        at = lambda want: [vec(e.get('origin')) for e in self.ents if want(e.get('classname', ''))]
+        spots = at(lambda c: c in ('info_player_start', 'info_node') or c.startswith(('item_', 'weapon_'))) \
+            or at(lambda c: c in ('env_cubemap', 'info_landmark')) or [(0.0, 0.0, 0.0)]
+        flat = math.hypot(d[0], d[1]) or 1.0
+        l = (-d[1] / flat, d[0] / flat, 0.0)
+        u = cross(d, l)
+        rays = [d]
+        for x, y in ((.05, 0), (-.05, 0), (0, .05), (0, -.05), (.25, 0), (-.25, 0), (0, .25), (.25, .25), (-.25, .25)):
+            r = add(add(d, l, x), u, y)
+            rays.append(tuple(v / length(r) for v in r))
+        top = (0, spots[0])
+        for p in spots[::max(1, len(spots) // 150)]:
+            o, n = add(p, (0, 0, 64)), 0
+            if self.sky(o, d):
+                n = 1 + sum(self.sky(o, r) for r in rays[1:])
+            if n > top[0]:
+                top = (n, p)
+            if n == len(rays):
+                break
+        return add(top[1], (0, 0, 2)), top[0] > 0
+
 # ---------------------------------------------------------------- main
 GAME_ORDER = ['bm', 'bs', 'hc']
 
 def pick_reps(items):
     """One representative per group: a preferred spot, else one whose only
     check reason is this group, campaign maps first."""
-    order = lambda it: (GAME_ORDER.index(it['game']) if it['game'] in GAME_ORDER else 9, it['map'], it['name'])
+    order = lambda it: (it['gated'] or '_c0a0' in it['map'], GAME_ORDER.index(it['game']) if it['game'] in GAME_ORDER else 9, it['map'], it['name'])
     out = {}
     for key, label in GROUPS.items():
         members = sorted([it for it in items if key in it['groups']], key=order)
@@ -617,7 +1062,8 @@ def pick_reps(items):
         pure = [it for it in members if it['groups'] == [key] and not it['solo']]
         pref = [it for it in members if it['id'] in PREFERRED]
         rep = (pref or pure or members)[0]
-        out[key] = {'label': label, 'rep': rep['id'], 'members': [it['id'] for it in members]}
+        how, tune = HOW.get(key, ('', ''))
+        out[key] = {'label': label, 'how': how, 'tune': tune, 'rep': rep['id'], 'members': [it['id'] for it in members]}
     return out
 
 def main():
@@ -629,13 +1075,15 @@ def main():
     ap.add_argument('--maps', help='only maps matching this regex')
     ap.add_argument('--all', action='store_true', help='print ok items too')
     a = ap.parse_args()
+    global HAND
     tables = load_tables()
+    HAND = load_hand_tables()
     maps = find_maps(a.game_root, a.workshop, a.maps)
     items, errors = [], []
     for game, name, load in maps:
         try:
             m = Map(game, name, load(), tables)
-            m.ladders(); m.valves(); m.levers()
+            m.ladders(); m.valves(); m.levers(); m.knobs(); m.doors(); m.buttons(); m.vents(); m.chargers(); m.trams(); m.suns()
             items += m.items
         except Exception as ex:   # one broken map must not stop the audit
             errors.append('%s/%s: %s' % (game, name, ex))

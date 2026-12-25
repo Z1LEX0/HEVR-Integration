@@ -313,7 +313,7 @@ bool VR::CrowbarClawWorld(Vector& base, Vector& tip) const
     return true;
 }
 
-void VR::NoteDrawnPalm(const Vector& local, const Vector& wristLocal, const Vector& knuckleLocal)
+void VR::NoteDrawnPalm(const Vector& local, const Vector* joints)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
     // While the wall check holds or turns the drawn hand, the bones are no
@@ -326,31 +326,60 @@ void VR::NoteDrawnPalm(const Vector& local, const Vector& wristLocal, const Vect
     if (local.Length() > 12.f)
         return;
     m_DrawnPalmLocal = local;
-    m_DrawnWristLocal = wristLocal;
-    m_DrawnKnuckleLocal = knuckleLocal;
+    std::copy(joints, joints + std::size(m_DrawnHandJoints), std::begin(m_DrawnHandJoints));
     m_DrawnPalmMs = GetTickCount();
 }
 
-bool VR::AddHandPart(const Vector& cf, const Vector& cr, const Vector& cu, WeaponSweepShape& shape) const
+bool VR::DrawnHandJoints(const Vector& cf, const Vector& cr, const Vector& cu, Vector* out) const
 {
-    Vector w{}, k{};
-    {
-        std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
-        if (m_DrawnPalmMs == 0 || GetTickCount() - m_DrawnPalmMs > 1000)
-            return false;
-        w = m_DrawnWristLocal;
-        k = m_DrawnKnuckleLocal;
-    }
-    const float len = (k - w).Length();
-    if (!(len > 1.f && len < 12.f) || shape.n >= WeaponSweepShape::kMax)
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    if (m_DrawnPalmMs == 0 || GetTickCount() - m_DrawnPalmMs > 1000)
         return false;
-    // Black Mesa's hand mesh (v_crowbar / v_glock / v_shotgun / v_mp5 /
-    // v_357 at idle): ~10 long x 5 x 5.5 with the cuff, wrist to middle
-    // knuckle ~4.5 -> a box half of half that length covers the fist.
-    shape.a[shape.n] = cf * w.x + cr * w.y + cu * w.z;
-    shape.b[shape.n] = cf * k.x + cr * k.y + cu * k.z;
-    shape.half[shape.n] = std::clamp(len * 0.5f, 1.f, 3.f);
-    ++shape.n;
+    for (const Vector& j : m_DrawnHandJoints)
+        *out++ = cf * j.x + cr * j.y + cu * j.z;
+    return true;
+}
+
+// The hand on the weapon, as parts along its bones (user 2026-12-22: one thick
+// box from the wrist to the knuckles). Joints: wrist, then thumb, index,
+// middle, ring, pinky, three each. A closed hand: the bones of the palm's two
+// sides, the three rows of knuckles across the fingers, the index finger on
+// its own (it lies on the trigger) and the thumb. Radii as HandShapeFromJoints.
+bool VR::AddHandPart(const Vector& cf, const Vector& cr, const Vector& cu, WeaponSweepShape& shape, bool fist) const
+{
+    Vector j[16];
+    if (!DrawnHandJoints(cf, cr, cu, j))
+        return false;
+    const float len = (j[7] - j[0]).Length();
+    if (!(len > 1.f && len < 12.f))
+        return false;
+    for (const Vector& p : j)
+        if (!((p - j[0]).Length() < 3.f * len))
+            return false;
+    if (fist)   // guns: one box around it
+    {
+        if (shape.n >= WeaponSweepShape::kMax)
+            return false;
+        shape.a[shape.n] = j[0];
+        shape.b[shape.n] = j[7];
+        shape.half[shape.n++] = std::clamp(len * 0.5f, 1.f, 3.f);
+        return true;
+    }
+    Vector tip = j[6] - j[5];
+    VectorNormalize(tip);
+    const struct { Vector a, b; float r; } parts[] = {
+        { j[0], j[4], 0.17f }, { j[0], j[13], 0.17f },                          // palm
+        { j[4], j[13], 0.13f }, { j[8], j[14], 0.11f }, { j[9], j[15], 0.10f }, // knuckles
+        { j[4], j[5], 0.10f }, { j[5], j[6] + tip * (0.15f * len), 0.09f },     // index
+        { j[1], j[3], 0.14f },                                                  // thumb
+    };
+    for (const auto& p : parts)
+        if (shape.n < WeaponSweepShape::kMax)
+        {
+            shape.a[shape.n] = p.a;
+            shape.b[shape.n] = p.b;
+            shape.half[shape.n++] = p.r * len;
+        }
     return true;
 }
 
@@ -372,6 +401,12 @@ void VR::NoteDrawnCrowbarBar(const Vector& startLocal, const Vector& tipLocal, c
     m_DrawnCrowbarTipLocal = tipLocal;
     m_DrawnCrowbarButtLocal = buttLocal;
     m_DrawnCrowbarMs = GetTickCount();
+}
+
+void VR::NoteDrawnCrowbarBone(const Vector (&bone)[4])
+{
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    std::copy(std::begin(bone), std::end(bone), std::begin(m_DrawnCrowbarBone));
 }
 
 bool VR::DrawPhysicalCrowbar(void* modelRender, const ModelRenderInfo_t& vmInfo)
@@ -815,7 +850,6 @@ namespace
     };
     ThrowDiag g_LastThrowDiag;
     int g_ThrowSeq;                  // throws estimated this session
-    double g_LastThrowT;             // ThrowNowSec() of the last estimate
 }
 
 // Called with m_ControllerMutex held, once per controller update.
@@ -1291,7 +1325,6 @@ bool VR::TryGetThrowVelocity(Vector& out, bool atRelease)
     }
     g_LastThrowDiag = diag;
     ++g_ThrowSeq;
-    g_LastThrowT = now;
     out = world;
     return true;
 }
@@ -1299,9 +1332,9 @@ bool VR::TryGetThrowVelocity(Vector& out, bool atRelease)
 void VR::LogLastThrow() const
 {
     const ThrowDiag& d = g_LastThrowDiag;
-    Game::logMsg("VR frag throw detail: hand avg %.0f u/s (fastest step %.0f, %d steps), up %.0f deg, "
+    Game::logMsg("VR frag throw detail #%d: %.0f u/s before the cap, hand avg %.0f u/s (fastest step %.0f, %d steps), up %.0f deg, "
         "peak %+.0f ms vs release, thrown %.0f ms after release%s, scale %.2f",
-        d.avg, d.peakStep, d.steps, d.elevDeg, d.peakVsRelease * 1000.0,
+        g_ThrowSeq, d.uncapped, d.avg, d.peakStep, d.steps, d.elevDeg, d.peakVsRelease * 1000.0,
         d.releaseAge >= 0.0 ? d.releaseAge * 1000.0 : -1.0,
         d.capped ? " (capped)" : "", bmvr::g_ThrowScale);
     Game::logMsg("VR frag throw estimates: used %s | stroke %.0f u/s up %.0f deg (%.0f units over %.0f ms, "
@@ -1314,17 +1347,4 @@ void VR::LogLastThrow() const
         "(estimate window -150..+30 ms) | bins -600..+165 ms u/s: %s",
         g_ThrowSeq, d.holdSec >= 0.0 ? d.holdSec * 1000.0 : -1.0, d.swingPeak, d.swingPeakVsRelease * 1000.0,
         d.releaseAge >= 0.0 ? "release" : "throw (no release seen)", d.profileText);
-}
-
-void VR::LogThrowVerdict(const char* verdict) const
-{
-    if (g_ThrowSeq <= 0)
-    {
-        Game::logMsg("VERDICT %s: no hand throw yet this session", verdict);
-        return;
-    }
-    const ThrowDiag& d = g_LastThrowDiag;
-    Game::logMsg("VERDICT %s: hand throw #%d, %.1f s ago: %.0f u/s (%s), up %.0f deg, swing peak %.0f u/s at %+.0f ms",
-        verdict, g_ThrowSeq, ThrowNowSec() - g_LastThrowT, d.uncapped, d.fitMode, d.elevDeg,
-        d.swingPeak, d.swingPeakVsRelease * 1000.0);
 }

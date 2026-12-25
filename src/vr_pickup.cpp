@@ -1,4 +1,4 @@
-// Picking items up by pointing (developer row "Point to pick up items", off by default; user
+// Picking items up by pointing (player row "Point to pick up items", off by default, asked by the setup wizard; user
 // 2026-12-13, after HL2VR's hand item pickup, items only): a hand that can
 // press Use (the off hand; the gun hand with empty hands) points at an ammo
 // box, health kit, battery, grenade or weapon lying in reach; that item glows
@@ -313,9 +313,10 @@ void VR::UpdatePickupTargets(const Vector& body)
         }
         else if (cur.active)
         {
-            // Fades out where it was (the draw), for a moment.
+            // Items fade out where they were (the draw), for a moment; props
+            // go at once (no fade, user 2026-12-18).
             cur.active = false;
-            cur.offMs = now;
+            cur.offMs = cur.carry ? 0 : now;
         }
     }
     static int s_last[2] = { -1, -1 };
@@ -447,7 +448,7 @@ void VR::PickupServerTick(void* player)
 bool VR::ServerUseCaps(void* serverEnt, int& caps)
 {
     caps = 0;
-    if (!serverEnt)
+    if (!serverEnt || !BMVR_OFFSET_OK(kServerEntity_ObjectCapsVtOff))
         return false;
     using Fn = int(__thiscall*)(void*);
     bool ok = false;

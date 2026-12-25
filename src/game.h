@@ -95,12 +95,24 @@ public:
     const char* PumpHalfSound(bool forward);
     void ScanWristHudNetVars();
     bool ReadWristHudValues(int& health, int& armor, int& clip, int& reserve, int& secondary, int& air);
+    // Hazards the player was hurt by in the last few seconds, as the flat HUD's damage
+    // icons (CHudDamageType): HazardBit flags, 0 = none. Fed by the game's TakeDamage user
+    // message (our own hook next to the game's, installed on first use).
+    enum HazardBit : int
+    {
+        kHazardBurn = 1 << 0, kHazardFreeze = 1 << 1, kHazardShock = 1 << 2, kHazardPoison = 1 << 3,
+        kHazardRadiation = 1 << 4,
+        kHazardCount = 5
+    };
+    int RecentHazardMask();
     // False only when m_bWearingSuit resolved and reads 0 (pre-HEV intro).
     bool LocalPlayerHasSuit();
     // Local player m_hViewEntity is set (a point_viewcontrol camera has the
     // view; death, view punch and shakes never set it). False when it cannot
     // be read (offset not found, no player).
     bool ReadLocalPlayerViewEntitySet(bool& set);
+    // Its handle, 0 when none is set.
+    bool ReadLocalPlayerViewEntity(unsigned int& handle);
     // True only when m_bZooming resolved and reads 1 (crossbow scope).
     bool LocalPlayerZooming();
     // -1 if the netvar is missing/retired, otherwise 0 or 1.
@@ -175,6 +187,11 @@ public:
     // allowRaise: one round more is allowed (a chambered round the mod took
     // out of the count for the game's reload, given back on top).
     bool SetServerActiveWeaponClip(int expectClip, int newClip, bool allowRaise = false);
+    // Single player: rounds above `keep` in the clip of a gun that was put away
+    // go back to the player's reserve, on the server, and both entities are sent
+    // to the client. weaponHandle: the gun's client handle. Returns the rounds
+    // moved (0 = nothing to move or not possible); reserve = the count after it.
+    int ReturnClipToReserve(uint32_t weaponHandle, int keep, int maxClip, int& reserve);
     // The server's own clip of the active weapon (-1 = not available). A clip
     // the mod wrote there is not sent to the client copy until the game
     // changes it itself (no network state change is flagged).
@@ -182,6 +199,9 @@ public:
     // Server CBaseEntity of an entity index (single player: the server is in
     // this process), via VEngineServer021 PEntityOfEntIndex; nullptr if none.
     void* ServerEntityByIndex(int index);
+    // Mark a server entity fully changed (edict FL_EDICT_CHANGED | FL_FULL_EDICT_CHANGED), so fields
+    // written directly (no NetworkStateChanged) are sent to the client. False if it has no edict.
+    bool MarkServerEntityChanged(int index);
     // Server CBaseEntity of the local player's active weapon (nullptr if none).
     // The one lookup behind every server clip / attack-time access.
     void* ServerActiveWeapon();

@@ -53,11 +53,12 @@ A macOS version lives here: https://github.com/armax9/black-mesa-vr-macos
   load, screenshot into the Steam library, recenter; default: left shoulder quick save, left hip ammo, forehead flashlight).
 - **Crowbar swinging** that hits where you swing (HL2VR style); the claw can pull props.
 - **Weapons collide with world (beta):** guns lower or stop at walls, railings, pipes, floors and props, the crowbar stops instead of swinging through, and the hand buzzes on contact. One toggle, on by default.
-- **HL2VR-style weapon wheel** with a hologram look; it skips guns that have no ammo at all. Tilt, animations and an
-  optional VR settings gear: General > Weapon menu.
+- **HL2VR-style weapon wheel** with a hologram look; guns with no ammo at all show red and can still be drawn. Tilt,
+  animations and an optional VR settings gear: General > Weapon menu.
 - **Grenades thrown at the speed of your hand.**
-- **Crossbow scope built for VR:** bring the crossbow to your face with both hands to zoom; the zoomed view follows the
-  crossbow, with smoothing for hand tremor.
+- **Crossbow scope you look through:** bring the scope up to your eye and its lens shows a magnified view (about
+  2.5-3x) with a crosshair on the bolt's line, shaped like the curved glass; aim is smoothed a little while you look
+  through it. Alt-fire still zooms.
 - **Mounted guns** (50 cal, TOW) you steer with your hands.
 - **Ladders that work in VR:** push the stick roughly towards a ladder to get on, also while swimming; no need to
   face it exactly as the game normally wants. With **Physical ladders** (General tab, on by default) you climb hand
@@ -69,7 +70,7 @@ A macOS version lives here: https://github.com/armax9/black-mesa-vr-macos
   over hand. Other levers (breakers, freezer doors, Xen's
   stick levers) still work with the Use button for now.
 - **Small buttons by finger (beta, on by default):** point at a keypad, door or elevator button and push it; your index
-  finger points by itself when you get close (same section, **Physical small buttons**). Big buttons use the Use button.
+  finger points by itself when you get close (same section, **Physical buttons**). Big buttons use the Use button.
 - **Health and HEV chargers by hand:** rest your palm on one to charge.
 - **Physical carrying:** a prop stays in your hand the way you grabbed it and turns with your hand; swing and open your
   grip to throw it with your hand's speed; heavy props leave slower. Grab it with your free hand to pass it over.
@@ -149,7 +150,9 @@ A macOS version lives here: https://github.com/armax9/black-mesa-vr-macos
 
 - **Debug:** diagnostics, logs and debug captures for bug reports.
 
-Most changes apply right away. Settings you changed show in amber (the screenshots show a player's own setup). The panel only saves those into `VR\config.txt`, so improved
+Most changes apply right away. Settings you changed show in amber (the screenshots show a player's own setup):
+**hold the trigger on the setting's name** for about a second to put that one back to its default, or use Reset tab for
+the whole tab. The panel only saves those into `VR\config.txt`, so improved
 defaults reach you with each update.
 
 ## Install
@@ -158,6 +161,8 @@ defaults reach you with each update.
 - **Black Mesa on Steam**, up to date on the default branch (no beta). On **Linux** use the **Proton** version
   of the game (Properties → Compatibility), not a native build.
 - A PC VR headset with an **OpenXR runtime**: SteamVR, Meta Link, Virtual Desktop (VDXR), WMR and others.
+- An AMD, NVIDIA or **Intel Arc** graphics card. Arc support is new: confirmed by a player on an Arc B580 (Windows,
+  Virtual Desktop).
 
 ### Steps
 1. **Quit Black Mesa.** A running game does not pick up the new files.
@@ -168,9 +173,11 @@ defaults reach you with each update.
    This puts `d3d9.dll` in all three places it has to be: the game folder, `bin\` and `bin\thirdparty\dxvk-windows-x86\`.
 4. **Steam → Black Mesa → Properties → Launch Options:**
    ```text
-   -heapsize 524288 -processheap -high -novid -windowed -enabledxvk
+   -high -novid -windowed -enabledxvk
    ```
-   `-enabledxvk` makes the game load the mod whatever renderer its video menu shows.
+   `-enabledxvk` makes the game load the mod whatever renderer its video menu shows. If your launch options still
+   have `-heapsize 524288 -processheap` from an earlier release, remove them: they only reserve memory the game
+   never uses, and the 32-bit game needs every bit of its address space in VR.
 
    The game's new menu works well in VR now, so `-oldgameui` is no longer needed. If you run into a problem in the
    game, we may ask you to check whether it also happens with `-oldgameui` added (the classic menu); `bmvr_log.txt`
@@ -235,9 +242,15 @@ of the mod zip. Put it next to `bms.exe`. It:
 - **Reflections (shimmer): Balanced** (default). **Subtle** if shiny floors still shimmer, **Full** for the game's
   original look.
 
-### In Black Mesa's video options
-- **Anti-aliasing: FXAA** (the mod tunes it for the headset).
-- Lower shadow and light quality first if you run short on frame rate; those cost more in VR than in flat play.
+### Black Mesa's own video options
+These decide a lot of your frame rate, and a game update or an addon can put them back to heavy levels without telling
+you. You can change them from inside VR: **VR settings, GRAPHICS tab, "Black Mesa video options"**.
+- Options that are too heavy for VR show in **red** with a warning sign and the level we recommend. **"Use recommended
+  settings"** fixes them in one click. It never raises an option you have set lower.
+- Recommended: sun shadows **Off**, dynamic lights **Medium**, dynamic shadows, their detail (memory) and softness
+  **Medium**, god rays **Low**, FXAA **On** (the mod tunes it for the headset). Lower is fine if you run short on frame rate.
+- Moving dynamic lights between Medium and High needs a game restart to take full effect.
+- One warning shows in the headset while something is too heavy. Turn it off with "Warn when too heavy".
 
 ### In `VR\config.txt` (not in the panel)
 A few settings can only be changed in this file, because they set up the eye images when the game starts.
@@ -263,10 +276,9 @@ text, one `Key=value` per line).
 - **Odd reflections in door glass and windows** look like Black Mesa's own bugs, not the mod's.
 - **Very heavy outdoor views can still drop below the headset's refresh rate:** the game draws every eye separately,
   and its render thread is the limit there.
-- **Small buttons and power switches are betas:** if you can't reach one, turn off Physical small buttons or Physical
+- **Small buttons and power switches are betas:** if you can't reach one, turn off Physical buttons or Physical
   levers (General > Valves, levers and buttons) and use the Use button. The small turn-style door buttons on Xen are
   pushed with a finger, not turned.
-- **Some valve wheels in Blast Pit** can't be turned by hand; press Use on them.
 - **Your hands disappear below the water surface** when you reach into water.
 - **Switching to an addon from the game's new menu (Blue Shift, Military, ...) restarts the game:** the game would
   restart its engine in place, which the mod cannot follow, so the mod closes the game and starts it again with the
@@ -276,8 +288,10 @@ text, one `Key=value` per line).
   (the tram ride) run slower than Black Mesa: that is the game's own rendering. `RenderScale.bshift` (above) helps.
 - The first launch after an update recompiles shaders: expect some hitches in the first minutes.
 
-**Reporting a bug:** attach `bmvr_log.txt` (next to `bms.exe`). For visual problems, **Debug → Capture debug frame**
-while the problem is visible helps a lot.
+**Reporting a bug:** [open an issue](https://github.com/Hochgeschwindigkeitsrennfahrer/black-mesa-vr/issues/new/choose)
+and pick the form that fits. Attach `bmvr_log.txt` (next to `bms.exe`) and
+`VR\openxr_helper64\openxr_helper64_from_game.log`. For visual problems, **Debug → Capture debug frame** while the
+problem is visible helps a lot.
 
 ## Credits
 

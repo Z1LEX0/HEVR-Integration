@@ -78,10 +78,40 @@ namespace bmvr
               Kind::Bool, 0.f, 1.f, &g_SprintToggle, nullptr },
             { "bmvr_scope_mono_zoom", "VR: A/B: zoomed crossbow renders both eyes from the head centre (same picture in both eyes)",
               Kind::Bool, 0.f, 1.f, &g_ScopeMonoZoom, nullptr },
+            { "bmvr_scope_pip", "VR: scope picture test: third world view from the gun (0 off, 1 lens near an eye, 2 whenever the lens is in view)",
+              Kind::Float, 0.f, 2.f, nullptr, &g_ScopePip },
+            { "bmvr_scope_pip_fov", "VR: scope picture test: horizontal FOV in degrees",
+              Kind::Float, 2.f, 60.f, nullptr, &g_ScopePipFov },
+            { "bmvr_scope_pip_every", "VR: scope picture test: new picture every Nth frame",
+              Kind::Float, 1.f, 4.f, nullptr, &g_ScopePipEvery },
+            { "bmvr_scope_pip_coarse", "VR: scope picture test: shading rate (0 full, 1 2x2, 2 4x4)",
+              Kind::Float, 0.f, 2.f, nullptr, &g_ScopePipCoarse },
+            { "bmvr_scope_pip_msaa", "VR: scope picture test: eye MSAA in the scope view too",
+              Kind::Bool, 0.f, 1.f, &g_ScopePipMsaa, nullptr },
+            { "bmvr_scope_pip_start_cm", "VR: scope picture test: mode 1 starts fading in with the lens this many cm from the nearest eye",
+              Kind::Float, 10.f, 100.f, nullptr, &g_ScopePipStartCm },
+            { "bmvr_scope_pip_fade_cm", "VR: scope picture test: mode 1 shows the full picture this many cm closer than the start",
+              Kind::Float, 2.f, 80.f, nullptr, &g_ScopePipFadeCm },
+            { "bmvr_scope_pip_lens", "VR: scope picture test: draw it on the crossbow's lens",
+              Kind::Bool, 0.f, 1.f, &g_ScopePipLens, nullptr },
+            { "bmvr_scope_pip_eyebox", "VR: scope picture test: darken for an eye off the scope's axis (1 real scope, 0 never)",
+              Kind::Float, 0.f, 1.f, nullptr, &g_ScopePipEyebox },
+            { "bmvr_scope_pip_bulge", "VR: scope picture test: picture squeezed toward the rim like through a curved lens (0 = none)",
+              Kind::Float, 0.f, 0.6f, nullptr, &g_ScopePipBulge },
+            { "bmvr_scope_pip_reticle", "VR: scope picture test: crosshair in the picture",
+              Kind::Bool, 0.f, 1.f, &g_ScopePipReticle, nullptr },
             { "bmvr_scope_follows_gun", "VR: zoomed crossbow view follows the gun's aim instead of the head",
               Kind::Bool, 0.f, 1.f, &g_ScopeFollowsGun, nullptr },
             { "bmvr_scope_gun_smooth", "VR: smoothing time in seconds for the gun-driven scope view (0 = raw aim)",
               Kind::Float, 0.f, 0.5f, nullptr, &g_ScopeGunSmoothSec },
+            { "bmvr_scope_motion_smoothing", "VR: crossbow's own motion smoothing (0 off, 1 while scoped, 2 crossbow in hand)",
+              Kind::Float, 0.f, 2.f, nullptr, &g_ScopeMotionSmoothing },
+            { "bmvr_scope_motion_smoothing_strength", "VR: crossbow motion smoothing strength (0 = light, 1 = strong)",
+              Kind::Float, 0.f, 1.f, nullptr, &g_ScopeMotionSmoothingStrength },
+            { "bmvr_virtual_stock", "VR: virtual stock, two hands on a long gun at the shoulder: 0 off, 1 light, 2 strong",
+              Kind::Float, 0.f, 2.f, nullptr, &g_VirtualStock },
+            { "bmvr_virtual_stock_xen", "VR: virtual stock for the tau / gluon too (needs bmvr_virtual_stock)",
+              Kind::Bool, 0.f, 1.f, &g_VirtualStockXen, nullptr },
             { "bmvr_scope_raise", "VR: two-handed crossbow raised to the face zooms in, lowered zooms out",
               Kind::Bool, 0.f, 1.f, &g_ScopeRaiseToZoom, nullptr },
             { "bmvr_scope_raise_dist", "VR: gun hand to headset distance in metres that counts as raised to the face (out at +0.10)",
@@ -162,6 +192,10 @@ namespace bmvr
               Kind::Bool, 0.f, 1.f, &g_DesktopMouseGuard, nullptr },
             { "bmvr_gun_hand_cuff_cap", "VR: cap the open wrist cuff of the gun's own hands (seen from the wrist side), any hand model",
               Kind::Bool, 0.f, 1.f, &g_GunHandCuffCap, nullptr },
+            { "bmvr_arm_clip", "VR: mods with their own arms (Blue Shift, Azure Sheep, Military): cut the arms cleanly behind the cuff when a gun model loads (0 = squash the forearm; restart to change)",
+              Kind::Bool, 0.f, 1.f, &g_ArmClip, nullptr },
+            { "bmvr_arm_clip_cuff", "VR: bmvr_arm_clip: how much sleeve stays behind the hand (units from where the sleeve starts; restart to change)",
+              Kind::Float, 0.2f, 8.f, nullptr, &g_ArmClipCuff },
             { "bmvr_gun_hand_stump", "VR: gun's own hands: forearm squashed along its axis to bmvr_gun_hand_cuff behind the wrist (0 = folded to a point)",
               Kind::Bool, 0.f, 1.f, &g_GunHandStump, nullptr },
             { "bmvr_gun_hand_stump_width", "VR: gun's own hands, cloth sleeves (Blue Shift, addons, scientist): stump width vs the forearm's (1 = full width, 0 = onto the forearm axis)",
@@ -231,6 +265,14 @@ namespace bmvr
               Kind::Float, 0.f, 12.f, nullptr, &g_GunWeightDroop },
             { "bmvr_gun_weight_lift", "VR: A/B: gun weight: one hand lifts the muzzle slower than it falls, a long gun dips when the support hand lets go",
               Kind::Bool, 0.f, 1.f, &g_GunWeightLift, nullptr },
+            { "bmvr_gun_weight_release_hold", "VR: A/B: gun weight: letting go of the support hand, the gun stays where two hands held it and eases onto the gun hand's aim",
+              Kind::Bool, 0.f, 1.f, &g_GunWeightReleaseHold, nullptr },
+            { "bmvr_dynamic_holster_long_swap", "VR: A/B: a short grip in a Dynamic grab zone draws its weapon; held there longer it puts the weapon you held there (empty hands)",
+              Kind::Bool, 0.f, 1.f, &g_DynamicHolsterLongSwap, nullptr },
+            { "bmvr_dynamic_holster_swap_sec", "VR: A/B: seconds the grip stays down in a Dynamic grab zone to swap the weapon into it",
+              Kind::Float, 0.3f, 3.f, nullptr, &g_DynamicHolsterSwapSec },
+            { "bmvr_gun_weight_release_sec", "VR: A/B: gun weight: seconds the gun takes to ease from the two-hand aim onto the gun hand's aim",
+              Kind::Float, 0.25f, 8.f, nullptr, &g_GunWeightReleaseSec },
             { "bmvr_recoil_return", "VR: A/B: gun weight: recoil return speed during and just after a burst (1 = full spring)",
               Kind::Float, 0.1f, 1.f, nullptr, &g_RecoilReturn },
             { "bmvr_left_handed", "VR: gun hand left: weapon model, grab zones and manual reloads mirrored (buttons: the Left-handed bind preset)",
@@ -279,8 +321,20 @@ namespace bmvr
               Kind::Bool, 0.f, 1.f, &g_PhysicalValves, nullptr },
             { "bmvr_physical_levers", "VR: grip a lever handle and pull it by hand (0 = Use button)",
               Kind::Bool, 0.f, 1.f, &g_PhysicalLevers, nullptr },
+            { "bmvr_physical_doors", "VR: grip a door handle, push it down and swing the door by hand (0 = Use button; single lever-handle doors only)",
+              Kind::Bool, 0.f, 1.f, &g_PhysicalDoors, nullptr },
+            { "bmvr_door_use_button", "VR: with physical doors, the Use button still opens them too (0 = hands only)",
+              Kind::Bool, 0.f, 1.f, &g_DoorUseButton, nullptr },
             { "bmvr_physical_small_buttons", "VR: an empty hand near a small push button points a finger; touching the button presses it (0 = Use button only; chargers stay palm-held)",
               Kind::Bool, 0.f, 1.f, &g_PhysicalSmallButtons, nullptr },
+            { "bmvr_physical_vents", "VR: a quick push with a flat hand or the held gun breaks a breakable vent cover / grate (0 = crowbar only)",
+              Kind::Bool, 0.f, 1.f, &g_PhysicalVents, nullptr },
+            { "bmvr_tram_hold_rider", "VR: rail trams keep you in place when they tip onto a slope (0 = the game's: slide to the rear railing)",
+              Kind::Bool, 0.f, 1.f, &g_TramHoldRider, nullptr },
+            { "bmvr_physical_mounted_guns", "VR: mounted guns are held by their handles with the grip buttons, a trigger fires (0 = triggers hold, alt-fire shoots)",
+              Kind::Bool, 0.f, 1.f, &g_PhysicalMountedGuns, nullptr },
+            { "bmvr_physical_tram_lever", "VR: with physical levers, the orange rail trams' speed lever is pushed and pulled by hand (0 = Use + stick only)",
+              Kind::Bool, 0.f, 1.f, &g_PhysicalTramLever, nullptr },
             { "bmvr_physical_xen_levers", "VR: with physical levers, Xen jump-platform levers are pulled by hand too (0 = Use button, game size)",
               Kind::Bool, 0.f, 1.f, &g_PhysicalXenLevers, nullptr },
             { "bmvr_valve_use_button", "VR: with physical valves, the Use button still turns valves and pulls levers (0 = hands only)",
@@ -303,6 +357,12 @@ namespace bmvr
               Kind::Float, 0.f, 2.f, nullptr, &g_VrSpreadPistolTwoHand },
             { "bmvr_aim_dot", "VR: aim marker as a red laser dot (0 = amber crosshair)",
               Kind::Bool, 0.f, 1.f, &g_VrCrosshairDot, nullptr },
+            { "bmvr_aim_dot_world", "VR: red dot drawn in the world as a glow sprite like the RPG dot (reflects in water, blooms; 0 = flat disc over the eye image)",
+              Kind::Bool, 0.f, 1.f, &g_VrAimDotWorld, nullptr },
+            { "bmvr_aim_dot_world_glow", "VR: world red dot halo strength (the RPG dot's glow around the point; 0 = no halo)",
+              Kind::Float, 0.f, 2.f, nullptr, &g_VrAimDotWorldGlow },
+            { "bmvr_aim_dot_world_glow_size", "VR: world red dot halo size as a share of the RPG dot's (8..16 u half size)",
+              Kind::Float, 0.05f, 1.f, nullptr, &g_VrAimDotWorldGlowSize },
             { "bmvr_skip_draw_anim", "VR: guns appear in the hand in their idle pose (no draw/holster/pickup animation)",
               Kind::Bool, 0.f, 1.f, &g_SkipDrawAnim, nullptr },
             { "bmvr_quick_draw_sec", "VR: after a weapon switch the gun can fire after this many seconds (the game's own draw wait is ~0.5 s; -1 = game default)",
@@ -373,7 +433,7 @@ namespace bmvr
               Kind::Bool, 0.f, 1.f, &g_GodRayRadialMask, nullptr },
             { "bmvr_godray_jitter", "VR: god ray blur starts each pixel's taps at a per-pixel offset (0 = stock: the taps show as stacked layers that swing with the head)",
               Kind::Bool, 0.f, 1.f, &g_GodRayJitter, nullptr },
-            { "bmvr_godray_disc_world", "VR: sun disc measured on a level plane facing the sun (0 = stock eye UV: the disc gets oval off-centre)",
+            { "bmvr_godray_disc_world", "VR: suns and moons stay round and level wherever you look: god ray sun disc, moon sprite, Xen sun flares (0 = stock: oval off-centre)",
               Kind::Bool, 0.f, 1.f, &g_GodRayDiscWorld, nullptr },
             { "bmvr_godray_fade_world", "VR: god ray glow + rays fade with the distance on a level plane facing the light (0 = stock: distance in eye UV)",
               Kind::Bool, 0.f, 1.f, &g_GodRayFadeWorld, nullptr },
@@ -502,7 +562,7 @@ namespace bmvr
         // Same representation tier1's InternalSetValue leaves behind.
         void WriteValue(VrCvar& c, float v)
         {
-            if (v < c.minVal)
+            if (!(v >= c.minVal))   // NaN too
                 v = c.minVal;
             if (v > c.maxVal)
                 v = c.maxVal;
@@ -687,7 +747,9 @@ namespace bmvr
             float v = ReadValue(c);
             if (v == c.lastSeen)
             {
-                const float flag = CurrentDefault(c);
+                float flag = CurrentDefault(c);
+                if (flag != flag && c.floatTarget)
+                    flag = *c.floatTarget = c.minVal;   // NaN never compares equal: it was mirrored and logged every frame
                 if (flag != v)
                 {
                     WriteValue(c, flag);
@@ -696,11 +758,14 @@ namespace bmvr
                 continue;
             }
             Game::logMsg("VR cvar %s: console value %g copied into the flag (was %g)", c.name, v, CurrentDefault(c));
-            c.lastSeen = v;
-            if (!(v >= c.minVal))
-                v = c.minVal;
-            if (!(v <= c.maxVal))
-                v = c.maxVal;
+            if (!(v >= c.minVal) || !(v <= c.maxVal))
+            {
+                // Out of range or NaN: the cvar gets the value in use, or it
+                // would differ from lastSeen again next frame (NaN).
+                v = v > c.maxVal ? c.maxVal : c.minVal;
+                WriteValue(c, v);
+            }
+            c.lastSeen = ReadValue(c);
             if (c.kind == Kind::Bool && c.boolTarget)
                 *c.boolTarget = v != 0.f;
             else if (c.floatTarget)

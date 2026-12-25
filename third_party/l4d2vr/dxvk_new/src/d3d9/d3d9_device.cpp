@@ -2282,6 +2282,7 @@ namespace dxvk {
     D3D9CommonTexture* dstTextureInfo = dst->GetCommonTexture();
     D3D9CommonTexture* srcTextureInfo = src->GetCommonTexture();
 
+
     if (unlikely(dstTextureInfo->Desc()->Pool != D3DPOOL_DEFAULT ||
                  srcTextureInfo->Desc()->Pool != D3DPOOL_DEFAULT))
       return D3DERR_INVALIDCALL;
@@ -2994,6 +2995,7 @@ namespace dxvk {
       return D3D_OK;
 
     D3D9DeviceLock lock = LockDevice();
+
 
     if (unlikely(m_bmvrDebtEye != nullptr))
       BmvrCopyDebtCheckClear(Flags);
@@ -4553,6 +4555,24 @@ namespace dxvk {
     return ptr;
   }
 
+  // The eye + inverse view-projection of the current draw (vr_godrays.h GodRayView).
+  bool D3D9DeviceEx::BmvrGodRayDrawView(int eye, float view[20]) {
+    float vp[16];
+    for (uint32_t r = 0; r < 4; r++)
+      std::memcpy(vp + r * 4, m_state.vsConsts->fConsts[8 + r].data, sizeof(float) * 4);
+    const bool ok = bmvr::GodRayView(vp, view);
+    if (!ok && !m_bmvrGrViewLogged) {
+      m_bmvrGrViewLogged = true;
+      bmvr::Log("God rays: no view in the draw's constants (eye %d), stock sun and mask", eye);
+    }
+    if (bmvr::g_GodRayLog >= 1.f) {
+      const float* e = m_state.psConsts->fConsts[51].data;
+      bmvr::Log("God rays trace: draw view ok %d eye %d at (%.2f %.2f %.2f), light/fog pass constants at (%.2f %.2f %.2f)",
+        int(ok), eye, view[0], view[1], view[2], e[0], e[1], e[2]);
+    }
+    return ok;
+  }
+
   bool D3D9DeviceEx::BmvrGodRayBegin(BmvrGodRaySaved& saved) {
     auto* vs = m_state.vertexShader.ptr();
     auto* ps = m_state.pixelShader.ptr();
@@ -4577,11 +4597,8 @@ namespace dxvk {
             eye, pc[10].data[0], pc[10].data[1], pc[10].data[2], pc[10].data[3], pc[11].data[3],
             pc[14].data[0], pc[14].data[1], pc[14].data[2], pc[14].data[3],
             pc[15].data[0], pc[15].data[1], pc[15].data[2], pc[15].data[3], pc[17].data[0]);
-        float m[16];
-        for (uint32_t r = 0; r < 4; r++)
-          std::memcpy(m + r * 4, pc[52 + r].data, sizeof(float) * 4);
-        float c[16];
-        if (bmvr::GodRaySunConstants(eye, pc[10].data, pc[51].data, m, c)) {
+        float view[20] = {}, c[20];
+        if (BmvrGodRayDrawView(eye, view) && bmvr::GodRaySunConstants(eye, pc[10].data, view, view + 4, c)) {
           if (ps->bmvrGrSunPs == nullptr) {
             IDirect3DPixelShader9* created = nullptr;
             if (FAILED(CreatePixelShader(reinterpret_cast<const DWORD*>(ps->bmvrGrSunCode.data()), &created)) || !created) {
@@ -4598,7 +4615,7 @@ namespace dxvk {
             saved.psSwapped = true;
             SetPixelShader(ps->bmvrGrSunPs.ptr());
             SetShaderConstants<DxsoProgramTypes::PixelShader, D3D9ConstantType::Float>(
-              bmvr::kGodRaySunConstReg, c, 4);
+              bmvr::kGodRaySunConstReg, c, 5);
             any = true;
           }
         }
@@ -4664,11 +4681,10 @@ namespace dxvk {
     }
     if (!bmvr::g_GodRayRadialMask || m_bmvrGrMaskPsFailed)
       return false;
-    const auto& pc = m_state.psConsts->fConsts;
-    float m[16];
-    for (uint32_t r = 0; r < 4; r++)
-      std::memcpy(m + r * 4, pc[52 + r].data, sizeof(float) * 4);
-    float c[12] = {};
+    // c104-c106 ours, c107-c111 the draw's view.
+    float c[32] = {};
+    if (!BmvrGodRayDrawView(eye, c + 12))
+      return false;
     if (bmvr::g_GodRayLog >= 1.f)
       bmvr::Log("God rays trace: mask state zenable %u zfunc %u zwrite %u vp minz %.4f maxz %.4f clipping %u",
         unsigned(m_state.renderStates[D3DRS_ZENABLE]), unsigned(m_state.renderStates[D3DRS_ZFUNC]),
@@ -4677,7 +4693,7 @@ namespace dxvk {
     // c106.xy = 1 / target size for the replacement PS (pixel -> NDC).
     c[8] = m_state.viewport.Width ? 1.f / float(m_state.viewport.Width) : 0.f;
     c[9] = m_state.viewport.Height ? 1.f / float(m_state.viewport.Height) : 0.f;
-    if (!bmvr::GodRayMaskConstants(eye, m_state.vsConsts->fConsts[27].data[2], pc[51].data, m, c))
+    if (!bmvr::GodRayMaskConstants(eye, m_state.vsConsts->fConsts[27].data[2], c + 12, c + 16, c))
       return false;
     if (m_bmvrGrMaskPs == nullptr) {
       size_t n = 0;
@@ -4695,7 +4711,7 @@ namespace dxvk {
     saved.psSwapped = true;
     SetPixelShader(m_bmvrGrMaskPs.ptr());
     SetShaderConstants<DxsoProgramTypes::PixelShader, D3D9ConstantType::Float>(
-      bmvr::kGodRayConstReg, c, 3);
+      bmvr::kGodRayConstReg, c, 8);
     return true;
   }
 
@@ -5154,6 +5170,9 @@ namespace dxvk {
       BindShader<DxsoProgramTypes::PixelShader>(
         GetCommonShader(m_state.pixelShader));
     }
+
+    if (unlikely(dst->BmvrStagingDropped()))
+      BmvrRestoreBufferStaging(dst);
 
     if (dst->GetMapMode() == D3D9_COMMON_BUFFER_MAP_MODE_BUFFER) {
       uint32_t copySize = VertexCount * decl->GetSize(0);
@@ -8174,6 +8193,9 @@ namespace dxvk {
     if (unlikely(ppbData == nullptr))
       return D3DERR_INVALIDCALL;
 
+    if (unlikely(pResource->BmvrStagingDropped()))
+      BmvrRestoreBufferStaging(pResource);
+
     if (unlikely(!m_d3d9Options.allowDiscard))
       Flags &= ~D3DLOCK_DISCARD;
 
@@ -8341,9 +8363,35 @@ namespace dxvk {
     pResource->DirtyRange().Clear();
     TrackBufferSequenceNumber(pResource);
 
+    // BMVR: static buffers keep no mapped copy after their first upload
+    // (32-bit address space; restored on a later Lock, see D3D9CommonBuffer).
+    if (pResource->BmvrCanDropStaging())
+      pResource->BmvrDropStaging();
+
     UnmapTextures();
     ConsiderFlush(GpuFlushType::ImplicitWeakHint);
     return D3D_OK;
+  }
+
+
+  void D3D9DeviceEx::BmvrRestoreBufferStaging(
+        D3D9CommonBuffer*       pResource) {
+    // Rare path (a static buffer locked again after its first upload):
+    // recreate the mapped copy, fill it from the real buffer (after every
+    // queued upload, CS order) and wait for that copy once.
+    pResource->BmvrRecreateStaging();
+
+    EmitCs([
+      cDst  = pResource->GetBuffer<D3D9_COMMON_BUFFER_TYPE_STAGING>(),
+      cSrc  = pResource->GetBuffer<D3D9_COMMON_BUFFER_TYPE_REAL>(),
+      cSize = VkDeviceSize(pResource->Desc()->Size)
+    ] (DxvkContext* ctx) {
+      ctx->copyBuffer(cDst, 0, cSrc, 0, cSize);
+    });
+    TrackBufferSequenceNumber(pResource);
+
+    WaitForResource(*pResource->GetBuffer<D3D9_COMMON_BUFFER_TYPE_STAGING>(),
+      pResource->GetMappingBufferSequenceNumber(), D3DLOCK_READONLY);
   }
 
 
@@ -12316,7 +12364,7 @@ namespace dxvk {
     const uint32_t level = bmvr::g_Foveated > 0 ? uint32_t(bmvr::g_Foveated) : 0u;
 
     if (fsrFeatures.attachmentFragmentShadingRate && level
-     && (stereoEye == 1 || stereoEye == 2) && eyeW >= 64u && eyeH >= 64u) {
+     && stereoEye >= 1 && stereoEye <= 3 && eyeW >= 64u && eyeH >= 64u) {
       if (!m_bmvrFovTexel.width) {
         // Texel size: 16 px (HL2VR's choice), clamped to the device range
         const auto& props = m_dxvkDevice->properties().khrFragmentShadingRate;
@@ -12332,15 +12380,18 @@ namespace dxvk {
 
       // Radii are tuned on the PS VR2; the scale keeps them the same angle on other headsets.
       const float ringScale = std::clamp(bmvr::g_FoveatedRingScale, 0.25f, 4.0f);
+      // Map 3 = scope picture: all 2x2 (ScopePipCoarse 1) or all 4x4.
+      const bool scope = stereoEye == 3;
+      const float scopeHalf = bmvr::g_ScopePipCoarse < 1.5f ? 100.f : 0.f;
       const float r[3] = {
-        std::clamp(bmvr::g_FoveatedInner, 0.05f, 2.0f) * ringScale,
-        std::clamp(std::max(bmvr::g_FoveatedMid, bmvr::g_FoveatedInner), 0.05f, 3.0f) * ringScale,
-        std::clamp(std::max(bmvr::g_FoveatedOuter, bmvr::g_FoveatedMid), 0.05f, 4.0f) * ringScale };
+        scope ? 0.f : std::clamp(bmvr::g_FoveatedInner, 0.05f, 2.0f) * ringScale,
+        scope ? 0.f : std::clamp(std::max(bmvr::g_FoveatedMid, bmvr::g_FoveatedInner), 0.05f, 3.0f) * ringScale,
+        scope ? scopeHalf : std::clamp(std::max(bmvr::g_FoveatedOuter, bmvr::g_FoveatedMid), 0.05f, 4.0f) * ringScale };
 
       const int32_t cx = int32_t(std::floor(std::clamp(centreU, 0.f, 1.f) * float(eyeW) / float(m_bmvrFovTexel.width)));
       const int32_t cy = int32_t(std::floor(std::clamp(centreV, 0.f, 1.f) * float(eyeH) / float(m_bmvrFovTexel.height)));
 
-      const float soft = std::clamp(bmvr::g_FoveatedSoftEdge, 0.0f, 0.3f) * ringScale;
+      const float soft = scope ? 0.f : std::clamp(bmvr::g_FoveatedSoftEdge, 0.0f, 0.3f) * ringScale;
 
       BmvrFovMap& map = m_bmvrFovMap[stereoEye - 1];
       if (map.view == nullptr || map.w != eyeW || map.h != eyeH || map.cx != cx || map.cy != cy

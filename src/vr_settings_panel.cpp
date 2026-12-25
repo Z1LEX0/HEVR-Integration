@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,6 +71,14 @@ namespace
     bool g_EngPixelVis = true;
     bool g_Eng3dSky = true;
     float g_EngRopeMinWidth = 0.3f;
+    // r_4way_* (terrain blend): the game's own values. The mod has no default for
+    // them: unread until the first read-back, never marked changed, left alone by "Reset tab".
+    constexpr float kEngUnread = -99.f;
+    float g_Eng4WayMinimal = kEngUnread;
+    float g_Eng4WayFastNormals = kEngUnread;
+    float g_Eng4WaySingleBump = kEngUnread;
+    float g_Eng4WayMinimalOverride = kEngUnread;
+    float g_Eng4WayFastNormalsOverride = kEngUnread;
     std::mutex g_EngCmdLock;
     std::vector<std::string> g_EngCmds;   // run by FlushPanelEngineCommands (game thread)
 
@@ -82,8 +91,164 @@ namespace
     bool g_DevGod = false;
     bool g_DevNoclip = false;
     bool g_DevNotarget = false;
+    // Black Mesa's own video options that decide the VR frame rate (GRAPHICS tab, "game:" rows; user
+    // 2026-12-22, after an update of the game had put them back to heavy levels unnoticed). Names and levels
+    // as in the game's video menu, and each row writes what that menu writes for it (routeview-video.qml):
+    // players never see a console name. `rec` = the highest level we recommend; lower is fine, higher is
+    // "too heavy" (red). FXAA is the other way round: only a remark when off.
+    struct GameVideo
+    {
+        const char* key;
+        const char* name;   // in the headset warning
+        float rec;
+        float value;
+    };
+    enum { kGvSun, kGvLights, kGvShadows, kGvShadowRes, kGvShadowSoft, kGvGodRays, kGvFxaa, kGvCount };
+    GameVideo g_GameVideo[kGvCount] = {
+        { "game:sun", "Sun shadows", 0.f, kEngUnread },              // Off, then cl_csm_qualitymode 0..4
+        { "game:lights", "Dynamic lights", 2.f, kEngUnread },        // nr_lights_quality
+        { "game:shadows", "Dynamic shadows", 3.f, kEngUnread },      // nr_shadow_quality, 0 = off
+        { "game:shadowres", "Shadow detail", 2.f, kEngUnread },      // 3 - nr_shadow_res
+        { "game:shadowsoft", "Shadow softness", 1.f, kEngUnread },   // nr_shadow_filter_quality
+        { "game:godrays", "God rays", 1.f, kEngUnread },             // np_gr_quality
+        { "game:fxaa", "Anti-aliasing (FXAA)", 1.f, kEngUnread },    // mat_fxaa_enabled
+    };
+    // Lights at Medium or lower but the terrain still blended the full way (addons and old configs leave it so,
+    // ~2.5 ms per frame in Xen caves): counts as too heavy lights, setting the level again fixes it.
+    bool g_GameTerrainHeavy = false;
+    // Light level the game started with: Black Mesa builds its lighting buffers for it once.
+    float g_GameLightsAtStart = kEngUnread;
+    int GameVideoIndex(const char* key)
+    {
+        if (key && std::strncmp(key, "game:", 5) == 0)
+            for (int i = 0; i < kGvCount; ++i)
+                if (std::strcmp(key, g_GameVideo[i].key) == 0)
+                    return i;
+        return -1;
+    }
+    // 0 = as recommended (or lighter), 1 = a remark, 2 = too heavy for VR.
+    int GameVideoLevel(int i)
+    {
+        if (i < 0 || g_GameVideo[i].value == kEngUnread)
+            return 0;
+        if (i == kGvFxaa)
+            return g_GameVideo[i].value < 0.5f ? 1 : 0;
+        return g_GameVideo[i].value > g_GameVideo[i].rec + 0.5f || (i == kGvLights && g_GameTerrainHeavy) ? 2 : 0;
+    }
+    int GameVideoCount(int level)
+    {
+        int n = 0;
+        for (int i = 0; i < kGvCount; ++i)
+            n += GameVideoLevel(i) == level ? 1 : 0;
+        return n;
+    }
+    // The lighting buffers differ between Medium and High.
+    bool GameVideoNeedsRestart()
+    {
+        const float now = g_GameVideo[kGvLights].value;
+        return g_GameLightsAtStart != kEngUnread && now != kEngUnread && (g_GameLightsAtStart > 2.5f) != (now > 2.5f);
+    }
+    // Game thread. True when a value changed since the last read.
+    bool ReadGameVideo(const Game* game)
+    {
+        float v[kGvCount];
+        for (float& f : v)
+            f = kEngUnread;
+        int a = 0, b = 0;
+        if (game->GetConVarInt("cl_csm_enabled", a) && game->GetConVarInt("cl_csm_qualitymode", b))
+            v[kGvSun] = a ? static_cast<float>(std::clamp(b, 0, 4) + 1) : 0.f;
+        if (game->GetConVarInt("nr_lights_quality", a))
+            v[kGvLights] = static_cast<float>(std::clamp(a, 0, 5));
+        if (game->GetConVarInt("nr_shadow_active", a) && game->GetConVarInt("nr_shadow_quality", b))
+            v[kGvShadows] = a == 666 ? static_cast<float>(std::clamp(b, 0, 4)) : 0.f;   // 666 = on (the menu's value)
+        if (game->GetConVarInt("nr_shadow_res", a))
+            v[kGvShadowRes] = static_cast<float>(3 - std::clamp(a, 0, 3));
+        if (game->GetConVarInt("nr_shadow_filter_quality", a))
+            v[kGvShadowSoft] = static_cast<float>(std::clamp(a, 0, 2));
+        if (game->GetConVarInt("np_gr_quality", a))
+            v[kGvGodRays] = static_cast<float>(std::clamp(a, 0, 2));
+        if (game->GetConVarInt("mat_fxaa_enabled", a))
+            v[kGvFxaa] = a ? 1.f : 0.f;
+        const bool terrain = v[kGvLights] != kEngUnread && v[kGvLights] < 2.5f
+            && game->GetConVarInt("r_4way_minimal_mode", a) && a == 0;
+        bool changed = terrain != g_GameTerrainHeavy;
+        g_GameTerrainHeavy = terrain;
+        for (int i = 0; i < kGvCount; ++i)
+        {
+            changed = changed || v[i] != g_GameVideo[i].value;
+            g_GameVideo[i].value = v[i];
+        }
+        if (g_GameLightsAtStart == kEngUnread)
+            g_GameLightsAtStart = v[kGvLights];
+        return changed;
+    }
+    // Console commands that set option i to its row's value (run by FlushPanelEngineCommands), the same
+    // console values as the game's menu.
+    void QueueGameVideo(int i)
+    {
+        const int v = static_cast<int>(std::lround(g_GameVideo[i].value));
+        auto set = [](const char* name, int value) {
+            char cmd[96]{};
+            _snprintf(cmd, sizeof(cmd) - 1, "%s %d", name, value);
+            g_EngCmds.emplace_back(cmd);
+        };
+        std::lock_guard<std::mutex> lock(g_EngCmdLock);
+        switch (i)
+        {
+        case kGvSun:
+            set("cl_csm_enabled", v > 0 ? 1 : 0);
+            set("cl_csm_qualitymode", (std::max)(0, v - 1));
+            if (v == 0)
+                set("cl_csm_memoryusage", 0);   // off: no big shadow maps kept (32-bit game)
+            break;
+        case kGvLights:
+            set("nr_lights_quality", v);
+            set("r_4way_minimal_mode", v < 3 ? 2 : 0);
+            set("r_4way_use_fast_normals", 1);
+            break;
+        case kGvShadows:
+        {
+            static const int kPasses[5] = { 0, 10, 12, 16, 24 };
+            set("nr_shadow_active", v > 0 ? 666 : 0);
+            set("nr_shadow_quality", v);
+            set("nr_shadow_max_passes_per_frame", kPasses[std::clamp(v, 0, 4)]);
+            break;
+        }
+        case kGvShadowRes: set("nr_shadow_res", 3 - v); break;
+        case kGvShadowSoft: set("nr_shadow_filter_quality", v); break;
+        case kGvGodRays:
+            set("np_gr_quality", v);
+            if (v > 0)
+            {
+                set("np_gr_quality_sample_count", 3);
+                set("np_gr_quality_pass_count", 1);
+            }
+            break;
+        case kGvFxaa: set("mat_fxaa_enabled", v); break;
+        default: break;
+        }
+    }
+    // "Use recommended settings": only what is not as recommended; lighter settings stay.
+    int FixGameVideo()
+    {
+        int n = 0;
+        for (int i = 0; i < kGvCount; ++i)
+            if (GameVideoLevel(i) > 0)
+            {
+                if (i != kGvLights || g_GameVideo[i].value > g_GameVideo[i].rec)
+                    g_GameVideo[i].value = g_GameVideo[i].rec;
+                if (i == kGvLights)
+                    g_GameTerrainHeavy = false;
+                QueueGameVideo(i);
+                Game::logMsg("VR settings: game video option %s -> %g (recommended)", g_GameVideo[i].name, g_GameVideo[i].value);
+                ++n;
+            }
+        return n;
+    }
+    // Rows that show a value of the game: the mod has no default for them (not "changed", not reset with the tab).
+    bool IsGameValueKey(const char* key) { return key && (std::strncmp(key, "cvar:r_4way_", 12) == 0 || GameVideoIndex(key) >= 0); }
     bool IsEngineCmdKey(const char* key) { return key && std::strncmp(key, "cmd:", 4) == 0; }
-    bool IsEngineKey(const char* key) { return IsEngineCvarKey(key) || IsEngineCmdKey(key); }
+    bool IsEngineKey(const char* key) { return IsEngineCvarKey(key) || IsEngineCmdKey(key) || GameVideoIndex(key) >= 0; }
 
     // Info: a read-only status line (label left, text from InfoText right); not clickable.
     // Choice: a float stepped lo..hi by step, shown by name; fmt = "Name0|Name1|..."
@@ -180,6 +345,14 @@ namespace
     // tester's own layout). Armed = that tab's index.
     int g_BindPresetArmed = -1;
     DWORD g_BindPresetArmedAt = 0;
+    // Trigger held on a changed row's label puts that one setting back to its default
+    // (user 2026-12-22). Such a label acts on release, so a hold never clicks it too: let go
+    // before kResetHoldShowMs = a normal click, later = cancelled, at kResetHoldMs = reset.
+    constexpr DWORD kResetHoldShowMs = 350, kResetHoldMs = 950;
+    constexpr int kResetHoldSteps = 12;   // of the fill behind the label
+    int g_ResetHoldRow = -1;
+    DWORD g_ResetHoldAt = 0;
+    int g_ResetHoldStep = 0;              // 0 = nothing shown yet
 
     std::vector<Row>& Rows()
     {
@@ -205,17 +378,30 @@ namespace
             { "Hand wraps the rung", RowKind::Toggle, "LadderHandWrap", &bmvr::g_LadderHandWrap, nullptr, 0, 0, 0, nullptr },
             { "Hand distance from rung", RowKind::Number, "LadderHandBack", nullptr, &bmvr::g_LadderHandBack, 0.5f, 0.f, 10.f, "%.1f" },
             { "Stick climbs ladders too", RowKind::Toggle, "LadderStickClimb", &bmvr::g_LadderStickClimb, nullptr, 0, 0, 0, nullptr },
-            // Pull up past the top end = step off (vr.cpp PhysicalLadderClimb). Player row, beta, default off
-            // (user 2026-12-08: trouble at several ladders).
+            // Pull up past the top end = step off (vr.cpp PhysicalLadderClimb). Default off (user 2026-12-08:
+            // trouble at several ladders); developer row since 2026-12-20 (IsDevRow).
             { "Pull over the top (beta)", RowKind::Toggle, "LadderPullOver", &bmvr::g_LadderPullOver, nullptr, 0, 0, 0, nullptr },
             // Grip a valve wheel / lever handle and turn / pull it by hand (vr_valves.cpp).
             // Player rows, beta (user 2026-12-07; split in two 2026-12-08: valves on, levers off by default).
-            { "VALVES, LEVERS AND BUTTONS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Physical valves (beta)", RowKind::Toggle, "PhysicalValves", &bmvr::g_PhysicalValves, nullptr, 0, 0, 0, nullptr },
-            { "Physical levers (beta)", RowKind::Toggle, "PhysicalLevers", &bmvr::g_PhysicalLevers, nullptr, 0, 0, 0, nullptr },
-            // Push small buttons with the index finger (vr_valves.cpp PhysicalButton*; big buttons stay on Use). Player row, beta,
+            // Section named BETAS instead of "(beta)" on every row (user 2026-12-18).
+            { "BETAS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Physical valves", RowKind::Toggle, "PhysicalValves", &bmvr::g_PhysicalValves, nullptr, 0, 0, 0, nullptr },
+            { "Physical levers", RowKind::Toggle, "PhysicalLevers", &bmvr::g_PhysicalLevers, nullptr, 0, 0, 0, nullptr },
+            // Grip a mounted gun's handles, trigger fires (vr_mounted_gun.h).
+            { "Physical mounted guns", RowKind::Toggle, "PhysicalMountedGuns", &bmvr::g_PhysicalMountedGuns, nullptr, 0, 0, 0, nullptr },
+            // Grip a door handle, push it down, swing the door (vr_valves.cpp kDoorModels: lever-handle
+            // doors, single or double, locked ones rattle). Default off (user 2026-12-18); developer row since 2026-12-20 (IsDevRow).
+            { "Physical doors", RowKind::Toggle, "PhysicalDoors", &bmvr::g_PhysicalDoors, nullptr, 0, 0, 0, nullptr },
+            { "Use button opens doors too", RowKind::Toggle, "DoorUseButton", &bmvr::g_DoorUseButton, nullptr, 0, 0, 0, nullptr },
+            // Push small buttons with the index finger (vr_valves.cpp PhysicalButton*); big Use boxes only at their drawn buttons
+            // (finger, or a flat-hand slam on big red console buttons and fire boxes; others on Use). Player row, beta,
             // default on (2026-12-14). The palm on health/HEV chargers is always on (user 2026-12-15), not under this row.
-            { "Physical small buttons (beta)", RowKind::Toggle, "PhysicalSmallButtons", &bmvr::g_PhysicalSmallButtons, nullptr, 0, 0, 0, nullptr },
+            { "Physical buttons", RowKind::Toggle, "PhysicalSmallButtons", &bmvr::g_PhysicalSmallButtons, nullptr, 0, 0, 0, nullptr },
+            // Push breakable vent covers / grates out with a flat hand or knock them out with the gun (vr_valves.cpp,
+            // vents only, never NPCs). Player row, beta, default on (2026-12-21); speed / damage developer rows.
+            { "Smash vents by hand", RowKind::Toggle, "PhysicalVents", &bmvr::g_PhysicalVents, nullptr, 0, 0, 0, nullptr },
+            { "Vent smash: speed", RowKind::Number, "VentSmashSpeed", nullptr, &bmvr::g_VentSmashSpeedCmS, 10.f, 0.f, 600.f, "%.0f cm/s" },
+            { "Vent smash: damage", RowKind::Number, "VentSmashDamage", nullptr, &bmvr::g_VentSmashDamage, 1.f, 1.f, 100.f, "%.0f" },
             // Pointing finger pose (developer rows, user 2026-12-11: tune it in the headset).
             { "Button finger: straighten", RowKind::Number, "ButtonFingerStraight", nullptr, &bmvr::g_ButtonFingerStraight, 0.05f, 0.f, 1.5f, "%.2f" },
             { "Button finger base: bend", RowKind::Number, "ButtonFingerBaseBend", nullptr, &bmvr::g_ButtonFingerRot[0][0], 2.f, -90.f, 90.f, "%.0f\xB0" },
@@ -228,8 +414,11 @@ namespace
             { "Button finger tip: side", RowKind::Number, "ButtonFingerTipSide", nullptr, &bmvr::g_ButtonFingerRot[2][1], 2.f, -90.f, 90.f, "%.0f\xB0" },
             { "Button finger tip: twist", RowKind::Number, "ButtonFingerTipTwist", nullptr, &bmvr::g_ButtonFingerRot[2][2], 2.f, -90.f, 90.f, "%.0f\xB0" },
             { "Button finger: thumb curl", RowKind::Number, "ButtonThumbCurl", nullptr, &bmvr::g_ButtonThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
-            // Flat hand on chargers (developer rows, 2026-12-13). Big buttons are on Use again (kBigButtonsPhysical,
-            // 2026-12-14); their slam speed row (ButtonSlamSpeed) comes back with them.
+            // How far the fingertip goes into a small button's (invisible) Use box before it presses; -3 = just
+            // before it, as before the hands passed those boxes (2026-12-18).
+            { "Button finger: press depth", RowKind::Number, "ButtonPressDepth", nullptr, &bmvr::g_ButtonPressDepthCm, 0.5f, -3.f, 20.f, "%.1f cm" },
+            // Flat hand on chargers and big buttons (developer rows, 2026-12-13). Big buttons: a flat-hand slam on the
+            // drawn button only (big red console buttons, fire boxes after the glass; 2026-12-21), at this hand speed.
             { "Charger hand: straighten", RowKind::Number, "ButtonFlatStraight", nullptr, &bmvr::g_ButtonFlatStraight, 0.05f, 0.f, 1.5f, "%.2f" },
             { "Charger hand: finger bend", RowKind::Number, "ButtonFlatBend", nullptr, &bmvr::g_ButtonFlatBendDeg, 2.f, -45.f, 90.f, "%.0f\xB0" },
             { "Charger hand: finger spread", RowKind::Number, "ButtonFlatSpread", nullptr, &bmvr::g_ButtonFlatSpreadDeg, 1.f, -20.f, 20.f, "%.0f\xB0" },
@@ -239,10 +428,14 @@ namespace
             { "Charger palm: right", RowKind::Number, "ButtonPalmSide", nullptr, &bmvr::g_ButtonPalmSideCm, 0.5f, -15.f, 15.f, "%.1f cm" },
             { "Charger palm: up", RowKind::Number, "ButtonPalmUp", nullptr, &bmvr::g_ButtonPalmUpCm, 0.5f, -15.f, 15.f, "%.1f cm" },
             { "Charger palm: size", RowKind::Number, "ButtonPalmRadius", nullptr, &bmvr::g_ButtonPalmRadiusCm, 0.5f, 0.5f, 15.f, "%.1f cm" },
+            { "Big button: slam speed", RowKind::Number, "ButtonSlamSpeed", nullptr, &bmvr::g_ButtonSlamSpeedCmS, 10.f, 0.f, 400.f, "%.0f cm/s" },
             { "Use button turns valves too", RowKind::Toggle, "ValveUseButton", &bmvr::g_ValveUseButton, nullptr, 0, 0, 0, nullptr },
             // One grip turns a wheel at most this far, then hand over hand (user 2026-12-14). Developer row, 0 = no limit.
             { "Valve: turn per grip", RowKind::Number, "ValveHandTurnDeg", nullptr, &bmvr::g_ValveHandTurnDeg, 15.f, 0.f, 720.f, "%.0f deg" },
             // Xen jump-platform levers by hand, handles drawn longer (and as much thicker). Developer rows.
+            // The orange rail trams' speed lever (vr_tram.cpp). Developer row.
+            { "Trams hold you on slopes", RowKind::Toggle, "TramHoldRider", &bmvr::g_TramHoldRider, nullptr, 0, 0, 0, nullptr },
+            { "Tram lever by hand", RowKind::Toggle, "PhysicalTramLever", &bmvr::g_PhysicalTramLever, nullptr, 0, 0, 0, nullptr },
             { "Xen levers by hand", RowKind::Toggle, "PhysicalXenLevers", &bmvr::g_PhysicalXenLevers, nullptr, 0, 0, 0, nullptr },
             { "Xen lever: length", RowKind::Number, "XenLeverLength", nullptr, &bmvr::g_XenLeverLength, 0.05f, 1.00f, 1.80f, "%.2fx" },
             { "Xen lever: pull gain", RowKind::Number, "XenLeverGain", nullptr, &bmvr::g_XenLeverGain, 0.10f, 1.00f, 3.00f, "%.1fx" },
@@ -250,16 +443,35 @@ namespace
             { "Throw speed by prop weight", RowKind::Toggle, "ThrowByWeight", &bmvr::g_ThrowByWeight, nullptr, 0, 0, 0, nullptr },
             { "Thrown supply crates break", RowKind::Toggle, "ThrowBreaksCrates", &bmvr::g_ThrowBreaksCrates, nullptr, 0, 0, 0, nullptr },
             { "Thrown crate damage scale", RowKind::Number, "ThrowCrateEnergyScale", nullptr, &bmvr::g_ThrowCrateEnergyScale, 0.25f, 0.f, 5.f, "%.2f" },
+            { "Held crate damage scale", RowKind::Number, "CarryCrateEnergyScale", nullptr, &bmvr::g_CarryCrateEnergyScale, 0.25f, 0.f, 5.f, "%.2f" },
+            { "Crate throw: skip instant contact", RowKind::Toggle, "CrateRearmFirstImpact", &bmvr::g_CrateRearmFirstImpact, nullptr, 0, 0, 0, nullptr },
+            // A let-go prop falls out of the hand (user 2026-12-20: a dropped flare floated in it).
+            { "Let-go prop passes the hands", RowKind::Toggle, "LetGoPassesHands", &bmvr::g_LetGoPassesHands, nullptr, 0, 0, 0, nullptr },
+            // Physical doors tuning (developer rows, user 2026-12-18: the gun pushed weaker than hands / body).
+            { "DOORS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Door push: hand strength", RowKind::Number, "DoorPushHand", nullptr, &bmvr::g_DoorPushHand, 0.1f, 0.f, 3.f, "%.1fx" },
+            { "Door push: hand bump strength", RowKind::Number, "DoorHandSmash", nullptr, &bmvr::g_DoorHandSmash, 0.25f, 0.f, 4.f, "%.2fx" },
+            { "Door push: gun strength", RowKind::Number, "DoorPushGun", nullptr, &bmvr::g_DoorPushGun, 0.1f, 0.f, 3.f, "%.1fx" },
+            { "Door push: body strength", RowKind::Number, "DoorPushBody", nullptr, &bmvr::g_DoorPushBody, 0.1f, 1.f, 3.f, "%.1fx" },
+            { "Door push: gun gap", RowKind::Number, "DoorPushGapHu", nullptr, &bmvr::g_DoorPushGapHu, 0.5f, 0.f, 8.f, "%.1f u" },
+            { "Door push: body distance", RowKind::Number, "DoorBodyGapHu", nullptr, &bmvr::g_DoorBodyGapHu, 1.f, 16.f, 40.f, "%.0f u" },
+            { "Door handle: let-go speed", RowKind::Number, "DoorThrow", nullptr, &bmvr::g_DoorThrow, 0.25f, 0.f, 4.f, "%.2fx" },
+            { "Push bar: smash strength", RowKind::Number, "DoorBarKick", nullptr, &bmvr::g_DoorBarKick, 0.25f, 0.f, 4.f, "%.2fx" },
+            { "Door swing: slowdown", RowKind::Number, "DoorFriction", nullptr, &bmvr::g_DoorFriction, 0.2f, 0.f, 8.f, "%.1f /s" },
+            { "Door swing: drag", RowKind::Number, "DoorDrag", nullptr, &bmvr::g_DoorDrag, 5.f, 0.f, 120.f, "%.0f deg/s²" },
+            { "Door swing: top speed", RowKind::Number, "DoorMaxSpeed", nullptr, &bmvr::g_DoorMaxSpeed, 30.f, 30.f, 720.f, "%.0f deg/s" },
             // Flare in the fist while carried (vr_carry.cpp; size, axis tilt, grip point, offsets in units).
             { "FLARE IN HAND", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Flare in hand: size", RowKind::Number, "CarryFlareScale", nullptr, &bmvr::g_CarryFlareScale, 0.05f, 0.30f, 1.50f, "%.2fx" },
             { "Flare in hand: tilt", RowKind::Number, "CarryFlareTilt", nullptr, &bmvr::g_CarryFlareTilt, 5.00f, -30.00f, 90.00f, "%.0f\xB0" },
+            { "Flare in hand: tilt sideways", RowKind::Number, "CarryFlareSideTilt", nullptr, &bmvr::g_CarryFlareSideTilt, 5.00f, -90.00f, 90.00f, "%.0f\xB0" },
             { "Flare in hand: grip point", RowKind::Number, "CarryFlareGrip", nullptr, &bmvr::g_CarryFlareGrip, 0.50f, -6.00f, 6.00f, "%.1f" },
             { "Flare in hand: forward", RowKind::Number, "CarryFlareForward", nullptr, &bmvr::g_CarryFlareForward, 0.50f, -6.00f, 6.00f, "%.1f" },
             { "Flare in hand: up", RowKind::Number, "CarryFlareUp", nullptr, &bmvr::g_CarryFlareUp, 0.50f, -6.00f, 6.00f, "%.1f" },
             { "Flare in hand: left (mirrored in right)", RowKind::Number, "CarryFlareLeft", nullptr, &bmvr::g_CarryFlareLeft, 0.50f, -6.00f, 6.00f, "%.1f" },
-            { "Flare in hand: fingers curl", RowKind::Number, "CarryFlareFingerCurl", nullptr, &bmvr::g_CarryFlareFingerCurl, 0.05f, 0.f, 1.f, "%.2f" },
-            { "Flare in hand: thumb curl", RowKind::Number, "CarryFlareThumbCurl", nullptr, &bmvr::g_CarryFlareThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Flare in hand: fingers curl", RowKind::Number, "CarryFlareFingerCurl", nullptr, &bmvr::g_CarryFlareFingerCurl, 0.05f, -0.5f, 1.f, "%.2f" },
+            { "Flare in hand: index finger curl", RowKind::Number, "CarryFlareIndexCurl", nullptr, &bmvr::g_CarryFlareIndexCurl, 0.05f, -0.5f, 1.f, "%.2f" },
+            { "Flare in hand: thumb curl", RowKind::Number, "CarryFlareThumbCurl", nullptr, &bmvr::g_CarryFlareThumbCurl, 0.05f, -0.5f, 1.f, "%.2f" },
             { "Flare in hand: thumb in/out", RowKind::Number, "CarryFlareThumbSwing", nullptr, &bmvr::g_CarryFlareThumbSwing, 5.f, -60.f, 60.f, "%+.0f\xB0" },
             // Crouch in real life below the recenter height minus this; the view stays at the real head.
             { "PHYSICAL CROUCHING", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
@@ -269,6 +481,18 @@ namespace
             // Body walks after the real head past the deadzone; view kept near the body (VR::RoomscaleWish/RoomscaleFollow).
             { "Roomscale", RowKind::Toggle, "Roomscale", &bmvr::g_Roomscale, nullptr, 0, 0, 0, nullptr },
             { "Body follows head past", RowKind::Number, "RoomscaleDeadzoneCm", nullptr, &bmvr::g_RoomscaleDeadzoneCm, 1.f, 5.f, 40.f, "%.0f cm" },
+            // Where the body is held (desk, railing), the view leans on while a head trace is clear (VR::RoomscaleFollow;
+            // user 2026-12-21: buttons at the back of desks). Player row, on; the distance is a developer row.
+            { "Lean over tables", RowKind::Toggle, "RoomscaleLean", &bmvr::g_RoomscaleLean, nullptr, 0, 0, 0, nullptr },
+            { "Lean distance", RowKind::Number, "RoomscaleLeanCm", nullptr, &bmvr::g_RoomscaleLeanCm, 5.f, 20.f, 100.f, "%.0f cm" },
+            // The body's box against loose props (vr_body_radius.cpp).
+            { "Slim body against props (restart)", RowKind::Toggle, "PropBodySlim", &bmvr::g_PropBodySlim, nullptr, 0, 0, 0, nullptr },
+            // Walking on against anything low (desk, railing, crate) brings the view up to it, closer with a button / lever /
+            // valve ahead (VR::RoomscaleCloserStep). Player row, on; the gaps and the range are developer rows.
+            { "Stand closer to low obstacles", RowKind::Toggle, "RoomscaleCloser", &bmvr::g_RoomscaleCloser, nullptr, 0, 0, 0, nullptr },
+            { "Distance to low obstacles", RowKind::Number, "RoomscaleCloserPlainGapCm", nullptr, &bmvr::g_RoomscaleCloserPlainGapCm, 1.f, 5.f, 40.f, "%.0f cm" },
+            { "Distance near buttons and levers", RowKind::Number, "RoomscaleCloserGapCm", nullptr, &bmvr::g_RoomscaleCloserGapCm, 1.f, 5.f, 40.f, "%.0f cm" },
+            { "Near = button or lever within", RowKind::Number, "RoomscaleCloserUseM", nullptr, &bmvr::g_RoomscaleCloserUseM, 0.25f, 0.f, 5.f, "%.2f m" },
             { "Recenter after pause menu", RowKind::Toggle, "AutoRecenterOnResume", &bmvr::g_AutoRecenterOnResume, nullptr, 0, 0, 0, nullptr },
             { "Cutscene cameras move the view", RowKind::Toggle, "FollowScriptedCamera", &bmvr::g_FollowScriptedCamera, nullptr, 0, 0, 0, nullptr },
             // VR::FollowRideYaw: player row, default on (user 2026-12-12); smoothing stays a developer row.
@@ -286,6 +510,8 @@ namespace
             { "Near clip (7 = game)", RowKind::Number, "VrNearZ", nullptr, &bmvr::g_VrNearZ, 0.5f, 1.f, 7.f, "%.1f" },
             // No key/fmt: the button's default action is a recenter (closes the panel).
             { "Recenter", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // The first-start wizard again (VR::OpenSetupWizard).
+            { "Run setup again", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "setup_wizard" },
             // Main + pause menu panel tuning (user 2026-11-24: whole section dev-only).
             { "GAME MENUS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Distance", RowKind::Number, "MenuForwardMeters", nullptr, &bmvr::g_MenuForwardMeters, 0.1f, 0.5f, 3.f, "%.1f m" },
@@ -372,6 +598,10 @@ namespace
             { "Gun weight: fine aim stays crisp", RowKind::Toggle, "GunWeightCrisp", &bmvr::g_GunWeightCrisp, nullptr, 0, 0, 0, nullptr },
             { "Gun weight: one-hand droop", RowKind::Number, "GunWeightDroop", nullptr, &bmvr::g_GunWeightDroop, 0.5f, 0.f, 12.f, "%.1f\xB0" },
             { "Gun weight: heavy lift, dip on letting go", RowKind::Toggle, "GunWeightLift", &bmvr::g_GunWeightLift, nullptr, 0, 0, 0, nullptr },
+            // Letting go of the support hand: the gun stays where two hands held it and
+            // eases onto the gun hand's aim over the seconds below (user 2026-12-17).
+            { "Gun weight: hold aim on letting go", RowKind::Toggle, "GunWeightReleaseHold", &bmvr::g_GunWeightReleaseHold, nullptr, 0, 0, 0, nullptr },
+            { "Gun weight: ease onto gun hand", RowKind::Number, "GunWeightReleaseSec", nullptr, &bmvr::g_GunWeightReleaseSec, 0.25f, 0.25f, 8.f, "%.2f s" },
             // Slower way back down during a burst (user 2026-12-15), 1.00 = old.
             { "Recoil return speed in a burst", RowKind::Number, "RecoilReturn", nullptr, &bmvr::g_RecoilReturn, 0.05f, 0.1f, 1.f, "%.2fx" },
             // Developer: the rows above become that preset (config GunFeelLight/Standard/Heavy,
@@ -380,6 +610,8 @@ namespace
             { "Save values as Standard", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save1" },
             { "Save values as Heavy", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save2" },
             { "GUN TWEAKS (TESTING)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Share of the walking speed a dropped / ejected magazine keeps (user 2026-12-20: it fell beside you while walking).
+            { "Dropped magazine keeps walking speed", RowKind::Number, "DroppedMagWalkCarry", nullptr, &bmvr::g_DroppedMagWalkCarry, 0.25f, 0.f, 1.f, "%.2f" },
             // No game wait once the hands finished a reload (until the first shot; Physical weapons only).
             { "Fire right after a manual reload", RowKind::Toggle, "FastFireAfterReload", &bmvr::g_FastFireAfterReload, nullptr, 0, 0, 0, nullptr },
             // Off (default) = new pull after the pump (disconnector); on = held trigger fires as it closes.
@@ -430,16 +662,28 @@ namespace
             // Developer rows (0): hand light aim trim, + = up / right (hooks.cpp BM flashlight).
             { "Light pitch", RowKind::Number, "FlashlightPitchOffset", nullptr, &bmvr::g_FlashlightPitchOffset, 1.f, -30.f, 30.f, "%+.0f\xB0" },
             { "Light yaw", RowKind::Number, "FlashlightYawOffset", nullptr, &bmvr::g_FlashlightYawOffset, 1.f, -30.f, 30.f, "%+.0f\xB0" },
+            // Developer row: hand light starts ahead of the fingers (hooks.cpp BM flashlight).
+            { "Hand light ahead", RowKind::Number, "FlashlightHandAheadCm", nullptr, &bmvr::g_FlashlightHandAheadCm, 1.f, 0.f, 40.f, "%.0f cm" },
             // Support hand on the gun. Grip area scale sizes the zone where a squeeze takes the gun
             // (long guns: wider, lower and further forward, rear end and top fixed; pistols max 2x).
             { "WEAPON GRIP", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Toggle grip", RowKind::Toggle, "TwoHandGripToggle", &bmvr::g_TwoHandGripToggle, nullptr, 0, 0, 0, nullptr },
             { "Grip area scale", RowKind::Number, "TwoHandGripScale", nullptr, &bmvr::g_TwoHandGripScale, 0.1f, 0.5f, 3.f, "%.1fx" },
+            // Developer rows (user 2026-12-22, headset feel test), vr_virtual_stock.h.
+            { "Virtual stock", RowKind::Choice, "VirtualStock", nullptr, &bmvr::g_VirtualStock, 1.f, 0.f, 2.f, "Off|Light|Strong" },
+            { "Virtual stock: tau and gluon too", RowKind::Toggle, "VirtualStockXen", &bmvr::g_VirtualStockXen, nullptr, 0, 0, 0, nullptr },
             { "AIMING", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // One preset for dot + beam (user 2026-11-27); "without sights" = tau, gluon,
             // crossbow unscoped. Dot size and beam width are developer rows.
             { "Aim marker", RowKind::Choice, "AimMarker", nullptr, &bmvr::g_AimMarker, 1.f, 0.f, 3.f, "Off|Guns without sights|Red dot|Dot + laser beam" },
             { "Red dot size", RowKind::Number, "VrCrosshairScale", nullptr, &bmvr::g_VrCrosshairScale, 0.1f, 0.2f, 3.f, "%.1f" },
+            // Developer rows (2026-12-21, A/B): the red dot as the RPG dot's glow sprite in the world
+            // (water reflections, bloom) vs the flat disc over the eye image; glow size = share of the RPG dot's.
+            { "Red dot as world glow", RowKind::Toggle, "VrAimDotWorld", &bmvr::g_VrAimDotWorld, nullptr, 0, 0, 0, nullptr },
+            { "Red dot glow strength", RowKind::Number, "VrAimDotWorldGlow", nullptr, &bmvr::g_VrAimDotWorldGlow, 0.1f, 0.f, 2.f, "%.1f" },
+            { "Red dot solid centre", RowKind::Toggle, "VrAimDotWorldSolid", &bmvr::g_VrAimDotWorldSolid, nullptr, 0, 0, 0, nullptr },
+            { "Red dot daylight contrast", RowKind::Number, "VrAimDotWorldContrast", nullptr, &bmvr::g_VrAimDotWorldContrast, 0.25f, 0.f, 1.f, "%.2f" },
+            { "Red dot glow size", RowKind::Number, "VrAimDotWorldGlowSize", nullptr, &bmvr::g_VrAimDotWorldGlowSize, 0.05f, 0.05f, 1.f, "%.2f" },
             { "Laser width", RowKind::Number, "VrLaserWidth", nullptr, &bmvr::g_VrLaserWidth, 0.01f, 0.01f, 0.3f, "%.2f" },
             // One Euro filter on both controllers (VR::ConsumeOpenXrTracking), e.g. for hand tremor.
             { "Motion smoothing", RowKind::Toggle, "MotionSmoothing", &bmvr::g_MotionSmoothing, nullptr, 0, 0, 0, nullptr },
@@ -506,6 +750,19 @@ namespace
             { "CROSSBOW SCOPE", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Raise distance", RowKind::Number, "ScopeRaiseMeters", nullptr, &bmvr::g_ScopeRaiseMeters, 0.02f, 0.1f, 0.6f, "%.2f m" },
             { "Zoom smoothing", RowKind::Number, "ScopeGunSmoothSec", nullptr, &bmvr::g_ScopeGunSmoothSec, 0.02f, 0.f, 0.5f, "%.2f s" },
+            { "Motion smoothing (0 off, 1 scoped, 2 in hand)", RowKind::Number, "ScopeMotionSmoothing", nullptr, &bmvr::g_ScopeMotionSmoothing, 1.f, 0.f, 2.f, "%.0f" },
+            { "Motion smoothing strength", RowKind::Number, "ScopeMotionSmoothingStrength", nullptr, &bmvr::g_ScopeMotionSmoothingStrength, 0.1f, 0.f, 1.f, "%.1f" },
+            { "Scope picture (0 off, 1 near eye, 2 always)", RowKind::Number, "ScopePip", nullptr, &bmvr::g_ScopePip, 1.f, 0.f, 2.f, "%.0f" },
+            { "Scope picture: fade starts at", RowKind::Number, "ScopePipStartCm", nullptr, &bmvr::g_ScopePipStartCm, 2.f, 10.f, 100.f, "%.0f cm" },
+            { "Scope picture: fade length", RowKind::Number, "ScopePipFadeCm", nullptr, &bmvr::g_ScopePipFadeCm, 2.f, 2.f, 80.f, "%.0f cm" },
+            { "Scope picture: field of view", RowKind::Number, "ScopePipFov", nullptr, &bmvr::g_ScopePipFov, 1.f, 2.f, 60.f, "%.0f\xB0" },
+            { "Scope picture: every Nth frame", RowKind::Number, "ScopePipEvery", nullptr, &bmvr::g_ScopePipEvery, 1.f, 1.f, 4.f, "%.0f" },
+            { "Scope picture: coarse shading", RowKind::Number, "ScopePipCoarse", nullptr, &bmvr::g_ScopePipCoarse, 1.f, 0.f, 2.f, "%.0f" },
+            { "Scope picture: MSAA", RowKind::Toggle, "ScopePipMsaa", &bmvr::g_ScopePipMsaa, nullptr, 0, 0, 0, nullptr },
+            { "Scope picture: on the lens", RowKind::Toggle, "ScopePipLens", &bmvr::g_ScopePipLens, nullptr, 0, 0, 0, nullptr },
+            { "Scope picture: dark off-axis", RowKind::Number, "ScopePipEyebox", nullptr, &bmvr::g_ScopePipEyebox, 0.25f, 0.f, 1.f, "%.2f" },
+            { "Scope picture: edge distortion", RowKind::Number, "ScopePipBulge", nullptr, &bmvr::g_ScopePipBulge, 0.1f, 0.f, 0.6f, "%.1f" },
+            { "Scope picture: crosshair", RowKind::Toggle, "ScopePipReticle", &bmvr::g_ScopePipReticle, nullptr, 0, 0, 0, nullptr },
             { "MOUNTED GUNS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Turn per hand move", RowKind::Number, "MountedGunGain", nullptr, &bmvr::g_MountedGunGain, 0.25f, 0.5f, 4.f, "%.2fx" },
             { "GESTURES", RowKind::Tab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
@@ -518,15 +775,15 @@ namespace
             // 2026-11-23). Left hand: an action (quick load = 1 s hold). Right hand:
             // a weapon, buzzes and takes the grip only while you carry it; Dynamic =
             // the weapon you last put away there (ChoiceText shows which).
-            { "Left shoulder, left hand", RowKind::Choice, "GestureLeftShoulder", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureShoulderLeft], 1.f, -1.f, 8.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)" },
+            { "Left shoulder, left hand", RowKind::Choice, "GestureLeftShoulder", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureShoulderLeft], 1.f, -1.f, 9.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)|~Save last frames (dev)" },
             { "Left shoulder, right hand", RowKind::Choice, "GestureWeaponShoulderLeft", nullptr, &bmvr::g_GestureRight[bmvr::kGestureShoulderLeft], 1.f, -1.f, 11.f, "Off|Crowbar|Pistol|.357|MP5|Shotgun|Crossbow|RPG|Tau|Gluon|Hivehand|Grenade|Dynamic" },
-            { "Right shoulder, left hand", RowKind::Choice, "GestureLeftHandShoulderRight", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureShoulderRight], 1.f, -1.f, 8.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)" },
+            { "Right shoulder, left hand", RowKind::Choice, "GestureLeftHandShoulderRight", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureShoulderRight], 1.f, -1.f, 9.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)|~Save last frames (dev)" },
             { "Right shoulder, right hand", RowKind::Choice, "GestureWeaponShoulder", nullptr, &bmvr::g_GestureRight[bmvr::kGestureShoulderRight], 1.f, -1.f, 11.f, "Off|Crowbar|Pistol|.357|MP5|Shotgun|Crossbow|RPG|Tau|Gluon|Hivehand|Grenade|Dynamic" },
-            { "Left hip, left hand", RowKind::Choice, "GestureLeftHandHipLeft", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureHipLeft], 1.f, -1.f, 8.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)" },
+            { "Left hip, left hand", RowKind::Choice, "GestureLeftHandHipLeft", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureHipLeft], 1.f, -1.f, 9.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)|~Save last frames (dev)" },
             { "Left hip, right hand", RowKind::Choice, "GestureWeaponHipLeft", nullptr, &bmvr::g_GestureRight[bmvr::kGestureHipLeft], 1.f, -1.f, 11.f, "Off|Crowbar|Pistol|.357|MP5|Shotgun|Crossbow|RPG|Tau|Gluon|Hivehand|Grenade|Dynamic" },
-            { "Right hip, left hand", RowKind::Choice, "GestureLeftHandHipRight", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureHipRight], 1.f, -1.f, 8.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)" },
+            { "Right hip, left hand", RowKind::Choice, "GestureLeftHandHipRight", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureHipRight], 1.f, -1.f, 9.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)|~Save last frames (dev)" },
             { "Right hip, right hand", RowKind::Choice, "GestureWeaponHipRight", nullptr, &bmvr::g_GestureRight[bmvr::kGestureHipRight], 1.f, -1.f, 11.f, "Off|Crowbar|Pistol|.357|MP5|Shotgun|Crossbow|RPG|Tau|Gluon|Hivehand|Grenade|Dynamic" },
-            { "Forehead, left hand", RowKind::Choice, "GestureLeftHandHead", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureHead], 1.f, -1.f, 8.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)" },
+            { "Forehead, left hand", RowKind::Choice, "GestureLeftHandHead", nullptr, &bmvr::g_GestureLeft[bmvr::kGestureHead], 1.f, -1.f, 9.f, "Off|Quick save|Flashlight|Ammo|Quick load (hold)|Screenshot|Recenter|~Mark log (dev)|~Mark yes (dev)|~Mark no (dev)|~Save last frames (dev)" },
             // Hip zone heights (user 2026-11-30: hips start too high): hidden
             // rows, set by dragging a hip hologram (the panel arrows are gone).
             { "Left hip height", RowKind::Number, "GestureHipLeftUpCm", nullptr, &bmvr::g_GestureHipUpCm[0], 2.f, -30.f, 20.f, "%+.0f cm" },
@@ -614,6 +871,18 @@ namespace
             { "", RowKind::Bind, nullptr, nullptr, nullptr, 0, 0, 0, "R.stickdown" },
             { "Stick sideways", RowKind::Info, nullptr, nullptr, nullptr, 0, 0, 0, "fixedR:stick" },
             { "GRAPHICS", RowKind::Tab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // The game's own options, read live and saved by the game (GameVideo above).
+            { "BLACK MESA VIDEO OPTIONS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Good for VR?", RowKind::Info, nullptr, nullptr, nullptr, 0, 0, 0, "game_video" },
+            { "Use recommended settings", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "game_video_fix" },
+            { "Sun shadows", RowKind::Choice, "game:sun", nullptr, &g_GameVideo[kGvSun].value, 1.f, 0.f, 5.f, "Off|Potato|Low|High|Ultra|Ridiculous" },
+            { "Dynamic lights", RowKind::Choice, "game:lights", nullptr, &g_GameVideo[kGvLights].value, 1.f, 0.f, 5.f, "Potato|Low|Medium|High|Ultra|Ridiculous" },
+            { "Dynamic shadows", RowKind::Choice, "game:shadows", nullptr, &g_GameVideo[kGvShadows].value, 1.f, 0.f, 4.f, "Off|Potato|Low|Medium|High" },
+            { "Shadow detail (memory)", RowKind::Choice, "game:shadowres", nullptr, &g_GameVideo[kGvShadowRes].value, 1.f, 0.f, 3.f, "Potato|Low|Medium|High" },
+            { "Shadow softness", RowKind::Choice, "game:shadowsoft", nullptr, &g_GameVideo[kGvShadowSoft].value, 1.f, 0.f, 2.f, "Low|Medium|High" },
+            { "God rays", RowKind::Choice, "game:godrays", nullptr, &g_GameVideo[kGvGodRays].value, 1.f, 0.f, 2.f, "Off|Low|High" },
+            { "Anti-aliasing (FXAA)", RowKind::Choice, "game:fxaa", nullptr, &g_GameVideo[kGvFxaa].value, 1.f, 0.f, 1.f, "Off|On" },
+            { "Warn when too heavy", RowKind::Toggle, "GameVideoWarn", &bmvr::g_GameVideoWarn, nullptr, 0, 0, 0, nullptr },
             { "PERFORMANCE", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Frame cap", RowKind::Choice, "FrameCap", nullptr, &bmvr::g_FrameCapMode, 1.f, 0.f, 2.f, "Off|Headset +10|2x headset" },
             // Below the headset rate: every frame shown twice (45 on 90 Hz) instead
@@ -630,6 +899,10 @@ namespace
             // for a frame that lands just after it picked one up (else that frame
             // shows a frame late: one repeat + one skip). 0 = off.
             { "Wait for a late frame", RowKind::Number, "HelperReadWaitMs", nullptr, &bmvr::g_HelperReadWaitMs, 0.25f, 0.f, 8.f, "%.2f ms" },
+            // Developer rows (2026-12-15): frames handed to SteamVR just past
+            // its pick-up point leave the headset side blocked, ~6 ms later per frame.
+            { "Late frame wait stops in time", RowKind::Toggle, "HelperWaitStopsEarly", &bmvr::g_HelperWaitStopsEarly, nullptr, 0, 0, 0, nullptr },
+            { "Headset frame timing", RowKind::Choice, "HelperPhaseMode", nullptr, &bmvr::g_HelperPhaseMode, 1.f, 0.f, 2.f, "Off|Keep fast|Force blocked" },
             // Coarser shading away from the centre: fixed = around each lens centre,
             // eye-tracked = where you look (lens centre while there is no gaze). The GPU
             // feature turns on at game start when this is not off; "Foveation now" says when a restart is needed.
@@ -676,6 +949,16 @@ namespace
             { "Glow smoothing", RowKind::Number, "GlowSmooth", nullptr, &bmvr::g_GlowSmooth, 0.05f, 0.f, 0.5f, "%.2f s" },
             { "Dark when hidden after", RowKind::Number, "GlowHideMs", nullptr, &bmvr::g_GlowHideMs, 10.f, 0.f, 500.f, "%.0f ms" },
             { "Reset glow values", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "glow_default" },
+            // The game's terrain blend cvars, read live (user 2026-12-16). minimal_mode and
+            // fast_normals are archived by the game and also set by its video menu; single_bump
+            // reloads materials, the overrides (-1 = follow the video options) force a mat_reload
+            // (minimal_mode_override mid-map broke the ground, 2026-11-30).
+            { "TERRAIN BLEND (GAME CVARS)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "r_4way_minimal_mode", RowKind::Choice, "cvar:r_4way_minimal_mode", nullptr, &g_Eng4WayMinimal, 1.f, 0.f, 2.f, "0: full|1: cheap G-buffer|2: cheap both" },
+            { "r_4way_force_single_bump", RowKind::Choice, "cvar:r_4way_force_single_bump", nullptr, &g_Eng4WaySingleBump, 1.f, 0.f, 1.f, "0: off|1: on" },
+            { "r_4way_use_fast_normals", RowKind::Choice, "cvar:r_4way_use_fast_normals", nullptr, &g_Eng4WayFastNormals, 1.f, 0.f, 1.f, "0: off|1: on" },
+            { "r_4way_minimal_mode_override", RowKind::Choice, "cvar:r_4way_minimal_mode_override", nullptr, &g_Eng4WayMinimalOverride, 1.f, -1.f, 2.f, "-1: auto|0: full|1: cheap G-buffer|2: cheap both" },
+            { "r_4way_use_fast_normals_override", RowKind::Choice, "cvar:r_4way_use_fast_normals_override", nullptr, &g_Eng4WayFastNormalsOverride, 1.f, -1.f, 1.f, "-1: auto|0: off|1: on" },
             { "DEBUG", RowKind::Tab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // "Show developer rows" first (user 2026-12-08), so it keeps its spot (top left)
             // when the rows below appear. Shows the DevSection groups (A/B switches, tests,
@@ -708,6 +991,9 @@ namespace
             // whether a scene is CPU- or GPU-limited.
             { "GPU timing in log", RowKind::Toggle, "GpuPassTiming", &bmvr::g_GpuPassTiming, nullptr, 0, 0, 0, nullptr },
             { "Blank eye", RowKind::Choice, nullptr, nullptr, &bmvr::g_DebugBlankEye, 1.f, 0.f, 2.f, "Off|Left|Right" },
+            // HEVR (hevr_render.h): the player body, experimental, by Z!LEX.
+            { "HEVR body (experimental)", RowKind::Toggle, "HevrNativeBody", &bmvr::g_HevrNativeBody, nullptr, 0, 0, 0, nullptr },
+            { "HEVR body backset", RowKind::Number, "HevrBodyBackset", nullptr, &bmvr::g_HevrBodyBackset, .5f, -12.f, 24.f, "%+.1f HU" },
             // Support-hand grab zones on two-handed guns as wire boxes (yellow, green = hand in
             // the zone, cyan = held). Not saved.
             { "Show grip zones", RowKind::Toggle, nullptr, &bmvr::g_DebugGripZones, nullptr, 0, 0, 0, nullptr },
@@ -888,7 +1174,8 @@ namespace
             // User 2026-11-28: the blur's 64 taps read as stacked layers that tilt with head yaw.
             { "God rays smooth layers", RowKind::Toggle, nullptr, &bmvr::g_GodRayJitter, nullptr, 0, 0, 0, nullptr },
             // User 2026-12-15: the sun disc gets oval off-centre. Disc and glow/ray fade apart for A/B.
-            { "God rays: round sun disc", RowKind::Toggle, "GodRayDiscWorld", &bmvr::g_GodRayDiscWorld, nullptr, 0, 0, 0, nullptr },
+            // 2026-12-22: also the moon sprite (rocket launch) and the Xen suns' flares.
+            { "Round suns and moons", RowKind::Toggle, "GodRayDiscWorld", &bmvr::g_GodRayDiscWorld, nullptr, 0, 0, 0, nullptr },
             { "God rays: level glow + ray fade", RowKind::Toggle, "GodRayFadeWorld", &bmvr::g_GodRayFadeWorld, nullptr, 0, 0, 0, nullptr },
             { "God rays samples (test)", RowKind::Choice, nullptr, nullptr, &bmvr::g_GodRaySamples, 1.f, 0.f, 3.f, "Game|32|16|128" },
             { "God rays blur size", RowKind::Choice, "GodRayBlurScale", nullptr, &bmvr::g_GodRayBlurScale, 1.f, 0.f, 2.f, "Full|Half|Quarter" },
@@ -925,7 +1212,11 @@ namespace
             // User 2026-12-06: tau/gluon two-handed felt smoothed. Off = support hand turns the gun (old,
             // default until headset-tested); saved.
             { "Tau/gluon: gun hand aims", RowKind::Toggle, "XenHandleGunHandAims", &bmvr::g_XenHandleGunHandAims, nullptr, 0, 0, 0, nullptr },
+            // User 2026-12-19: both controllers' rotations turn the gun, as a rigid handle held in two
+            // hands (no short lever). Overrides "gun hand aims"; share = support hand's weight.
+            { "Tau/gluon: hold like one rigid object", RowKind::Toggle, "XenHandleRigid", &bmvr::g_XenHandleRigid, nullptr, 0, 0, 0, nullptr },
             // With it on: 0 = the support hand does nothing, 1 = all its swing (= off).
+            // Rigid hold: the support hand's weight in the blend (0.5 = both alike).
             { "Tau/gluon: support hand share", RowKind::Number, "XenHandleSupportShare", nullptr, &bmvr::g_XenHandleSupportShare, 0.1f, 0.f, 1.f, "%.1f" },
             { "GRAB ZONES: FOLLOW YOUR BODY", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // Shoulder / hip / pouch zones turn with an estimated body direction
@@ -934,6 +1225,10 @@ namespace
             { "Body yaw: dead zone", RowKind::Number, "BodyYawDeadzoneDeg", nullptr, &bmvr::g_BodyYawDeadzoneDeg, 5.f, 0.f, 90.f, "%.0f\xB0" },
             { "Body yaw: hard limit", RowKind::Number, "BodyYawHardLimitDeg", nullptr, &bmvr::g_BodyYawHardLimitDeg, 5.f, 20.f, 180.f, "%.0f\xB0" },
             { "Body yaw: catch-up delay", RowKind::Number, "BodyYawCatchUpSec", nullptr, &bmvr::g_BodyYawCatchUpSec, 0.1f, 0.f, 5.f, "%.1f s" },
+            // Dynamic zones (user 2026-12-18): grip draws the zone's weapon, a long grip
+            // swaps the one you held into it. Off = old (grip puts the held one away).
+            { "Dynamic holster: long grip swaps", RowKind::Toggle, "DynamicHolsterLongSwap", &bmvr::g_DynamicHolsterLongSwap, nullptr, 0, 0, 0, nullptr },
+            { "Dynamic holster: swap hold time", RowKind::Number, "DynamicHolsterSwapSec", nullptr, &bmvr::g_DynamicHolsterSwapSec, 0.1f, 0.3f, 3.f, "%.1f s" },
             // Drawn at the bottom of every tab.
             { "Close", RowKind::Close, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // In the bottom bar, far left: resets the tab shown (second click confirms).
@@ -951,14 +1246,21 @@ namespace
             return false;
         static const char* kDev[] = {
             "LadderBodyFollowsArms", "LadderCentreHead", "LadderHandBack", "LadderHandWrap", "VrNearZ", "MenuHeightOffsetMeters", "MenuCursorSmoothSec",
-            "PickupPointing", "PickupCarryGlow",   // user 2026-12-15: not for players (walking over items still takes them)
+            "PickupCarryGlow",   // user 2026-12-15: not for players
             "ControlsPicture", "DamageFlashStrength", "VrHandsBlackMesaScale", "VrGunRightHand", "VrEngineOffHand", "VrHandsRollDeg",
             "HandHudUp", "HandHudForward", "HandHudSide", "HandHudTilt", "HandHudRoll",
-            "ScopeRaiseMeters", "ScopeGunSmoothSec", "ThrowStroke", "MountedGunGain", "LastShotHapticStrength", "DryFireHapticStrength", "VrClipHandPose", "VrClipHandSnap",
-            "VrCrosshairScale", "VrLaserWidth", "FlashlightPitchOffset", "FlashlightYawOffset", "OffhandGunCollision", "XenHandleGunHandAims", "XenHandleSupportShare", "StopBrake", "ValveUseButton", "ValveHandTurnDeg", "ButtonFingerStraight", "ButtonThumbCurl", "ButtonFingerBaseBend", "ButtonFingerBaseSide", "ButtonFingerBaseTwist", "ButtonFingerMidBend", "ButtonFingerMidSide", "ButtonFingerMidTwist", "ButtonFingerTipBend", "ButtonFingerTipSide", "ButtonFingerTipTwist", "ButtonFlatStraight", "ButtonFlatBend", "ButtonFlatSpread", "ButtonFlatThumbCurl", "ButtonFlatThumbSwing", "ButtonPalmFwd", "ButtonPalmSide", "ButtonPalmUp", "ButtonPalmRadius", "ButtonSlamSpeed", "PhysicalXenLevers", "XenLeverLength", "XenLeverGain",
+            "ScopeRaiseMeters", "ScopeGunSmoothSec", "ScopeMotionSmoothing", "ScopeMotionSmoothingStrength", "VirtualStock", "VirtualStockXen", "HevrNativeBody", "HevrBodyBackset", "ThrowStroke", "MountedGunGain", "LastShotHapticStrength", "DryFireHapticStrength", "VrClipHandPose", "VrClipHandSnap",
+            "VrCrosshairScale", "VrAimDotWorld", "VrAimDotWorldGlow", "VrAimDotWorldGlowSize", "VrAimDotWorldContrast", "VrAimDotWorldSolid", "VrLaserWidth", "FlashlightPitchOffset", "FlashlightYawOffset", "FlashlightHandAheadCm", "OffhandGunCollision", "XenHandleGunHandAims", "XenHandleRigid", "XenHandleSupportShare", "StopBrake", "ValveUseButton", "ValveHandTurnDeg", "ButtonFingerStraight", "ButtonThumbCurl", "ButtonPressDepth", "ButtonFingerBaseBend", "ButtonFingerBaseSide", "ButtonFingerBaseTwist", "ButtonFingerMidBend", "ButtonFingerMidSide", "ButtonFingerMidTwist", "ButtonFingerTipBend", "ButtonFingerTipSide", "ButtonFingerTipTwist", "ButtonFlatStraight", "ButtonFlatBend", "ButtonFlatSpread", "ButtonFlatThumbCurl", "ButtonFlatThumbSwing", "ButtonPalmFwd", "ButtonPalmSide", "ButtonPalmUp", "ButtonPalmRadius", "ButtonSlamSpeed", "VentSmashSpeed", "VentSmashDamage", "PhysicalXenLevers", "XenLeverLength", "XenLeverGain",
+            "RoomscaleCloserGapCm", "RoomscaleCloserPlainGapCm", "RoomscaleCloserUseM",
+            "PropBodySlim",   // user 2026-12-22: developer toggle, off
+            "RoomscaleLeanCm",   // lean distance: developer tuning (2026-12-21)
+            "PhysicalDoors",   // user 2026-12-20: developer toggle, off, hidden from players
+            "LadderPullOver",  // user 2026-12-20: developer row, off; shown to a player who turned it on (DevRowShownChanged)
+            "PhysicalTramLever", "TramHoldRider",
+            "DoorUseButton", "DoorPushHand", "DoorPushGun", "DoorPushBody", "DoorPushGapHu", "DoorBodyGapHu", "DoorFriction", "DoorDrag", "DoorMaxSpeed", "DoorBarKick", "DoorThrow", "DoorHandSmash",
             "ValveTuneRimOutCm", "ValveTuneTowardCm", "ValveTuneKnucklesCm", "ValveTuneWristCm", "ValveTuneRollDeg", "ValveTuneTiltDeg", "ValveTuneCurl", "ValveTuneThumbCurl", "ValveTuneThumbSwingDeg",
-            "ThrowByWeight", "ThrowBreaksCrates", "ThrowCrateEnergyScale", "CarryFlareScale", "CarryFlareTilt", "CarryFlareGrip", "CarryFlareForward", "CarryFlareUp", "CarryFlareLeft", "CarryFlareFingerCurl", "CarryFlareThumbCurl", "CarryFlareThumbSwing",
-            "McDupSkip", "HandoffThread", "HelperReadWaitMs", "MsaaParticles1x", "FxaaSubpixel", "FxaaEdgeThreshold", "FxaaEdgeThresholdMin",
+            "ThrowByWeight", "ThrowBreaksCrates", "ThrowCrateEnergyScale", "CarryCrateEnergyScale", "CrateRearmFirstImpact", "LetGoPassesHands", "CarryFlareScale", "CarryFlareTilt", "CarryFlareSideTilt", "CarryFlareGrip", "CarryFlareForward", "CarryFlareUp", "CarryFlareLeft", "CarryFlareFingerCurl", "CarryFlareIndexCurl", "CarryFlareThumbCurl", "CarryFlareThumbSwing",
+            "McDupSkip", "HandoffThread", "HelperReadWaitMs", "HelperWaitStopsEarly", "HelperPhaseMode", "MsaaParticles1x", "FxaaSubpixel", "FxaaEdgeThreshold", "FxaaEdgeThresholdMin",
             "EnvmapScaleWorld", "EnvmapScaleModels", "LodBias",
             "FlareFadeAngle", "FlareLightScale", "FlareHazeScale", "FlareHazeMinSize", "FlareGhostScale", "flare_default",
             "GlowSmooth", "GlowHideMs", "glow_default",
@@ -968,6 +1270,7 @@ namespace
             "FastFireAfterReload", "CrowbarFastRefire", "ShotgunSlamFire",
             "RideYawSmoothSec", "WeaponMenuOldLook",
             "GunWeight", "GunWeightTwoHand", "GunWeightCrisp", "GunWeightDroop", "GunWeightLift", "RecoilReturn",
+            "GunWeightReleaseHold", "GunWeightReleaseSec",
         };
         for (const char* d : kDev)
             if (std::strcmp(k, d) == 0)
@@ -1001,6 +1304,14 @@ namespace
     char g_PanelSystem[64] = {};
     bool g_BindsChanged = false;     // saved on close (Bind.<family>.* keys)
     int g_PickerRow = -1;            // Bind row whose action picker is open
+    // First-start setup wizard: the page shown, -1 = the normal panel. Set by the
+    // game thread, read by the render thread's paint.
+    std::atomic<int> g_Wiz{ -1 };
+    // GUNS page: no style is highlighted until the player picks one (user 2026-12-22:
+    // let them choose, no default). On the first start Next waits for the pick; "Run
+    // setup again" may keep the style it has.
+    std::atomic<bool> g_WizGunPicked{ false };
+    bool WizNeedsGunPick() { return g_Wiz == 3 && !g_WizGunPicked && !bmvr::g_VrWelcomeSeen; }   // 3 = kWizGuns
 
     // Left/right swapped in a label (left-handed mode: the gesture slots and
     // controller headings are by role, the words by side).
@@ -1572,6 +1883,9 @@ namespace
         if (PanelNoDevTest())
             return false;
         const auto& rows = Rows();
+        // A tuned HEVR fit is private to the developer panel, even when changed.
+        if (rows[i].f == &bmvr::g_HevrBodyBackset)
+            return false;
         if (g_DevShownSticky.size() != rows.size())
             g_DevShownSticky.assign(rows.size(), 0);
         if (g_DevShownSticky[i])
@@ -1592,6 +1906,25 @@ namespace
         return IsDevRowAt(i) && !DevRowShownChanged(i);
     }
 
+    // Rows whose default is not r.defF: per weapon / per lever model.
+    bool RowOwnDefault(const Row& r, float& def)
+    {
+        if (bmvr::AmmoHudRowDefault(r.f, def) || bmvr::LeverGripRowDefault(r.f, def))
+            return true;
+        if (!r.f || (r.f != &bmvr::g_VmTuneSeatCm && r.f != &bmvr::g_VmTuneSeatDeg))
+            return false;
+        float cm = 0.f, deg = 0.f;
+        bmvr::HeldWeaponSeatDefaults(cm, deg);
+        def = r.f == &bmvr::g_VmTuneSeatCm ? cm : deg;
+        return true;
+    }
+    // What a reset puts a Number / Choice row back to.
+    float RowDefault(const Row& r)
+    {
+        float def = 0.f;
+        return RowOwnDefault(r, def) ? def : r.defF;
+    }
+
     int ResetTabRows(int tab)
     {
         std::vector<Row>& rows = Rows();
@@ -1610,6 +1943,8 @@ namespace
             Row& r = rows[i];
             if (DevRowHidden(i))
                 continue;   // hidden developer row: left as it is
+            if (IsGameValueKey(r.key))
+                continue;   // the game's own value: no default here
             if (r.kind == RowKind::Bind)
                 binds = true;
             char cmd[96]{};
@@ -1626,49 +1961,15 @@ namespace
                 Game::logMsg("VR settings reset: %s -> %s", r.label, r.defB ? "on" : "off");
                 ++changed;
             }
-            else if (float ammoDef = 0.f; (r.kind == RowKind::Number || r.kind == RowKind::Choice) && bmvr::AmmoHudRowDefault(r.f, ammoDef))
+            else if ((r.kind == RowKind::Number || r.kind == RowKind::Choice) && r.f && std::fabs(*r.f - RowDefault(r)) > 1e-4f)
             {
-                // Per-weapon ammo HUD rows: back to the held weapon's built-in values.
-                if (std::fabs(*r.f - ammoDef) > 1e-4f)
-                {
-                    *r.f = ammoDef;
-                    Game::logMsg("VR settings reset: %s -> %g", r.label, ammoDef);
-                    ++changed;
-                }
-            }
-            else if (float leverDef = 0.f; r.kind == RowKind::Number && bmvr::LeverGripRowDefault(r.f, leverDef))
-            {
-                // Per-model lever grip rows: back to the held lever's built-in values.
-                if (std::fabs(*r.f - leverDef) > 1e-4f)
-                {
-                    *r.f = leverDef;
-                    Game::logMsg("VR settings reset: %s -> %g", r.label, leverDef);
-                    ++changed;
-                }
-            }
-            else if ((r.kind == RowKind::Number || r.kind == RowKind::Choice) && r.f
-                && (r.f == &bmvr::g_VmTuneSeatCm || r.f == &bmvr::g_VmTuneSeatDeg))
-            {
-                // Per-weapon seat rows: back to the held weapon's built-in values.
-                float cm = 0.f, deg = 0.f;
-                bmvr::HeldWeaponSeatDefaults(cm, deg);
-                const float want = r.f == &bmvr::g_VmTuneSeatCm ? cm : deg;
-                if (std::fabs(*r.f - want) > 1e-4f)
-                {
-                    *r.f = want;
-                    Game::logMsg("VR settings reset: %s -> %g", r.label, want);
-                    ++changed;
-                }
-            }
-            else if ((r.kind == RowKind::Number || r.kind == RowKind::Choice) && r.f && std::fabs(*r.f - r.defF) > 1e-4f)
-            {
-                *r.f = r.defF;
+                *r.f = RowDefault(r);
                 if (IsEngineCvarKey(r.key))
                 {
-                    _snprintf(cmd, sizeof(cmd) - 1, "%s %g", r.key + 5, r.defF);
+                    _snprintf(cmd, sizeof(cmd) - 1, "%s %g", r.key + 5, *r.f);
                     cvars.emplace_back(cmd);
                 }
-                Game::logMsg("VR settings reset: %s -> %g", r.label, r.defF);
+                Game::logMsg("VR settings reset: %s -> %g", r.label, *r.f);
                 ++changed;
             }
         }
@@ -2033,6 +2334,23 @@ namespace
             StyleSetValue(s.fields[k], p.v[k]);
         Game::logMsg("VR settings: %s preset = %s (%s)", s.logName, p.name, StyleCustomNow(s).c_str());
     }
+    // Straight to preset i (setup wizard cards); a Custom mix is kept as in StyleNext.
+    void StylePick(const StyleSet& s, int i)
+    {
+        const int cur = StyleIndex(s);
+        if (cur == i)
+            return;
+        if (cur < 0)
+        {
+            *s.custom = StyleCustomNow(s);
+            const bool ok = WriteConfigValues({ { s.customKey, *s.custom } }, {});
+            Game::logMsg("VR settings: %s Custom kept (%s)%s", s.logName, s.custom->c_str(), ok ? "" : ", NOT saved");
+        }
+        const StylePreset& p = s.presets[i];
+        for (size_t k = 0; k < s.fields.size(); ++k)
+            StyleSetValue(s.fields[k], p.v[k]);
+        Game::logMsg("VR settings: %s preset = %s (%s)", s.logName, p.name, StyleCustomNow(s).c_str());
+    }
     // Changed marks with presets (user 2026-12-14): a preset row is amber when it is
     // not on its default preset; the rows it covers are amber only under Custom (then
     // against their defaults = the default preset), not because another preset set them.
@@ -2063,6 +2381,8 @@ namespace
     {
         if (!r.f || !r.fmt || r.step <= 0.f)
             return {};
+        if (*r.f == kEngUnread && IsGameValueKey(r.key))
+            return "not read";
         int idx = static_cast<int>(std::lround((*r.f - r.lo) / r.step));
         const char* p = r.fmt;
         while (idx > 0 && *p)
@@ -2093,7 +2413,7 @@ namespace
                 name += w >= 0 && o ? " (" + (oe ? std::string(o, oe) : std::string(o)) + ")" : " (empty)";
             }
         if (g_DefaultsCaptured && std::lround((*r.f - r.lo) / r.step) == std::lround((r.defF - r.lo) / r.step))
-            name += " (default)";
+            name += GameVideoIndex(r.key) >= 0 ? " (recommended)" : " (default)";
         return name;
     }
 
@@ -2313,6 +2633,181 @@ namespace
         }
         return out;
     }
+    // ---- First-start setup wizard ----
+    // Pages over the same settings as the tabs: each page shows some of the
+    // panel's own rows (left column, what they do at the right) through a layout
+    // of its own, plus big choice cards and Back / Skip / Next. Clicks on rows
+    // take the normal path, so a page and its tab cannot disagree.
+    // Order (user 2026-12-22): comfort first, then how to play, then what the buttons and body spots do.
+    enum WizPage { kWizWelcome, kWizComfort, kWizMovement, kWizGuns, kWizControls, kWizGestures, kWizReady, kWizPages };
+    static_assert(kWizGuns == 3, "WizNeedsGunPick");
+    const char* const kWizTitle[kWizPages] = { "WELCOME TO BLACK MESA VR", "COMFORT", "MOVEMENT", "GUNS AND ITEMS", "CONTROLS", "GESTURES", "READY" };
+    const char* const kWizIntro[kWizPages] = {
+        nullptr,   // WizIntro: names the pointing hand
+        "Get comfortable. Not sure about one? The settings shown now are fine for most players.",
+        "How do you want to turn and walk?",
+        "How much of handling a gun do you want to do yourself?",
+        "These are your buttons. Click a line in a card to change what it does, or pick another preset.",
+        "Spots on your body: bring a hand to one and squeeze the grip. A spot lights up here while your hand is in it.\n"
+        "Click a line to change what it does. Spot in the wrong place? Hold the grip in it and move it.",
+        "You are all set. Good to know:",
+    };
+    // The pointer is on the gun hand, so it changes sides with the first choice.
+    const char* WizIntro(int page)
+    {
+        if (page != kWizWelcome)
+            return kWizIntro[page];
+        return bmvr::g_LeftHanded
+            ? "A few quick choices to get you started. Point with the left controller and pull its trigger.\nWhich hand holds your gun?"
+            : "A few quick choices to get you started. Point with the right controller and pull its trigger.\nWhich hand holds your gun?";
+    }
+    struct WizRow { int page; const char* id; const char* help; };   // id = config key, or label of a row without one
+    const WizRow kWizRows[] = {
+        { kWizMovement, "SnapTurnAngle", "Snap turning: how far one flick turns you." },
+        { kWizMovement, "TurnSpeed", "Smooth turning: how fast the stick turns you." },
+        { kWizMovement, "WalkDir", "Head: stick forward walks where you look.\nMove hand: it walks where your walking-stick hand points." },
+        { kWizComfort, "HeightOffset", "Playing seated? Raise your view until you feel\nas tall as you should be." },
+        { kWizComfort, "PhysicalCrouch", "Duck in real life to crouch in the game. Leave it off when\nseated. The crouch button works either way." },
+        { kWizComfort, "FollowRideYaw", "On: your view turns along when a train takes a corner.\nOff: you keep facing the same way. Try off if rides feel bad." },
+        { kWizComfort, "FollowScriptedCamera", "On: cutscenes that move the camera move your view too.\nTry off if those scenes feel bad." },
+        { kWizComfort, "MenuRoomFront", "On: the main and pause menu open at the front of\nyour play area. Off: they open where you are looking." },
+        { kWizGuns, "AimMarker", "Shows where your gun points. Each style above sets its own;\nchange it here if you like." },
+        { kWizGuns, "PickupPointing", "Point a free hand at an item: it glows, and Use takes it.\nWalking over items still picks them up too." },
+        { kWizControls, "Preset", "Ready-made button layouts." },
+    };
+    // Choice cards; `lines` split at '\n'.
+    struct WizCard { int page; const char* title; const char* lines; };
+    const WizCard kWizCards[] = {
+        { kWizWelcome, "Left hand", "Gun in your left hand.\nThe sticks, the buttons and this\npointer change sides too." },
+        { kWizWelcome, "Right hand", "Gun in your right hand.\nWalk with the left stick,\nturn with the right stick." },
+        { kWizMovement, "Smooth turning", "The stick turns you evenly, as in a flat game.\nCan feel uneasy if you are new to VR." },
+        { kWizMovement, "Snap turning", "Each flick of the stick turns you in one step.\nEasier on the stomach." },
+        { kWizGuns, "Arcade", "Reload with a button press.\nRed dot to aim with.\nNothing to learn, all action." },
+        { kWizGuns, "Casual", "Magazines, bolts and pumps by\nhand, but forgiving: parts fit easily\nand your hand only grabs them\nwhen a reload needs it.\nRed dot to aim with." },
+        { kWizGuns, "Simulation", "The same steps, but strict:\nmagazines need a precise fit, and\nyou can grab the bolt or magazine\nany time, also by accident.\nAim with the gun's own sights." },
+    };
+    constexpr int kWizCardCount = static_cast<int>(sizeof(kWizCards) / sizeof(kWizCards[0]));
+    // Hover ids of what is not a row: kWizElem + card index, and the bottom buttons.
+    constexpr int kWizElem = 2000, kWizBack = 2100, kWizSkip = 2101, kWizNext = 2102;
+    constexpr int kWizIntroY = kHeaderPx + 4;
+    constexpr int kWizCardY = kContentTop + 32, kWizCardH = 384;
+    constexpr int kWizRowPitch = 112;
+    constexpr int kWizNavH = 88;
+    // READY page: "<button>" + what it does; filled on the game thread when the page opens.
+    struct WizReadyLine { char button[64]; char what[160]; };
+    WizReadyLine g_WizReady[5] = {};
+
+    bool WizHasCards(int page) { return page == kWizWelcome || page == kWizMovement || page == kWizGuns; }
+    int WizRowsY(int page) { return WizHasCards(page) ? kWizCardY + kWizCardH + 72 : kContentTop + 32; }
+    int WizFindRow(const char* id)
+    {
+        const auto& rows = Rows();
+        for (int pass = 0; pass < 2; ++pass)
+            for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+            {
+                const char* v = pass == 0 ? rows[i].key : rows[i].label;
+                if (v && !IsHeading(rows[i].kind) && std::strcmp(v, id) == 0)
+                    return i;
+            }
+        return -1;
+    }
+    // Card `i`'s choice is the one set now.
+    bool WizCardOn(int i)
+    {
+        const WizCard& c = kWizCards[i];
+        const bool first = i == 0 || kWizCards[i - 1].page != c.page;
+        if (c.page == kWizWelcome)
+            return bmvr::g_LeftHanded == first;   // left hand = left card (user 2026-12-22)
+        if (c.page == kWizMovement)
+            return bmvr::g_SnapTurning != first;
+        if (!g_WizGunPicked)
+            return false;
+        const StyleSet* s = FindStyleSet("gunplay");
+        const int at = s ? StyleIndex(*s) : -1;
+        return at >= 0 && std::strcmp(s->presets[at].name, c.title) == 0;
+    }
+    // One layout per page, all the same height, so the buttons at the bottom stay
+    // put and nothing is rebuilt under the render thread when the page changes.
+    // Page rows get tab 0 (OpenSetupWizard shows tab 0), all others are hidden.
+    const Layout& WizLayout(int page, int want)
+    {
+        static Layout s_l[kWizPages];
+        static int s_for = -1;
+        if (s_for == want)
+            return s_l[page];
+        const auto& rows = Rows();
+        const int n = static_cast<int>(rows.size());
+        int content = PickerGridY() + ((bmvr::kBindActionCount + kPickerCols - 1) / kPickerCols) * (kPickerCellH + kPickerGap)
+            + 16 + kPickerCellH + 16;
+        for (int p = 0; p < kWizPages; ++p)
+        {
+            Layout& l = s_l[p];
+            l.tab.assign(n, -2);
+            for (std::vector<int>* v : { &l.col, &l.top, &l.x0, &l.x1, &l.folded })
+                v->assign(n, 0);
+            int y = WizRowsY(p);
+            for (const WizRow& w : kWizRows)
+            {
+                const int i = w.page == p ? WizFindRow(w.id) : -1;
+                if (i < 0)
+                    continue;
+                l.tab[i] = 0;
+                l.top[i] = y;
+                y += kWizRowPitch;
+            }
+            if (p == kWizControls)
+            {
+                // Both controllers as on the CONTROLS tab (pictures, or the button
+                // list), without its other sections.
+                const Layout base = BuildLayout(false);
+                int col = -1, cy[2] = { y, y };
+                for (int i = 0; i < n; ++i)
+                {
+                    const Row& r = rows[i];
+                    if (IsHeading(r.kind) || r.kind == RowKind::Tab)
+                        col = !r.fmt ? -1 : std::strcmp(r.fmt, "bind_head_left") == 0 ? 0
+                            : std::strcmp(r.fmt, "bind_head_right") == 0 ? 1 : -1;
+                    if (col < 0 || base.tab[i] < 0 || r.kind == RowKind::ColumnBreak || IsDevRowAt(static_cast<size_t>(i)))
+                        continue;
+                    l.tab[i] = 0;
+                    l.col[i] = col;
+                    l.top[i] = cy[col];
+                    cy[col] += RowHeight(r);
+                }
+                y = (std::max)(cy[0], cy[1]);
+            }
+            if (p == kWizGestures)
+            {
+                // The GESTURES tab's body figure with its cards, both columns.
+                for (int i = 0; i < n; ++i)
+                    if (rows[i].kind == RowKind::GestureFigure)
+                    {
+                        l.tab[i] = 0;
+                        l.col[i] = rows[i].fmt && rows[i].fmt[0] == 'R' ? 1 : 0;
+                        l.top[i] = y;
+                    }
+                y += kGestureFigureH;
+            }
+            content = (std::max)(content, y);
+        }
+        for (Layout& l : s_l)
+        {
+            l.contentMax = content;
+            l.closeTop = content + 16;
+            l.bottom = l.closeTop + kWizNavH + 8;
+        }
+        s_for = want;
+        return s_l[page];
+    }
+
+    int LayoutWant()
+    {
+        // Rebuilt when developer rows or the detected controller (its buttons) change.
+        return (bmvr::g_PanelDevRows ? 1 : 0) | static_cast<int>(g_PanelFamily << 1)
+            | static_cast<int>(((g_PanelRaw[0] >> 16) & 0xF) << 8) | static_cast<int>(((g_PanelRaw[1] >> 16) & 0xF) << 12)
+            | (PictureShown(0) ? 1 << 16 : 0) | (PictureShown(1) ? 1 << 17 : 0)
+            | (bmvr::MoveStickRight(g_PanelFamily) ? 1 << 18 : 0) | (GunHandNoteShown() ? 1 << 19 : 0);
+    }
     // Content bottom every tab shares: the tallest tab without developer rows.
     // With developer rows on, only a tab that grows past it (DEBUG) makes the
     // panel taller while it is shown; the other tabs keep their normal size
@@ -2323,11 +2818,9 @@ namespace
         static Layout l;
         static int s_builtFor = -1;
         static int s_tabFor = -1;
-        // Rebuilt when developer rows or the detected controller (its buttons) change.
-        const int want = (bmvr::g_PanelDevRows ? 1 : 0) | static_cast<int>(g_PanelFamily << 1)
-            | static_cast<int>(((g_PanelRaw[0] >> 16) & 0xF) << 8) | static_cast<int>(((g_PanelRaw[1] >> 16) & 0xF) << 12)
-            | (PictureShown(0) ? 1 << 16 : 0) | (PictureShown(1) ? 1 << 17 : 0)
-            | (bmvr::MoveStickRight(g_PanelFamily) ? 1 << 18 : 0) | (GunHandNoteShown() ? 1 << 19 : 0);
+        const int want = LayoutWant();
+        if (const int wiz = g_Wiz; wiz >= 0)
+            return WizLayout(wiz, want);
         // Changed developer rows shown with "Show developer rows" off: how many
         // (re-counted at most every 200 ms) and the open count that clears them.
         static int s_devSig = 0, s_devSigFor = -1;
@@ -2397,6 +2890,12 @@ namespace
             return false;
         };
         using namespace bmvr;
+        if (IsGameValueKey(r.key))
+            return r.f && *r.f == kEngUnread;   // not read (or the game no longer has it)
+        if (is({ "game_video_fix" }))
+            return GameVideoCount(1) + GameVideoCount(2) == 0;
+        if (is({ "AimMarker" }))
+            return WizNeedsGunPick();   // the style picked sets it
         if (is({ "SnapTurnAngle" }))
             return !g_SnapTurning;
         if (is({ "TurnSpeed" }))
@@ -2407,20 +2906,28 @@ namespace
             return !g_PhysicalValves && !g_PhysicalLevers;
         if (is({ "ValveHandTurnDeg" }))
             return !g_PhysicalValves;
-        if (is({ "PhysicalXenLevers" }))
+        if (is({ "DoorUseButton", "DoorPushHand", "DoorPushGun", "DoorPushBody", "DoorPushGapHu", "DoorBodyGapHu", "DoorFriction", "DoorDrag", "DoorMaxSpeed", "DoorBarKick", "DoorThrow", "DoorHandSmash" }))
+            return !g_PhysicalDoors;
+        if (is({ "PhysicalXenLevers", "PhysicalTramLever" }))
             return !g_PhysicalLevers;
-        if (is({ "ButtonFingerStraight", "ButtonThumbCurl", "ButtonFingerBaseBend", "ButtonFingerBaseSide", "ButtonFingerBaseTwist", "ButtonFingerMidBend", "ButtonFingerMidSide", "ButtonFingerMidTwist", "ButtonFingerTipBend", "ButtonFingerTipSide", "ButtonFingerTipTwist", "ButtonSlamSpeed" }))
+        if (is({ "ButtonFingerStraight", "ButtonThumbCurl", "ButtonPressDepth", "ButtonFingerBaseBend", "ButtonFingerBaseSide", "ButtonFingerBaseTwist", "ButtonFingerMidBend", "ButtonFingerMidSide", "ButtonFingerMidTwist", "ButtonFingerTipBend", "ButtonFingerTipSide", "ButtonFingerTipTwist", "ButtonSlamSpeed" }))
             return !g_PhysicalSmallButtons;   // charger hand/palm rows (ButtonFlat*, ButtonPalm*) stay: chargers are always on
+        if (is({ "VentSmashSpeed", "VentSmashDamage" }))
+            return !g_PhysicalVents;
         if (is({ "XenLeverLength", "XenLeverGain" }))
             return !g_PhysicalLevers || !g_PhysicalXenLevers;
         if (is({ "OffhandGunCollision" }))
             return !g_WeaponCollision;
-        if (is({ "FlashlightPitchOffset", "FlashlightYawOffset" }))
+        if (is({ "FlashlightPitchOffset", "FlashlightYawOffset", "FlashlightHandAheadCm" }))
             return g_FlashlightFrom >= 1.5f;
         if (is({ "PhysicalCrouchDropCm" }))
             return !g_PhysicalCrouch;
-        if (is({ "RoomscaleDeadzoneCm" }))
+        if (is({ "RoomscaleDeadzoneCm", "RoomscaleLean" }))
             return !g_Roomscale;
+        if (is({ "RoomscaleLeanCm", "RoomscaleCloser" }))
+            return !g_Roomscale || !g_RoomscaleLean;
+        if (is({ "RoomscaleCloserGapCm", "RoomscaleCloserPlainGapCm", "RoomscaleCloserUseM" }))
+            return !g_Roomscale || !g_RoomscaleLean || !g_RoomscaleCloser;
         if (is({ "DamageFlashStrength" }))
             return !g_DamageFlash;
         if (is({ "HandHudSize", "HandHudUp", "HandHudForward", "HandHudSide", "HandHudTilt", "HandHudRoll", "AmmoHudLayout", "AmmoHudScale", "HudLeadingZeros" }))
@@ -2430,12 +2937,22 @@ namespace
             return !g_PhysicalWeapons;
         if (is({ "MotionSmoothingStrength" }))
             return !g_MotionSmoothing;
+        if (is({ "VirtualStockXen" }))
+            return g_VirtualStock < 0.5f;
+        if (is({ "ScopeMotionSmoothingStrength" }))
+            return g_ScopeMotionSmoothing < 0.5f;
         if (is({ "VrRecoilScale", "VrRecoilTwoHand", "RecoilClimb", "RecoilClimbTwoHand", "RecoilClimbShots", "RecoilClimbWander" }))
             return !g_VrRecoil;
-        if (is({ "GunWeightTwoHand", "GunWeightCrisp", "GunWeightDroop", "GunWeightLift", "RecoilReturn" }))
+        if (is({ "GunWeightTwoHand", "GunWeightCrisp", "GunWeightDroop", "GunWeightLift", "RecoilReturn", "GunWeightReleaseHold" }))
             return g_GunWeight <= 0.f;
+        if (is({ "GunWeightReleaseSec" }))
+            return g_GunWeight <= 0.f || !g_GunWeightReleaseHold;
         if (is({ "VrCrosshairScale" }))
             return AimMarkerMode() == 0;
+        if (is({ "VrAimDotWorld" }))
+            return AimMarkerMode() == 0 || !g_VrCrosshairDot;
+        if (is({ "VrAimDotWorldGlow", "VrAimDotWorldGlowSize", "VrAimDotWorldContrast", "VrAimDotWorldSolid" }))
+            return AimMarkerMode() == 0 || !g_VrCrosshairDot || !g_VrAimDotWorld;
         if (is({ "VrLaserWidth" }))
             return !AimLaserBeamOn();
         if (is({ "LastShotHapticStrength" }))
@@ -2460,9 +2977,10 @@ namespace
     {
         const auto& rows = Rows();
         const Layout& l = GetLayout();
+        const bool wiz = g_Wiz >= 0;   // no tab bar, Reset or Close there
         const int c = px < kColW ? 0 : 1;
         // Bottom bar, far left: "Reset tab" (only while something on the tab is changed).
-        for (int i = static_cast<int>(rows.size()) - 1; i >= 0; --i)
+        for (int i = static_cast<int>(rows.size()) - 1; i >= 0 && !wiz; --i)
             if (r_IsTabReset(rows[i]))
             {
                 if (px >= l.x0[i] && px < l.x1[i] && py >= l.top[i] && py < l.top[i] + kRowPx)
@@ -2474,6 +2992,8 @@ namespace
             const RowKind k = rows[i].kind;
             if (k == RowKind::Tab || k == RowKind::Close)
             {
+                if (wiz)
+                    continue;
                 const int h = k == RowKind::Tab ? kTabPx : kRowPx;
                 if (px >= l.x0[i] && px < l.x1[i] && py >= l.top[i] && py < l.top[i] + h)
                     return i;
@@ -2488,13 +3008,63 @@ namespace
                 if (k == RowKind::GestureFigure)
                     return GestureFigureHit(rows[i].fmt && rows[i].fmt[0] == 'R', px, py - l.top[i]);
                 if (IsHeading(k))
-                    return bmvr::g_PanelDevRows ? i : -1;   // folds (developer rows on)
+                    return bmvr::g_PanelDevRows && !wiz ? i : -1;   // folds (developer rows on)
                 return (k == RowKind::Info || RowDisabled(rows[i])) ? -1 : i;
             }
         }
         return -1;
     }
     int TexH() { return GetLayout().bottom + 16; }
+    // Setup wizard: a card or bottom button (kWizElem ids) in texture px; empty = not on this page.
+    RECT WizElemRect(int page, int e)
+    {
+        if (e >= kWizElem && e < kWizElem + kWizCardCount)
+        {
+            const int i = e - kWizElem;
+            if (kWizCards[i].page != page)
+                return RECT{};
+            int count = 0, at = 0;
+            for (int k = 0; k < kWizCardCount; ++k)
+                if (kWizCards[k].page == page)
+                {
+                    at += k < i ? 1 : 0;
+                    ++count;
+                }
+            constexpr int kGap = 32;
+            const int w = (kTexW - 80 - (count - 1) * kGap) / count;
+            const int x = 40 + at * (w + kGap);
+            return RECT{ x, kWizCardY, x + w, kWizCardY + kWizCardH };
+        }
+        const int y0 = GetLayout().closeTop, y1 = y0 + kWizNavH;
+        if (e == kWizBack && page > 0)
+            return RECT{ 40, y0, 440, y1 };
+        if (e == kWizSkip && page < kWizPages - 1)
+            return RECT{ kTexW / 2 - 200, y0, kTexW / 2 + 200, y1 };
+        if (e == kWizNext)
+            return RECT{ kTexW - 540, y0, kTexW - 40, y1 };
+        return RECT{};
+    }
+    const char* WizElemName(int page, int e)
+    {
+        return e == kWizBack ? "Back" : e == kWizSkip ? "Skip setup"
+            : e == kWizNext ? (page == kWizPages - 1 ? "Start playing" : "Next") : kWizCards[e - kWizElem].title;
+    }
+    // Elements of `page` for which fn(id, rect) is true; -1 = none.
+    template <class F> int WizElemFind(int page, F fn)
+    {
+        for (int k = 0; k < kWizCardCount + 3; ++k)
+        {
+            const int e = k < kWizCardCount ? kWizElem + k : kWizBack + (k - kWizCardCount);
+            const RECT r = WizElemRect(page, e);
+            if (r.right > r.left && fn(e, r))
+                return e;
+        }
+        return -1;
+    }
+    int WizElemAt(int page, int px, int py)
+    {
+        return WizElemFind(page, [&](int e, const RECT& r) { return !(e == kWizNext && WizNeedsGunPick()) && px >= r.left && px < r.right && py >= r.top && py < r.bottom; });
+    }
     float PanelHeightHu() { return kPanelWidthHu * static_cast<float>(TexH()) / kTexW; }
     // The panel grows with the tallest tab, so it moves back instead of making
     // you look far up and down (two columns keep it near the minimum distance).
@@ -2517,6 +3087,8 @@ namespace
     {
         if (!g_DefaultsCaptured)
             return false;
+        if (IsGameValueKey(r.key))
+            return true;
         if (r.kind == RowKind::Toggle)
             return r.b && *r.b == r.defB;
         return r.f && std::fabs(*r.f - r.defF) <= 1e-4f * (std::max)(1.f, std::fabs(r.defF));
@@ -2537,17 +3109,44 @@ namespace
             return false;   // set by a named preset: the preset row carries the mark
         // Key-less rows (bmvr_* fixes, tests, tuning) count too: "Reset tab" puts them back,
         // so they must be marked and counted (user 2026-11-22: render fixes were not).
-        if (float ammoDef = 0.f; bmvr::AmmoHudRowDefault(r.f, ammoDef))
-            return std::fabs(*r.f - ammoDef) > 1e-4f;
-        if (float leverDef = 0.f; bmvr::LeverGripRowDefault(r.f, leverDef))
-            return std::fabs(*r.f - leverDef) > 1e-4f;
-        if (r.f && (r.f == &bmvr::g_VmTuneSeatCm || r.f == &bmvr::g_VmTuneSeatDeg))
-        {
-            float cm = 0.f, deg = 0.f;
-            bmvr::HeldWeaponSeatDefaults(cm, deg);   // per weapon, as ResetTabRows
-            return std::fabs(*r.f - (r.f == &bmvr::g_VmTuneSeatCm ? cm : deg)) > 1e-4f;
-        }
+        if (float def = 0.f; RowOwnDefault(r, def))
+            return std::fabs(*r.f - def) > 1e-4f;
         return !IsDefault(r);
+    }
+    // Holding the trigger on this row's label resets it. Preset rows have their own cycle.
+    bool RowHoldResets(const Row& r)
+    {
+        if (const int gv = GameVideoIndex(r.key); gv >= 0)
+            return GameVideoLevel(gv) > 0;
+        return r.kind != RowKind::Preset && RowChanged(r);
+    }
+    // The default as the row would show it ("OFF", "0.25", "Double", "Jump").
+    std::string RowDefaultText(const Row& r)
+    {
+        if (r.kind == RowKind::Bind)
+            return bmvr::BindActionLabel(BindRowAction(r, true));
+        if (r.kind == RowKind::Toggle)
+        {
+            const char* bar = r.fmt ? std::strchr(r.fmt, '|') : nullptr;
+            if (bar)
+                return r.defB ? std::string(bar + 1) : std::string(r.fmt, bar - r.fmt);
+            const bool inverted = r.fmt && r.fmt[0] == '!' && r.fmt[1] == 0;
+            return r.defB != inverted ? "ON" : "OFF";
+        }
+        float def = RowDefault(r);
+        if (r.kind == RowKind::Choice)
+        {
+            Row d = r;
+            d.f = &def;
+            std::string name = ChoiceText(d);
+            for (const char* mark : { " (default)", " (recommended)" })
+                if (const size_t at = name.rfind(mark); at != std::string::npos && at + std::strlen(mark) == name.size())
+                    name.erase(at);
+            return name;
+        }
+        char buf[32]{};
+        _snprintf(buf, sizeof(buf) - 1, r.fmt, def);
+        return buf;
     }
     // Changed developer rows of tab `tab` that are hidden ("Show developer rows"
     // off): shown as a note beside "Reset tab", which leaves them alone.
@@ -2994,6 +3593,15 @@ namespace
                                       : "Buttons are still left-handed; pick a preset to change them";
         if (r.fmt && std::strcmp(r.fmt, "foveation") == 0)
             return bmvr::FoveationStatusText();
+        if (r.fmt && std::strcmp(r.fmt, "game_video") == 0)
+        {
+            const int heavy = GameVideoCount(2), notes = GameVideoCount(1);
+            if (heavy > 0)
+                return std::to_string(heavy) + (heavy == 1 ? " option is" : " options are") + " too heavy for VR";
+            if (GameVideoNeedsRestart())
+                return "Restart the game to finish";
+            return notes > 0 ? "Yes, one tip below" : "Yes";
+        }
         if (r.fmt && std::strcmp(r.fmt, "haptic_test") == 0)
             return bmvr::HapticTestStatusText();
         if (!r.fmt || std::strcmp(r.fmt, "missing_hooks") != 0)
@@ -3031,11 +3639,13 @@ namespace
             if (capW)
                 c.text(ln.caption.c_str(), cx0 + 24, ly0, cx0 + 24 + capW, ly1, hv ? RGB(0, 0, 0) : kDim, 26, false, DT_LEFT);
             const int tx0 = cx0 + 24 + capW, tx1 = cx1 - (ln.fixed ? 20 : 44);
+            const bool holding = hv && ln.row == g_ResetHoldRow && g_ResetHoldStep > 0;
+            const std::string text = holding ? "Hold: reset to " + RowDefaultText(Rows()[ln.row]) : ln.text;
             int fontPx = 30;
-            while (fontPx > 20 && c.textWidth(ln.text.c_str(), fontPx, true) > tx1 - tx0)
+            while (fontPx > 20 && c.textWidth(text.c_str(), fontPx, true) > tx1 - tx0)
                 fontPx -= 2;
             const COLORREF ink = hv ? RGB(0, 0, 0) : ln.fixed ? kDim : ln.changed ? kAmber : kText;
-            c.text(ln.text.c_str(), tx0, ly0, tx1, ly1, ink, fontPx, !ln.fixed, DT_LEFT);
+            c.text(text.c_str(), tx0, ly0, tx1, ly1, ink, fontPx, !ln.fixed, DT_LEFT);
             if (!ln.fixed)
                 c.text(">", cx1 - 44, ly0, cx1 - 14, ly1 - 2, hv ? RGB(0, 0, 0) : kDim, 28, true, DT_CENTER);
         }
@@ -3483,6 +4093,14 @@ namespace
     {
         if (hover < 0)
             return true;
+        if (hover >= kWizElem)
+        {
+            const int page = g_Wiz;
+            if (page < 0 || g_PickerRow >= 0)
+                return false;
+            out.push_back(WizElemRect(page, hover));
+            return true;
+        }
         if (hover >= 1000)
         {
             if (g_PickerRow < 0)
@@ -3522,8 +4140,135 @@ namespace
         return false;
     }
 
+    // A row's label. Under the pointer and changed: a small line with what holding the
+    // trigger puts back, and the fill while it is held.
+    // Red warning triangle with a white "!", s px wide and high.
+    void PaintWarnSign(Canvas& c, int x, int y, int s)
+    {
+        for (int k = 0; k < s; k += 2)
+            c.fill(x + (s - k) / 2 - 1, y + k, x + (s + k) / 2 + 1, y + k + 2, kAlert);
+        const int m = x + s / 2, w = (std::max)(2, s / 10);
+        c.fill(m - w / 2, y + s * 34 / 100, m - w / 2 + w, y + s * 68 / 100, RGB(255, 255, 255));
+        c.fill(m - w / 2, y + s * 76 / 100, m - w / 2 + w, y + s * 88 / 100, RGB(255, 255, 255));
+    }
+
+    void PaintRowLabel(Canvas& c, int i, const char* label, int x, int y0, int y1, COLORREF ink, bool hover)
+    {
+        const Row& r = Rows()[i];
+        const int x1 = x + kMinusX0 - (r.kind == RowKind::Bind ? 130 : 10);
+        const int gv = GameVideoIndex(r.key), level = GameVideoLevel(gv);
+        if (level > 0 && !(hover && i == g_ResetHoldRow && g_ResetHoldStep > 0))
+        {
+            // Name over what we recommend; too heavy with the warning sign.
+            const int lx = level == 2 ? x + 92 : x + 40;
+            if (level == 2)
+                PaintWarnSign(c, x + 40, y0 + 12, 40);
+            c.text(label, lx, y0, x1, y0 + 38, ink, 30, level == 2, DT_LEFT);
+            const std::string sub = gv == kGvLights && g_GameTerrainHeavy && g_GameVideo[gv].value <= g_GameVideo[gv].rec
+                ? std::string("Terrain still on a heavy level") : "Recommended: " + RowDefaultText(r);
+            c.text(sub.c_str(), lx, y0 + 32, x1, y1 - 2, kText, 24, false, DT_LEFT);
+            return;
+        }
+        if (!hover || !RowHoldResets(r))
+        {
+            c.text(label, x + 40, y0, x + kMinusX0 - 10, y1, ink, 34, false, DT_LEFT);
+            return;
+        }
+        if (i == g_ResetHoldRow && g_ResetHoldStep > 0)
+            c.fill(x + 32, y0 + 4, x + 32 + (x1 - x - 32) * g_ResetHoldStep / kResetHoldSteps, y1 - 4, RGB(120, 84, 0));
+        c.text(label, x + 40, y0, x1, y0 + 36, ink, 30, false, DT_LEFT);
+        c.text(("Hold: reset to " + RowDefaultText(r)).c_str(), x + 40, y0 + 32, x1, y1 - 2, kText, 26, false, DT_LEFT);
+    }
+
+    // Setup wizard: intro, choice cards, what each row does, and the bottom buttons
+    // (Paint draws the rows themselves).
+    void PaintWizard(Canvas& c, int page, int hoverId)
+    {
+        // Text lines split at '\n', the block centred on yMid.
+        auto lines = [&](const char* s, int x0, int x1, int yMid, int lineH, int px, bool bold, COLORREF ink, UINT align) {
+            std::vector<std::string> out(1);
+            for (const char* q = s; *q; ++q)
+                if (*q == '\n')
+                    out.emplace_back();
+                else
+                    out.back() += *q;
+            int y = yMid - static_cast<int>(out.size()) * lineH / 2;
+            for (const std::string& t : out)
+            {
+                c.text(t.c_str(), x0, y, x1, y + lineH, ink, px, bold, align);
+                y += lineH;
+            }
+        };
+        char step[32]{};
+        _snprintf(step, sizeof(step) - 1, "Step %d of %d", page + 1, static_cast<int>(kWizPages));
+        c.text(step, c.w - 440, 10, c.w - 40, kHeaderPx - 10, kDim, 34, false, DT_RIGHT);
+        lines(WizIntro(page), 40, c.w - 40, kWizIntroY + 52, 46, 36, false, kText, DT_LEFT);
+        const auto& rows = Rows();
+        for (const WizRow& w : kWizRows)
+        {
+            const int i = w.page == page ? WizFindRow(w.id) : -1;
+            if (i >= 0)
+                lines(w.help, kColW + 20, c.w - 40, RowTop(i) + RowHeight(rows[i]) / 2, 38, 30, false,
+                    RowDisabled(rows[i]) ? kDim : kText, DT_LEFT);
+        }
+        WizElemFind(page, [&](int e, const RECT& r) {
+            const bool hover = e == hoverId;
+            const int x0 = r.left, y0 = r.top, x1 = r.right, y1 = r.bottom;
+            if (e < kWizElem + kWizCardCount)
+            {
+                const WizCard& card = kWizCards[e - kWizElem];
+                const bool on = WizCardOn(e - kWizElem);
+                c.fill(x0, y0, x1, y1, on ? kAmber : hover ? kDim : kBtn);
+                c.fill(x0 + 6, y0 + 6, x1 - 6, y1 - 6, hover ? kRowHover : on ? RGB(52, 42, 16) : kBg);
+                c.text(card.title, x0 + 30, y0 + 16, x1 - 30, y0 + 92, on ? kAmber : kText, 50, true, DT_LEFT);
+                if (on)
+                    c.text("SELECTED", x0 + 30, y0 + 16, x1 - 30, y0 + 92, kAmber, 26, true, DT_RIGHT);
+                lines(card.lines, x0 + 30, x1 - 20, (y0 + 92 + y1 - 16) / 2, 52, 36, false, kText, DT_LEFT);
+                return false;
+            }
+            const bool wait = e == kWizNext && WizNeedsGunPick();
+            const bool main = e == kWizNext && !wait;
+            c.fill(x0, y0, x1, y1, hover ? kText : main ? kAmber : wait ? kDisabledBtn : kBtn);
+            c.text(WizElemName(page, e), x0, y0, x1, y1, hover || main ? RGB(0, 0, 0) : e == kWizSkip || wait ? kDim : kText,
+                e == kWizNext ? 40 : 34, true, DT_CENTER);
+            return false;
+        });
+        if (page == kWizGuns)
+        {
+            const StyleSet* s = FindStyleSet("gunplay");
+            const int at = s ? StyleIndex(*s) : -1;
+            const bool need = WizNeedsGunPick(), picked = g_WizGunPicked;
+            const bool custom = at < 0 && !need;
+            const std::string note = need ? "Pick the one that sounds like you. You can switch at any time, also in the middle of the game."
+                : custom ? "You have your own mix now. Picking a style replaces it."
+                : picked ? "You can switch styles at any time, also in the middle of the game."
+                : "You play with " + std::string(s->presets[at].name) + " now. Pick another one, or click Next to keep it.";
+            c.text(note.c_str(), 40, kWizCardY + kWizCardH + 8, c.w - 40, kWizCardY + kWizCardH + 56, custom || need ? kAmber : kDim, 30, false, DT_LEFT);
+        }
+        if (page == kWizWelcome)
+        {
+            const int cur = bmvr::MatchBindPreset(g_PanelFamily);
+            if (cur != 0 && cur != bmvr::BindPresetLeftHanded())
+                c.text("You have your own button bindings: those stay as they are.", 40, kWizCardY + kWizCardH + 8,
+                    c.w - 40, kWizCardY + kWizCardH + 56, kAmber, 30, false, DT_LEFT);
+        }
+        if (page == kWizReady)
+        {
+            int y = kContentTop + 48;
+            for (const WizReadyLine& l : g_WizReady)
+            {
+                if (!l.what[0])
+                    continue;
+                c.text(l.button, 40, y, 760, y + 64, kAmber, 38, true, DT_LEFT);
+                lines(l.what, 780, c.w - 40, y + 32, 42, 34, false, kText, DT_LEFT);
+                y += 128;
+            }
+        }
+    }
+
     void Paint(Canvas& c, int hoverRow, int hoverZone, const PanelClip* clip = nullptr)
     {
+        const int wiz = g_Wiz;
         HRGN clipRgn = nullptr;
         if (clip)
         {
@@ -3538,18 +4283,23 @@ namespace
         }
         c.fill(0, 0, c.w, c.h, kBg);
         c.fill(0, 0, c.w, 6, kAmber);
-        c.text("VR SETTINGS", 40, 10, c.w - 40, kHeaderPx - 10, kAmber, 46, true, DT_LEFT);
+        c.text(wiz >= 0 ? kWizTitle[wiz] : "VR SETTINGS", 40, 10, c.w - 40, kHeaderPx - 10, kAmber, 46, true, DT_LEFT);
         const Layout& l = GetLayout();
-        // Tab bar: active tab amber, the others like buttons.
-        c.fill(40, kHeaderPx + kTabPx + 4, c.w - 40, kHeaderPx + kTabPx + 8, kAmber);
-        // Column divider.
-        c.fill(kColW - 2, kContentTop, kColW + 2, l.closeTop - 8, RGB(90, 70, 20));
+        if (wiz < 0)
+        {
+            // Tab bar: active tab amber, the others like buttons.
+            c.fill(40, kHeaderPx + kTabPx + 4, c.w - 40, kHeaderPx + kTabPx + 8, kAmber);
+            // Column divider.
+            c.fill(kColW - 2, kContentTop, kColW + 2, l.closeTop - 8, RGB(90, 70, 20));
+        }
         const auto& rows = Rows();
         int tabIndex = 0;
         for (int i = 0; i < static_cast<int>(rows.size()); ++i)
         {
             const Row& r = rows[i];
             const bool hover = (i == hoverRow);
+            if (wiz >= 0 && (r.kind == RowKind::Tab || r.kind == RowKind::Close || r_IsTabReset(r)))
+                continue;
             if (r.kind == RowKind::Tab)
             {
                 const bool active = (tabIndex++ == g_Tab);
@@ -3580,6 +4330,9 @@ namespace
                 while (tabPx > 22 && c.textWidth(tabText, tabPx, true) > l.x1[i] - l.x0[i] - 36)
                     tabPx -= 2;
                 c.text(tabText, l.x0[i], y0 + 4, l.x1[i], y1, active ? RGB(0, 0, 0) : kText, tabPx, true, DT_CENTER);
+                // The game's own video options are too heavy: the warning sign shows from any tab.
+                if (std::strcmp(r.label, "GRAPHICS") == 0 && GameVideoCount(2) > 0)
+                    PaintWarnSign(c, l.x0[i] + 12, y0 + 18, 40);
                 // Something on this tab differs from the defaults: a dot in the corner.
                 if (TabChangedCount(tabIndex - 1) > 0)
                     c.fill(l.x1[i] - 22, y0 + 12, l.x1[i] - 10, y0 + 24, active ? RGB(0, 0, 0) : kAmber);
@@ -3627,7 +4380,7 @@ namespace
             {
                 int tx = x + 40;
                 std::string head = SectionText(r);
-                if (bmvr::g_PanelDevRows)
+                if (bmvr::g_PanelDevRows && wiz < 0)
                 {
                     // Fold arrow: right (folded) or down (open), from 2 px strips.
                     if (hover)
@@ -3681,7 +4434,7 @@ namespace
                     name = bmvr::BindActionLabel(a);
                     if (a != BindRowAction(r, true))
                         ink = kAmber;
-                    c.text(BindRowLabel(r).c_str(), x + 40, y0, x + kMinusX0 - 10, y1, ink, 34, false, DT_LEFT);
+                    PaintRowLabel(c, i, BindRowLabel(r).c_str(), x, y0, y1, ink, hover);
                 }
                 else
                 {
@@ -3712,8 +4465,11 @@ namespace
             {
                 // At least 360 px, wider for a long label, never past the column.
                 const int half = (std::min)(cw / 2 - 24, (std::max)(180, c.textWidth(r.label, 34, true) / 2 + 28));
-                c.fill(mid - half, y0 + 8, mid + half, y1 - 8, hover ? kBtnHover : kBtn);
-                c.text(r.label, x, y0, x + cw, y1, hover ? RGB(0, 0, 0) : kText, 34, true, DT_CENTER);
+                const bool fix = r.fmt && std::strcmp(r.fmt, "game_video_fix") == 0;
+                const bool off = fix && RowDisabled(r);
+                const COLORREF fill = off ? kDisabledBtn : hover ? kBtnHover : fix && GameVideoCount(2) > 0 ? kAlert : kBtn;
+                c.fill(mid - half, y0 + 8, mid + half, y1 - 8, fill);
+                c.text(r.label, x, y0, x + cw, y1, off ? kDim : hover ? RGB(0, 0, 0) : kText, 34, true, DT_CENTER);
                 continue;
             }
             if (r.kind == RowKind::Info)
@@ -3725,6 +4481,19 @@ namespace
                     while (fontPx > 20 && c.textWidth(info.c_str(), fontPx, false) > cw - 80)
                         fontPx -= 2;
                     c.text(info.c_str(), x + 40, y0, x + cw - 40, y1, kAmber, fontPx, false, DT_LEFT);
+                    continue;
+                }
+                if (r.fmt && std::strcmp(r.fmt, "game_video") == 0)
+                {
+                    const bool heavy = GameVideoCount(2) > 0;
+                    if (heavy)
+                    {
+                        c.fill(x + 16, y0 + 4, x + cw - 16, y1 - 4, kAlert);
+                        c.text(info.c_str(), x + 40, y0, x + cw - 40, y1, RGB(255, 255, 255), 34, true, DT_CENTER);
+                        continue;
+                    }
+                    c.text(r.label, x + 40, y0, x + kMinusX0 - 10, y1, kDim, 34, false, DT_LEFT);
+                    c.text(info.c_str(), x + kMinusX0 - 60, y0, x + cw - 40, y1, GameVideoNeedsRestart() ? kAmber : kOn, 30, true, DT_RIGHT);
                     continue;
                 }
                 const int level = (r.fmt && std::strcmp(r.fmt, "missing_hooks") == 0) ? MissingHooksLevel() : 0;
@@ -3745,9 +4514,11 @@ namespace
             // Depends on a setting that is off: everything in kDim, dark buttons.
             const bool dis = RowDisabled(r);
             const bool changed = RowChanged(r);
-            const COLORREF ink = dis ? kDim : changed ? kAmber : kText;
-            const COLORREF btn = dis ? kDisabledBtn : kBtn;
-            c.text(RowLabelText(r).c_str(), x + 40, y0, x + kMinusX0 - 10, y1, ink, 34, false, DT_LEFT);
+            // The game's own option above what VR can take: red, not the amber of a changed setting.
+            const int gameLevel = GameVideoLevel(GameVideoIndex(r.key));
+            const COLORREF ink = dis ? kDim : gameLevel == 2 ? RGB(255, 255, 255) : changed || gameLevel == 1 ? kAmber : kText;
+            const COLORREF btn = dis ? kDisabledBtn : gameLevel == 2 ? kAlert : kBtn;
+            PaintRowLabel(c, i, RowLabelText(r).c_str(), x, y0, y1, ink, hover && !dis);
             if (r.kind == RowKind::Choice || r.kind == RowKind::Preset)
             {
                 // One wide button (the -/+ span); a click picks the next value.
@@ -3799,6 +4570,8 @@ namespace
                 c.text(val, x + kValueX0, y0, x + kValueX1, y1, ink, 34, true, DT_CENTER);
             }
         }
+        if (wiz >= 0)
+            PaintWizard(c, wiz, hoverRow);
         // Action picker over the content area.
         if (g_PickerRow >= 0 && g_PickerRow < static_cast<int>(rows.size()))
         {
@@ -3834,7 +4607,7 @@ namespace
                 c.fill(cx0, cy0, cx0 + kPickerCellW, cy0 + kPickerCellH, hv ? kBtnHover : kBtn);
                 std::string label = choice ? opts[a] : std::string(bmvr::BindActionLabel(static_cast<bmvr::BindAction>(a)));
                 if (defIdx == a)
-                    label += " (default)";
+                    label += choice && GameVideoIndex(pr.key) >= 0 ? " (recommended)" : " (default)";
                 c.text(label.c_str(), cx0, cy0, cx0 + kPickerCellW, cy0 + kPickerCellH, hv ? RGB(0, 0, 0) : kText, 32, true, DT_CENTER);
             }
             const bool hvCancel = hoverRow == 1000 + kPickerCancel;
@@ -3859,6 +4632,36 @@ namespace
         D3DCOLOR color;
         float u, v;
     };
+
+    // Blended textured quad in the world (corners: top left, top right, bottom left, bottom right). False when a
+    // corner is behind the eye (nothing drawn). Leaves flat-colour drawing set up.
+    bool DrawWorldTexQuad(IDirect3DDevice9* device, const VR::EyeProjection& ep, const Vector (&corners)[4],
+        IDirect3DTexture9* tex, D3DCOLOR color)
+    {
+        MenuVertTex v[4]{};
+        const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!ep.Project(corners[i], v[i].x, v[i].y, v[i].rhw))
+                return false;
+            v[i].color = color;
+            v[i].u = uv[i][0];
+            v[i].v = uv[i][1];
+        }
+        device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        VR::SetLinearClampSampler(device);
+        VR::BindOverlayTexture(device, tex);
+        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(MenuVertTex));
+        device->SetTexture(0, nullptr);
+        device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        return true;
+    }
     struct MenuVert
     {
         float x, y, z, rhw;
@@ -3878,8 +4681,8 @@ std::string bmvr::CaptureSettingsScenario(Game* game)
     char line[256];
     for (const Row& r : Rows())
     {
-        if (!r.b && !r.f && !IsEngineCvarKey(r.key))
-            continue;
+        if ((!r.b && !r.f && !IsEngineCvarKey(r.key)) || GameVideoIndex(r.key) >= 0)
+            continue;   // game: rows = the "engine" lines below
         if (IsEngineCvarKey(r.key))
         {
             float v = 0.f;
@@ -3926,6 +4729,8 @@ void bmvr::CapturePanelDefaults()
             r.defB = *r.b;
         if (r.f)
             r.defF = *r.f;
+        if (const int gv = GameVideoIndex(r.key); gv >= 0)
+            r.defF = g_GameVideo[gv].rec;
     }
     g_DefaultsCaptured = true;
 }
@@ -4029,12 +4834,13 @@ void VR::FlushPanelEngineCommands()
             *r.b = v != 0.f;
             changed = true;
         }
-        else if (r.kind == RowKind::Number && r.f && std::fabs(*r.f - v) > 1e-4f)
+        else if ((r.kind == RowKind::Number || r.kind == RowKind::Choice) && r.f && std::fabs(*r.f - v) > 1e-4f)
         {
             *r.f = v;
             changed = true;
         }
     }
+    changed = ReadGameVideo(m_Game) || changed;
     {
         // Video-settings FXAA: the FXAA rows are greyed while it is off.
         float fx = 1.f;
@@ -4138,12 +4944,37 @@ IDirect3DTexture9* VR::PauseVrButtonTexture(IDirect3DDevice9* device, bool hover
     return tex;
 }
 
-// Headless runs (fake runtime) would stall on the welcome pause and write the
+// Headless runs (fake runtime) would stall on the setup wizard and write the
 // live config.txt: only with BMVR_TEST_WELCOME=1 there.
 static bool WelcomeWritesAllowed()
 {
     static const bool s_allowed = !L4D2VR_FakeHelperActive() || GetEnvironmentVariableA("BMVR_TEST_WELCOME", nullptr, 0) > 0;
     return s_allowed;
+}
+
+// Puts the panel in front of the head, at the distance that fits its height.
+void VR::LatchSettingsPanel()
+{
+    Vector body = m_HasStereoBodyOrigin ? m_StereoBodyOrigin : m_SetupOrigin;
+    Vector fwd, right, up;
+    GetViewBasis(&fwd, &right, &up);
+    Vector yawFwd = fwd;
+    yawFwd.z = 0.f;
+    if (VectorNormalize(yawFwd) <= 0.01f)
+        yawFwd = Vector(1.f, 0.f, 0.f);
+    const Vector worldUp(0.f, 0.f, 1.f);
+    // Source axes: x forward, y left, z up, so forward x up points right.
+    Vector yawRight = CrossProduct(yawFwd, worldUp);
+    VectorNormalize(yawRight);
+    const Vector eye = GetViewOrigin(body);
+    g_LatchDistHu = PanelDistanceHu();
+    const Vector center = eye + yawFwd * g_LatchDistHu - worldUp * kPanelDropHu;
+    // Same latching as the weapon menu: stored relative to the body and the
+    // turn offset, so the panel stays put in the room while you look around.
+    m_SettingsLatchDelta = center - body;
+    m_SettingsLatchFwd = yawFwd;
+    m_SettingsLatchRight = yawRight;
+    m_SettingsLatchYaw = m_RotationOffsetY.load(std::memory_order_acquire);
 }
 
 void VR::OpenSettingsPanel()
@@ -4157,30 +4988,13 @@ void VR::OpenSettingsPanel()
         if (GetEnvironmentVariableA("BMVR_TEST_PANEL_TAB", v, sizeof(v)))
             g_Tab = std::atoi(v);
     }
-    Vector body = m_HasStereoBodyOrigin ? m_StereoBodyOrigin : m_SetupOrigin;
-    Vector fwd, right, up;
-    GetViewBasis(&fwd, &right, &up);
-    Vector yawFwd = fwd;
-    yawFwd.z = 0.f;
-    if (VectorNormalize(yawFwd) <= 0.01f)
-        yawFwd = Vector(1.f, 0.f, 0.f);
-    const Vector worldUp(0.f, 0.f, 1.f);
-    // Source axes: x forward, y left, z up, so forward x up points right.
-    Vector yawRight = CrossProduct(yawFwd, worldUp);
-    VectorNormalize(yawRight);
-    const Vector eye = GetViewOrigin(body);
     SetPanelController(m_OpenXrLastInputState);
     g_PickerRow = -1;
+    g_ResetHoldRow = -1;
+    g_ResetHoldStep = 0;
     g_DevShownSticky.clear();
     ++g_DevShownGen;
-    g_LatchDistHu = PanelDistanceHu();
-    const Vector center = eye + yawFwd * g_LatchDistHu - worldUp * kPanelDropHu;
-    // Same latching as the weapon menu: stored relative to the body and the
-    // turn offset, so the panel stays put in the room while you look around.
-    m_SettingsLatchDelta = center - body;
-    m_SettingsLatchFwd = yawFwd;
-    m_SettingsLatchRight = yawRight;
-    m_SettingsLatchYaw = m_RotationOffsetY.load(std::memory_order_acquire);
+    LatchSettingsPanel();
     m_SettingsOpen = true;
     m_SettingsHover = -1;
     m_SettingsHoverZone = -1;
@@ -4194,15 +5008,48 @@ void VR::OpenSettingsPanel()
     if (m_SettingsPausedGame)
         m_PendingPauseCmd.store(1, std::memory_order_release);
     Game::logMsg("VR settings panel opened pause=%d", m_SettingsPausedGame ? 1 : 0);
-    // Any route (button, welcome, pause-menu VR button) counts as "found the
-    // panel": the welcome kept showing every load when it was only ever opened
-    // from the pause menu (user 2026-12-07).
-    if (!bmvr::g_VrWelcomeSeen && WelcomeWritesAllowed())
+}
+
+// On every phase change (UpdateVrPhase): log Black Mesa's own video options when they changed (updates,
+// addon switches and quality presets write them), and warn once in the headset while some are too heavy.
+// Never changed by the mod itself: the player decides (user 2026-11-30, 2026-12-22).
+void VR::CheckGameVideoOptions()
+{
+    if (!m_Game)
+        return;
+    const bool first = g_GameLightsAtStart == kEngUnread;
+    if (ReadGameVideo(m_Game))
     {
-        bmvr::g_VrWelcomeSeen = true;
-        const bool ok = WriteConfigValues({ { "VrWelcomeSeen", "true" } }, {});
-        Game::logMsg("Welcome: VR panel opened, VrWelcomeSeen saved (%s)", ok ? "ok" : "FAILED");
+        std::string line;
+        for (int i = 0; i < kGvCount; ++i)
+        {
+            char one[96]{};
+            _snprintf(one, sizeof(one) - 1, " %s %g%s", g_GameVideo[i].key + 5, g_GameVideo[i].value,
+                GameVideoLevel(i) == 2 ? "!" : "");
+            line += one;
+        }
+        Game::logMsg("Game video options%s:%s%s (! = too heavy for VR; phase %s, map %s)", first ? "" : " CHANGED",
+            line.c_str(), g_GameTerrainHeavy ? " full-terrain-blend" : "", VrPhaseName(m_VrPhase), m_CurrentMapName.c_str());
+        m_SettingsDirty = true;
     }
+    if (GameVideoCount(2) == 0)
+    {
+        m_GameVideoToastShown = false;
+        return;
+    }
+    if (!bmvr::g_GameVideoWarn || m_GameVideoToastShown || m_VrPhase != VrPhase::Gameplay || ToastVisible())
+        return;
+    m_GameVideoToastShown = true;
+    std::string names;
+    int listed = 0;
+    for (int i = 0; i < kGvCount; ++i)
+        if (GameVideoLevel(i) == 2 && ++listed <= 3)
+            names += (names.empty() ? "" : ", ") + std::string(g_GameVideo[i].name);
+    if (listed > 3)
+        names += " and more";
+    names += "\nFix it in one click: VR settings, GRAPHICS tab";
+    ShowToast("GAME VIDEO OPTIONS TOO HEAVY FOR VR", 12000, names.c_str());
+    Game::logMsg("Game video options: too heavy warning shown (%d)", listed);
 }
 
 void VR::ResetDevCheatRows()
@@ -4219,12 +5066,9 @@ void VR::ResetDevCheatRows()
     m_SettingsDirty = true;
 }
 
-void VR::CloseSettingsPanel(const char* why)
+// Changed rows and buttons to config.txt (panel close, each wizard page).
+void VR::SaveSettingsPanel()
 {
-    if (!m_SettingsOpen)
-        return;
-    m_SettingsOpen = false;
-    m_ZoneDrag = ZoneDrag{};
     if (m_SettingsChanged)
     {
         std::vector<std::pair<std::string, std::string>> kv;
@@ -4249,6 +5093,16 @@ void VR::CloseSettingsPanel(const char* why)
     }
     m_SettingsChanged = false;
     g_BindsChanged = false;
+}
+
+void VR::CloseSettingsPanel(const char* why)
+{
+    if (!m_SettingsOpen)
+        return;
+    m_SettingsOpen = false;
+    m_ZoneDrag = ZoneDrag{};
+    SaveSettingsPanel();
+    g_Wiz = -1;
     g_PickerRow = -1;
     // Closed by Black Mesa's pause menu: leave the pause to that menu.
     if (m_SettingsPausedGame && !(why && std::strcmp(why, "pause") == 0))
@@ -4257,41 +5111,26 @@ void VR::CloseSettingsPanel(const char* why)
     Game::logMsg("VR settings panel closed (%s)", why ? why : "");
 }
 
+// The gun hand was switched: with the buttons at the defaults the layout follows.
+static void GunHandChanged()
+{
+    const int lh = bmvr::BindPresetLeftHanded();
+    const int cur = bmvr::MatchBindPreset(g_PanelFamily);
+    const int want = bmvr::g_LeftHanded ? (cur == 0 ? lh : -1) : (cur == lh ? 0 : -1);
+    if (want >= 0)
+    {
+        bmvr::ApplyBindPreset(g_PanelFamily, want);
+        g_BindsChanged = true;
+    }
+    Game::logMsg("VR settings: gun hand %s, buttons %s", bmvr::g_LeftHanded ? "left" : "right",
+        want >= 0 ? bmvr::BindPresetName(want) : "kept");
+}
+
 void VR::WelcomeStep(bool paused)
 {
-    if (bmvr::g_VrWelcomeSeen && !m_WelcomeActive)
+    if (bmvr::g_VrWelcomeSeen || !WelcomeWritesAllowed())
         return;
     const DWORD now = GetTickCount();
-    if (m_WelcomeActive)
-    {
-        if (m_SettingsOpen)
-        {
-            // Opened from the welcome (OpenSettingsPanel saved VrWelcomeSeen).
-            // The panel takes over our pause (its close unpauses); with "Panel
-            // pauses the game" off it does not want one, so drop ours.
-            m_WelcomeActive = false;
-            if (m_WelcomePaused && !m_SettingsPausedGame)
-                m_PendingPauseCmd.store(2, std::memory_order_release);
-            m_WelcomePaused = false;
-            m_ToastUntilMs = 0;
-            return;
-        }
-        if (m_VrPhase != VrPhase::Gameplay || IsMenuUp() || !m_GameplayEligible)
-        {
-            // Game menu (Esc / pause tap), map change or load: give up for this
-            // map; Black Mesa's menu or the load owns the pause now.
-            m_WelcomeActive = false;
-            m_WelcomePaused = false;
-            m_ToastUntilMs = 0;
-            Game::logMsg("Welcome: cancelled (phase %s, gameUi=%d), again next map", VrPhaseName(m_VrPhase),
-                IsMenuUp() ? 1 : 0);
-            return;
-        }
-        ShowToast("WELCOME TO BLACK MESA VR", 1000, m_WelcomeText);
-        return;
-    }
-    if (!WelcomeWritesAllowed())
-        return;
     if (m_WelcomeTriedThisMap || !m_IsVREnabled || !m_GameplayEligible || m_VrPhase != VrPhase::Gameplay
         || IsMenuUp() || m_SettingsOpen || m_WeaponMenuOpen || paused)
     {
@@ -4307,31 +5146,152 @@ void VR::WelcomeStep(bool paused)
     if (now - m_WelcomeGameplaySinceMs < 250)
         return;
     m_WelcomeTriedThisMap = true;
+    OpenSetupWizard("first start");
+}
 
-    // Name the button that opens the panel on this controller (hold slot first).
-    const bool mapped = m_ButtonMapActive;
-    const char* label = nullptr;
-    int labelHand = 0;
-    bool hold = false;
-    FindBoundButton(bmvr::BindAction::VrSettings, true, label, labelHand, hold);
-    if (!label || !label[0] || (!mapped && !bmvr::g_SettingsTriangleHold))
+void VR::OpenSetupWizard(const char* why)
+{
+    const bool wasOpen = m_SettingsOpen;
+    if (wasOpen)
+        SaveSettingsPanel();
+    g_PickerRow = -1;
+    g_WizGunPicked = false;
+    WizLayout(0, LayoutWant());   // built before the render thread can see the page
+    g_Wiz = 0;
+    if (wasOpen)
+        LatchSettingsPanel();   // another height than the tab it was opened from
+    else
+        OpenSettingsPanel();
+    g_Tab = 0;   // the wizard's rows sit on tab 0 (WizLayout)
+    // Always paused, also with "Panel pauses the game" off.
+    if (!m_SettingsPausedGame)
     {
-        Game::logMsg("Welcome: skipped, no button opens the VR panel (mapping=%d)", mapped ? 1 : 0);
+        m_SettingsPausedGame = true;
+        m_PendingPauseCmd.store(1, std::memory_order_release);
+    }
+    m_SettingsHover = -1;
+    m_SettingsHoverZone = -1;
+    m_SettingsDirty = true;
+    Game::logMsg("Setup wizard opened (%s, map %s)", why, m_CurrentMapName.c_str());
+}
+
+// Next / Back: saves what changed, so an interrupted setup keeps its choices.
+void VR::ShowSetupWizardPage(int page)
+{
+    SaveSettingsPanel();
+    if (page == kWizReady)
+    {
+        static const struct { bmvr::BindAction action; const char* what; } kLines[] = {
+            { bmvr::BindAction::VrSettings, "Opens the VR menu: every setting, also the ones you just picked." },
+            { bmvr::BindAction::Pause, "Pause menu: save, load, the game's own options and quit." },
+            { bmvr::BindAction::WeaponMenu, "Weapon menu: point at a weapon and let go to take it." },
+            { bmvr::BindAction::Use, "Use: buttons, doors, chargers, picking things up." },
+        };
+        int n = 0;
+        for (const auto& l : kLines)
+        {
+            const char* label = nullptr;
+            int hand = 0;
+            bool hold = false;
+            if (!FindBoundButton(l.action, l.action == bmvr::BindAction::VrSettings || l.action == bmvr::BindAction::WeaponMenu,
+                    label, hand, hold) || !label)
+                continue;
+            WizReadyLine& out = g_WizReady[n++];
+            const char* side = hand == 0 ? "left" : "right";
+            strncpy_s(out.what, l.what, _TRUNCATE);
+            // The fire button is Use too while the gun hand holds no gun (rightUse in vr.cpp).
+            const char* fire = nullptr;
+            int fireHand = 0;
+            bool fireHold = false;
+            if (l.action == bmvr::BindAction::Use
+                && FindBoundButton(bmvr::BindAction::Fire, false, fire, fireHand, fireHold) && fire && fireHand != hand)
+            {
+                const char* fireSide = fireHand == 0 ? "left" : "right";
+                if (std::strcmp(fire, label) == 0 && fireHold == hold)
+                {
+                    side = "either";
+                    _snprintf_s(out.what, _TRUNCATE, "%s\nYour %s hand can do this only while it holds no gun.", l.what, fireSide);
+                }
+                else
+                    _snprintf_s(out.what, _TRUNCATE, "%s\n%s (%s hand) does this too while that hand holds no gun.", l.what, fire, fireSide);
+            }
+            _snprintf_s(out.button, _TRUNCATE, "%s %s (%s hand)", hold ? "Hold" : "Press", label, side);
+        }
+        strncpy_s(g_WizReady[n].button, "Run setup again", _TRUNCATE);
+        strncpy_s(g_WizReady[n++].what, "In the VR menu under General, whenever you want to go through this again.", _TRUNCATE);
+        for (; n < static_cast<int>(std::size(g_WizReady)); ++n)
+            g_WizReady[n].what[0] = 0;
+    }
+    g_Wiz = page;
+    m_SettingsHover = -1;
+    m_SettingsHoverZone = -1;
+    m_SettingsDirty = true;
+    Game::logMsg("Setup wizard: page %d/%d (%s)", page + 1, static_cast<int>(kWizPages), kWizTitle[page]);
+}
+
+void VR::ClickSetupWizard(int elem)
+{
+    const int page = g_Wiz;
+    if (elem == kWizNext && WizNeedsGunPick())
+        return;
+    Buzz(bmvr::haptics::Ev::PanelClick, GunHandRole());
+    if (elem == kWizBack)
+    {
+        ShowSetupWizardPage(page - 1);
         return;
     }
-    std::snprintf(m_WelcomeText, sizeof(m_WelcomeText),
-        "You can %s %s (%s hand) to open the VR menu.\nPlease open it now to set up your playstyle preferences.",
-        hold ? "hold" : "press", label, labelHand == 0 ? "left" : "right");
-    m_WelcomeActive = true;
-    m_WelcomePaused = true;
-    m_PendingPauseCmd.store(1, std::memory_order_release);
-    char logText[sizeof(m_WelcomeText)]{};
-    strncpy_s(logText, m_WelcomeText, _TRUNCATE);
-    if (char* nl = std::strchr(logText, '\n'))
-        *nl = '|';
-    Game::logMsg("Welcome shown: \"%s\" (map %s, %u ms into gameplay)", logText, m_CurrentMapName.c_str(),
-        static_cast<unsigned>(now - m_WelcomeGameplaySinceMs));
-    ShowToast("WELCOME TO BLACK MESA VR", 1000, m_WelcomeText);
+    if (elem == kWizNext && page < kWizPages - 1)
+    {
+        ShowSetupWizardPage(page + 1);
+        return;
+    }
+    if (elem == kWizNext || elem == kWizSkip)
+    {
+        // Only finishing or skipping counts as seen; the game menu or a load in
+        // between brings the wizard back on the next map.
+        if (!bmvr::g_VrWelcomeSeen && WelcomeWritesAllowed())
+        {
+            bmvr::g_VrWelcomeSeen = true;
+            const bool ok = WriteConfigValues({ { "VrWelcomeSeen", "true" } }, {});
+            Game::logMsg("Setup wizard: VrWelcomeSeen saved (%s)", ok ? "ok" : "FAILED");
+        }
+        const char* label = nullptr;
+        int hand = 0;
+        bool hold = false;
+        const bool bound = FindBoundButton(bmvr::BindAction::VrSettings, true, label, hand, hold) && label;
+        CloseSettingsPanel(elem == kWizSkip ? "setup skipped" : "setup done");
+        if (elem == kWizSkip && bound)
+        {
+            char text[96]{};
+            _snprintf(text, sizeof(text) - 1, "%s %s (%s hand) for the VR menu", hold ? "Hold" : "Press", label,
+                hand == 0 ? "left" : "right");
+            ShowToast("SETUP SKIPPED", 5000, text);
+        }
+        return;
+    }
+    const int i = elem - kWizElem;
+    if (i < 0 || i >= kWizCardCount || WizCardOn(i))
+        return;
+    switch (kWizCards[i].page)
+    {
+    case kWizWelcome:
+        bmvr::g_LeftHanded = !bmvr::g_LeftHanded;
+        GunHandChanged();
+        break;
+    case kWizMovement:
+        bmvr::g_SnapTurning = !bmvr::g_SnapTurning;
+        break;
+    default:
+        g_WizGunPicked = true;
+        if (const StyleSet* s = FindStyleSet("gunplay"))
+            for (size_t k = 0; k < s->presets.size(); ++k)
+                if (std::strcmp(s->presets[k].name, kWizCards[i].title) == 0)
+                    StylePick(*s, static_cast<int>(k));
+        break;
+    }
+    m_SettingsChanged = true;
+    m_SettingsDirty = true;
+    Game::logMsg("Setup wizard: %s", kWizCards[i].title);
 }
 
 void VR::SettingsPanelFrame(Vector& origin, Vector& fwd, Vector& right, Vector& up) const
@@ -4362,7 +5322,7 @@ void VR::SwitchSettingsTab(int t)
             label = r.label;
         ++tabs;
     }
-    if (t < 0 || t >= tabs || t == g_Tab)
+    if (t < 0 || t >= tabs || t == g_Tab || g_Wiz >= 0)
         return;
     const int hBefore = TexH();
     g_Tab = t;
@@ -4457,6 +5417,7 @@ void VR::UpdateSettingsPanel()
     Vector dir;
     QAngle::AngleVectors(GetRightControllerAbsAngle(), &dir, nullptr, nullptr);
     int row = -1, zone = -1;
+    bool onLabel = false;   // left of the row's value (binds, gesture slots: anywhere on it)
     int hitPx = -1, hitPy = -1;
     m_SettingsHitValid = false;
     const float denom = dir.Dot(fwd);
@@ -4476,7 +5437,9 @@ void VR::UpdateSettingsPanel()
                 m_SettingsHitValid = true;
                 const int px = static_cast<int>((x / kPanelWidthHu + 0.5f) * kTexW);
                 const int py = static_cast<int>((0.5f - y / PanelHeightHu()) * TexH());
-                const int r = g_PickerRow >= 0 ? -1 : RowAt(px, py);
+                const int wiz = g_Wiz;
+                const int elem = wiz >= 0 && g_PickerRow < 0 ? WizElemAt(wiz, px, py) : -1;
+                const int r = g_PickerRow >= 0 || elem >= 0 ? -1 : RowAt(px, py);
                 hitPx = px;
                 hitPy = py;
                 if (g_PickerRow >= 0)
@@ -4489,6 +5452,11 @@ void VR::UpdateSettingsPanel()
                         zone = 1;
                     }
                 }
+                else if (elem >= 0)
+                {
+                    row = elem;
+                    zone = 1;
+                }
                 else if (r >= 0)
                 {
                     row = r;
@@ -4499,6 +5467,8 @@ void VR::UpdateSettingsPanel()
                         zone = (cx >= kMinusX0 && cx < kMinusX1) ? 0 : (cx >= kPlusX0 && cx < kPlusX1) ? 2 : 1;
                     else
                         zone = 1;
+                    onLabel = Rows()[r].kind == RowKind::Bind || IsGestureSlotRow(Rows()[r])
+                        || cx < (Rows()[r].kind == RowKind::Toggle ? kPillX0 : kMinusX0);
                 }
             }
         }
@@ -4507,6 +5477,7 @@ void VR::UpdateSettingsPanel()
     // laser took calibration runs, user 2026-12-05). One line:
     //   "<row label>"           one click on the row (its button / value)
     //   "<row label>|minus|plus" one step of a number row
+    //   "<row label>|tap|cancel|hold"  trigger down on the label for 0.1 / 0.6 / 1.3 s
     //   "<row label>=<value>"   clicks (one per frame, picker cell included)
     //                           until the row shows <value>: on/off, a number,
     //                           a choice / preset name ("Custom" too), a
@@ -4514,13 +5485,17 @@ void VR::UpdateSettingsPanel()
     // The row's tab is shown first; labels ignore case (Bind rows: their
     // label or fmt, e.g. "L.face1"), the first match on the shown tab wins.
     // Greyed-out rows are refused, as by the trigger.
-    bool testClick = false;
+    bool testClick = false, testHold = false;
     {
+        static int s_thRow = -1;
+        static DWORD s_thAt = 0, s_thMs = 0;
         static int s_tcRow = -1, s_tcLeft = 0;
         static std::string s_tcWant;
         const auto& rows = Rows();
         auto name = [](const Row& rr) { return (rr.label && *rr.label) ? rr.label : (rr.fmt ? rr.fmt : "?"); };
         auto rowTab = [&](int idx) {
+            if (g_Wiz >= 0)
+                return g_Tab;
             int t = -1;
             for (int i = 0; i <= idx && i < static_cast<int>(rows.size()); ++i)
                 t += rows[i].kind == RowKind::Tab ? 1 : 0;
@@ -4542,9 +5517,9 @@ void VR::UpdateSettingsPanel()
                 v = ChoiceText(rr);
             else if (rr.kind == RowKind::Bind)
                 v = bmvr::BindActionLabel(BindRowAction(rr));
-            constexpr const char* kDef = " (default)";
-            if (v.size() > std::strlen(kDef) && v.compare(v.size() - std::strlen(kDef), std::string::npos, kDef) == 0)
-                v.resize(v.size() - std::strlen(kDef));
+            for (const char* mark : { " (default)", " (recommended)" })
+                if (v.size() > std::strlen(mark) && v.compare(v.size() - std::strlen(mark), std::string::npos, mark) == 0)
+                    v.resize(v.size() - std::strlen(mark));
             return lower(v);
         };
         auto matches = [&](const Row& rr, const std::string& want) -> bool {
@@ -4578,6 +5553,7 @@ void VR::UpdateSettingsPanel()
             while (!want.empty() && (want.back() == '\n' || want.back() == '\r' || want.back() == ' '))
                 want.pop_back();
             int wantZone = 1;
+            DWORD wantHoldMs = 0;
             std::string wantValue;
             bool setValue = false;
             if (const size_t eq = want.find('='); eq != std::string::npos)
@@ -4590,6 +5566,7 @@ void VR::UpdateSettingsPanel()
             {
                 const std::string z = want.substr(bar + 1);
                 wantZone = z == "minus" ? 0 : z == "plus" ? 2 : 1;
+                wantHoldMs = z == "hold" ? 1300 : z == "cancel" ? 600 : z == "tap" ? 100 : 0;
                 want.resize(bar);
             }
             int found = -1, foundTab = -1;
@@ -4600,7 +5577,8 @@ void VR::UpdateSettingsPanel()
                 if (rows[i].kind == RowKind::Tab)
                     ++t;
                 const Row& rr = rows[i];
-                if (rr.kind == RowKind::Tab || IsHeading(rr.kind) != (pass == 1))
+                if (rr.kind == RowKind::Tab || IsHeading(rr.kind) != (pass == 1) || (g_Wiz >= 0 && !RowVisible(i) && !(g_Wiz == kWizControls && rr.kind == RowKind::Bind)
+                    && !(g_Wiz == kWizGestures && rr.kind == RowKind::Choice && IsGestureSlotRow(rr))))
                     continue;
                 const bool hit = (rr.label && _stricmp(rr.label, want.c_str()) == 0)
                     || (rr.kind == RowKind::Bind && (_stricmp(BindRowLabel(rr).c_str(), want.c_str()) == 0
@@ -4614,7 +5592,18 @@ void VR::UpdateSettingsPanel()
                 }
             }
             s_tcRow = -1;
-            if (found < 0)
+            // Setup wizard: a card or bottom button by its text ("Next", "Snap turning").
+            const int wiz = g_Wiz;
+            const int elem = wiz < 0 ? -1 : WizElemFind(wiz, [&](int e, const RECT&) {
+                return _stricmp(WizElemName(wiz, e), want.c_str()) == 0; });
+            if (elem >= 0)
+            {
+                row = elem;
+                zone = 1;
+                testClick = true;
+                Game::logMsg("VR settings test click: setup \"%s\" (page %d)", want.c_str(), wiz + 1);
+            }
+            else if (found < 0)
                 Game::logMsg("VR settings test click: no row \"%s\"", want.c_str());
             else if (RowDisabled(rows[found]))
                 Game::logMsg("VR settings test click: row %d (%s) is greyed out, not clicked (as the trigger)", found, name(rows[found]));
@@ -4628,10 +5617,16 @@ void VR::UpdateSettingsPanel()
             else
             {
                 if (foundTab != g_Tab)
-                    SwitchSettingsTab(foundTab);
+                    SwitchSettingsTab(foundTab);   // not in the wizard
                 row = found;
                 zone = wantZone;
-                testClick = true;
+                testClick = wantHoldMs == 0;
+                if (wantHoldMs)
+                {
+                    s_thRow = found;
+                    s_thAt = GetTickCount() + 100;   // a panel just opened wants the trigger up first
+                    s_thMs = wantHoldMs;
+                }
                 Game::logMsg("VR settings test click: row %d (%s) zone %d tab %d", row, name(rows[row]), zone, g_Tab);
             }
         }
@@ -4688,6 +5683,16 @@ void VR::UpdateSettingsPanel()
                 testClick = true;
             }
         }
+        if (s_thRow >= 0)
+        {
+            row = s_thRow;
+            zone = 1;
+            onLabel = true;
+            const int held = static_cast<int>(GetTickCount() - s_thAt);
+            testHold = held >= 0 && held < static_cast<int>(s_thMs);
+            if (held >= static_cast<int>(s_thMs))
+                s_thRow = -1;   // this frame is the release
+        }
     }
     if (row != m_SettingsHover || zone != m_SettingsHoverZone)
     {
@@ -4701,7 +5706,7 @@ void VR::UpdateSettingsPanel()
     // Full trigger pull (a resting finger on the PS VR2 Sense trigger reads
     // 0.6-0.7, see the menu) or A / Cross (MenuSelect), as in the game menus.
     static bool s_panelTrigLatch;
-    const bool click = (MenuTriggerClickHeld(s_panelTrigLatch) || MenuSelectHeld()) && !testClick;
+    const bool click = (MenuTriggerClickHeld(s_panelTrigLatch) || MenuSelectHeld() || testHold) && !testClick;
     const bool back = MenuBackHeld();
     const bool clickEdge = testClick || (click && !m_SettingsClickHeld);
     const bool backEdge = back && !m_SettingsBackHeld;
@@ -4713,7 +5718,7 @@ void VR::UpdateSettingsPanel()
         const bool haveTrig = GetAnalogActionData(m_ActionPrimaryAttack, trig);
         Game::logMsg("VR settings trigger %s: row %d (%s) zone %d at %d,%d tab %d trigger %.2f",
             click ? "press" : "release", row,
-            row >= 1000 ? "picker" : row >= 0 ? (Rows()[row].kind == RowKind::Bind ? Rows()[row].fmt : Rows()[row].label) : "-",
+            row >= kWizElem ? "setup" : row >= 1000 ? "picker" : row >= 0 ? (Rows()[row].kind == RowKind::Bind ? Rows()[row].fmt : Rows()[row].label) : "-",
             zone, hitPx, hitPy, g_Tab,
             haveTrig ? trig.x : -1.f);
     }
@@ -4723,6 +5728,12 @@ void VR::UpdateSettingsPanel()
     {
         g_PickerRow = -1;
         m_SettingsDirty = true;
+        return;
+    }
+    if (backEdge && g_Wiz >= 0)
+    {
+        if (g_Wiz > 0)
+            ShowSetupWizardPage(g_Wiz - 1);
         return;
     }
     if (backEdge)
@@ -4770,12 +5781,59 @@ void VR::UpdateSettingsPanel()
         m_SettingsDirty = true;
         return;
     }
+    if (row >= kWizElem)
+    {
+        g_ResetHoldRow = -1;
+        g_ResetHoldStep = 0;
+        if (clickEdge)
+            ClickSetupWizard(row);
+        return;
+    }
+    const DWORD now = GetTickCount();
+    // Trigger on a changed row's label: click on release, reset when held (kResetHoldMs).
+    bool labelTap = false, holdReset = false;
+    if (g_ResetHoldRow >= 0)
+    {
+        const DWORD held = now - g_ResetHoldAt;
+        int step = 0;
+        if (row != g_ResetHoldRow || !click)
+        {
+            labelTap = row == g_ResetHoldRow && held < kResetHoldShowMs;
+            if (!labelTap)
+                Game::logMsg("VR settings: hold to reset let go after %u ms (%s)", static_cast<unsigned>(held),
+                    row == g_ResetHoldRow ? "released" : "pointer left the row");
+            g_ResetHoldRow = -1;
+        }
+        else if (held >= kResetHoldMs)
+        {
+            holdReset = true;
+            g_ResetHoldRow = -1;
+        }
+        else if (held >= kResetHoldShowMs)
+        {
+            step = 1 + static_cast<int>((held - kResetHoldShowMs) * (kResetHoldSteps - 1) / (kResetHoldMs - kResetHoldShowMs));
+            if (step != g_ResetHoldStep && (step & 1))
+                Buzz(bmvr::haptics::Ev::PanelHold, GunHandRole(), 0.3f + 0.7f * step / kResetHoldSteps);
+        }
+        // The picture tabs repaint in full (~40 ms): shown once there, no moving fill.
+        if (step != g_ResetHoldStep && (!TabHasFigures() || !step || !g_ResetHoldStep))
+            m_SettingsHoverDirty = true;
+        g_ResetHoldStep = step;
+        if (labelTap || holdReset)
+            zone = 1;
+    }
+    else if (clickEdge && !testClick && onLabel && row >= 0 && RowHoldResets(Rows()[row]))
+    {
+        g_ResetHoldRow = row;
+        g_ResetHoldAt = now;
+        g_ResetHoldStep = 0;
+        return;
+    }
     // Holding the trigger on a number row's -/+ repeats the step: first repeat
     // after 0.4 s, then ~11/s, ~25/s once held 1.5 s. Moving off the zone stops it.
     static int s_repeatRow = -1, s_repeatZone = -1;
     static DWORD s_holdStart = 0, s_nextRepeat = 0;
     static bool s_repeated = false;
-    const DWORD now = GetTickCount();
     bool repeat = false;
     if (clickEdge)
     {
@@ -4803,7 +5861,7 @@ void VR::UpdateSettingsPanel()
                 FormatValue(Rows()[s_repeatRow]).c_str());
         s_repeatRow = -1;
     }
-    if ((!clickEdge && !repeat) || row < 0)
+    if ((!clickEdge && !repeat && !labelTap && !holdReset) || row < 0)
         return;
     if (repeat)
         s_repeated = true;
@@ -4839,6 +5897,18 @@ void VR::UpdateSettingsPanel()
     case RowKind::GestureFigure:
         return;
     case RowKind::Bind:
+        if (holdReset)
+        {
+            const BindRowSpec b = ParseBindRow(r);
+            std::string key, value;
+            bmvr::SetBind(g_PanelFamily, b.hand, b.input, b.hold, BindRowAction(r, true), key, value);
+            g_BindsChanged = true;
+            m_SettingsChanged = true;
+            m_SettingsDirty = true;
+            Buzz(bmvr::haptics::Ev::PanelReset, GunHandRole());
+            Game::logMsg("VR settings: %s = (default) (held to reset)", key.c_str());
+            return;
+        }
         g_PickerRow = row;
         m_SettingsHover = -1;
         m_SettingsDirty = true;
@@ -4896,7 +5966,9 @@ void VR::UpdateSettingsPanel()
     case RowKind::Choice:
         if (!r.f || r.step <= 0.f)
             return;
-        if (choicePicked)
+        if (holdReset)
+            *r.f = RowDefault(r);
+        if (choicePicked || holdReset)
             break;
         if (ChoiceUsesPicker(r))
         {
@@ -4963,6 +6035,11 @@ void VR::UpdateSettingsPanel()
                 m_SettingsPausedGame = bmvr::g_VrSettingsPause;
                 m_PendingPauseCmd.store(m_SettingsPausedGame ? 1 : 2, std::memory_order_release);
             }
+            break;
+        }
+        if (r.fmt && std::strcmp(r.fmt, "game_video_fix") == 0)
+        {
+            FixGameVideo();
             break;
         }
         if (r.fmt && std::strcmp(r.fmt, "impulse101") == 0)
@@ -5055,32 +6132,29 @@ void VR::UpdateSettingsPanel()
             CloseSettingsPanel("glow trace");
             return;
         }
+        if (r.fmt && std::strcmp(r.fmt, "setup_wizard") == 0)
+        {
+            Buzz(bmvr::haptics::Ev::PanelClick, GunHandRole());
+            OpenSetupWizard("General tab");
+            return;
+        }
         // Recenter (was a right-stick tap, now hands/weapon).
         Recenter("settings panel");
         CloseSettingsPanel("recenter");
         return;
     case RowKind::Toggle:
         if (r.b)
-            *r.b = !*r.b;
+            *r.b = !*r.b;   // held to reset: only on a changed row, so this is the default
         // Gun hand (user 2026-12-01): with the buttons at the defaults the
         // layout follows (Default <-> Left-handed preset); own bindings stay
         // (the note row under it says so).
         if (r.b == &bmvr::g_LeftHanded)
         {
-            const int lh = bmvr::BindPresetLeftHanded();
-            const int cur = bmvr::MatchBindPreset(g_PanelFamily);
-            const int want = bmvr::g_LeftHanded ? (cur == 0 ? lh : -1) : (cur == lh ? 0 : -1);
-            if (want >= 0)
-            {
-                bmvr::ApplyBindPreset(g_PanelFamily, want);
-                g_BindsChanged = true;
-            }
-            Game::logMsg("VR settings: gun hand %s, buttons %s", bmvr::g_LeftHanded ? "left" : "right",
-                want >= 0 ? bmvr::BindPresetName(want) : "kept");
+            GunHandChanged();
         }
         break;
     case RowKind::Number:
-        if (r.f && zone != 1)
+        if (r.f && (zone != 1 || holdReset))
         {
             const float was = *r.f;
             float v = *r.f + (zone == 2 ? r.step : -r.step);
@@ -5098,7 +6172,7 @@ void VR::UpdateSettingsPanel()
             }
             if (hasDef && ((was < def - 1e-4f && v > def + 1e-4f) || (was > def + 1e-4f && v < def - 1e-4f)))
                 v = def;
-            *r.f = std::clamp(v, r.lo, r.hi);
+            *r.f = holdReset ? RowDefault(r) : std::clamp(v, r.lo, r.hi);
             // Foveation rings stay ordered: a half-rate radius inside the sharp
             // one does nothing (DXVK uses max(Mid, Inner)), so raising sharp
             // pushes half-rate along and half-rate stops at sharp.
@@ -5130,7 +6204,11 @@ void VR::UpdateSettingsPanel()
         m_SettingsPausedGame = bmvr::g_VrSettingsPause;
         m_PendingPauseCmd.store(m_SettingsPausedGame ? 1 : 2, std::memory_order_release);
     }
-    if (IsEngineCmdKey(r.key))
+    if (const int gv = GameVideoIndex(r.key); gv >= 0)
+        QueueGameVideo(gv);
+    else if (r.kind == RowKind::Button && r.fmt && std::strcmp(r.fmt, "game_video_fix") == 0)
+        ;   // the game's own values: nothing for config.txt
+    else if (IsEngineCmdKey(r.key))
     {
         std::lock_guard<std::mutex> lock(g_EngCmdLock);
         if (r.b && *r.b)
@@ -5158,13 +6236,13 @@ void VR::UpdateSettingsPanel()
         Buzz(bmvr::haptics::Ev::PanelRepeat, GunHandRole());
         return;
     }
-    Buzz(bmvr::haptics::Ev::PanelClick, GunHandRole());
+    Buzz(holdReset ? bmvr::haptics::Ev::PanelReset : bmvr::haptics::Ev::PanelClick, GunHandRole());
     if (r.kind == RowKind::Button)
         Game::logMsg("VR settings: %s pressed", r.label);
     else if (r.kind == RowKind::Preset || r.kind == RowKind::BindPreset)
         ;   // logged with the preset name above
     else
-        Game::logMsg("VR settings: %s = %s", r.label, FormatValue(r).c_str());
+        Game::logMsg("VR settings: %s = %s%s", r.label, FormatValue(r).c_str(), holdReset ? " (held to reset)" : "");
 }
 
 void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
@@ -5263,7 +6341,7 @@ void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT
     const bool backoff = s_gfxRetryAt != 0 && static_cast<int32_t>(s_gfxRetryAt - nowMs) > 0;
     // Hover painted into the kept canvases; s_paintedValid false = they are
     // not a complete image (new canvas, failed repaint), so no partial repaint.
-    static int s_paintedHover = -1, s_paintedZone = -1;
+    static int s_paintedHover = -1, s_paintedZone = -1, s_paintedHold = 0;
     static bool s_paintedValid = false;
     if (!g_BodyCanvas || !g_Gfx.gpu)
         s_paintedValid = false;
@@ -5282,7 +6360,8 @@ void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT
             && g_BodyCanvas->w == kTexW && g_BodyCanvas->h == TexH()
             && (!wing || (g_WideCanvas && g_WideCanvas->w == kTexW + 2 * wing && g_WideCanvas->h == TexH()));
         // Hover moved and came back before this frame: the image is already right.
-        const bool unchanged = canvasesKept && s_paintedHover == hover && s_paintedZone == hoverZone;
+        const bool unchanged = canvasesKept && s_paintedHover == hover && s_paintedZone == hoverZone
+            && s_paintedHold == g_ResetHoldStep;
         const bool partial = canvasesKept && !unchanged && !TabHasFigures()
             && HoverPaintRect(s_paintedHover, clipRects) && HoverPaintRect(hover, clipRects) && !clipRects.empty();
         if (!wing)
@@ -5323,7 +6402,9 @@ void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT
                 char name[160]{};
                 const bmvr::ctlmodel::Models* pm = wing ? PanelModels() : nullptr;
                 const std::string model = pm && pm->hand[1].ok ? "-" + pm->hand[1].name : std::string();
-                _snprintf(name, sizeof(name) - 1, "panel-tab%d%s%s.bmp", g_Tab, model.c_str(), g_PickerRow >= 0 ? "-picker" : "");
+                const int wizPage = g_Wiz;
+                _snprintf(name, sizeof(name) - 1, "panel-%s%d%s%s.bmp", wizPage >= 0 ? "setup" : "tab",
+                    wizPage >= 0 ? wizPage + 1 : g_Tab, model.c_str(), g_PickerRow >= 0 ? "-picker" : "");
                 if (FILE* f = std::fopen(bmvr::VrFilePath(name).c_str(), "wb"))
                 {
                     BITMAPFILEHEADER fh{};
@@ -5400,6 +6481,7 @@ void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT
         {
             s_paintedHover = hover;
             s_paintedZone = hoverZone;
+            s_paintedHold = g_ResetHoldStep;
             s_paintedValid = true;
         }
         else
@@ -5428,28 +6510,10 @@ void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT
     if (!g_Gfx.gpu)
         return;
 
-    // Same projection as DrawWeaponMenu (union frustum + this eye's off-centre remap).
-    const float pixelAspect = (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : m_Aspect;
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : (bmvr::UseGbMatchViewLock() && m_Aspect > 0.1f) ? m_Aspect : pixelAspect;
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * kPi / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
         return;
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
-    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) -> bool {
-        const Vector d = world - eyeOrig;
-        const float z = d.Dot(fwd);
-        if (z < 0.5f)
-            return false;
-        rhw = 1.f / z;
-        const float ndcX = (d.Dot(right) * rhw) / tanHalf * ocSx + ocOx;
-        const float ndcY = ((d.Dot(up) * rhw) * aspect) / tanHalf * ocSy + ocOy;
-        sx = (ndcX * 0.5f + 0.5f) * static_cast<float>(w);
-        sy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(h);
-        return true;
-    };
+    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) { return ep.Project(world, sx, sy, rhw); };
 
     Vector po, pf, pr, pu;
     SettingsPanelFrame(po, pf, pr, pu);
@@ -5457,39 +6521,8 @@ void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT
     const float hw = kPanelWidthHu * 0.5f * (g_Gfx.w > 0 ? static_cast<float>(g_Gfx.w) / kTexW : 1.f);
     const float hh = PanelHeightHu() * 0.5f;
     const Vector corners[4] = { po - pr * hw + pu * hh, po + pr * hw + pu * hh, po - pr * hw - pu * hh, po + pr * hw - pu * hh };
-    MenuVertTex v[4]{};
-    const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
-    for (int i = 0; i < 4; ++i)
-    {
-        if (!project(corners[i], v[i].x, v[i].y, v[i].rhw))
-            return;
-        v[i].color = D3DCOLOR_ARGB(255, 255, 255, 255);
-        v[i].u = uv[i][0];
-        v[i].v = uv[i][1];
-    }
-    device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-    device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-    device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-    device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-    device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    device->SetTexture(0, g_Gfx.gpu);
-    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-    device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-    device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(MenuVertTex));
-    device->SetTexture(0, nullptr);
-    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    if (!DrawWorldTexQuad(device, ep, corners, g_Gfx.gpu, D3DCOLOR_ARGB(255, 255, 255, 255)))
+        return;
 
     // Pointer dot where the controller ray meets the panel, from the ray of
     // the frame being drawn (PanelPointerRayForDraw), not the last
@@ -5671,39 +6704,12 @@ bool VR::ShowUsageHint(UsageHint id, const char* text, int maxPerStart, const ch
 void VR::DrawHoloToast(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
     const Vector& eyeOrig, const Vector& fwd, const Vector& right, const Vector& up)
 {
-    const float pixelAspect = (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : m_Aspect;
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : (bmvr::UseGbMatchViewLock() && m_Aspect > 0.1f) ? m_Aspect : pixelAspect;
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * kPi / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
         return;
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
-    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) -> bool {
-        const Vector d = world - eyeOrig;
-        const float z = d.Dot(fwd);
-        if (z < 0.5f)
-            return false;
-        rhw = 1.f / z;
-        const float ndcX = (d.Dot(right) * rhw) / tanHalf * ocSx + ocOx;
-        const float ndcY = ((d.Dot(up) * rhw) * aspect) / tanHalf * ocSy + ocOy;
-        sx = (ndcX * 0.5f + 0.5f) * static_cast<float>(w);
-        sy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(h);
-        return true;
-    };
+    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) { return ep.Project(world, sx, sy, rhw); };
     // One time per frame (the HUD's present tick), so both eyes match.
-    static uint32_t s_tick = ~0u;
-    static float s_t = 0.f;
-    if (m_PresentTick != s_tick)
-    {
-        s_tick = m_PresentTick;
-        LARGE_INTEGER f{}, c{};
-        QueryPerformanceFrequency(&f);
-        QueryPerformanceCounter(&c);
-        s_t = f.QuadPart ? static_cast<float>(std::fmod(static_cast<double>(c.QuadPart) / f.QuadPart, 600.0)) : 0.f;
-    }
-    const float t = s_t;
+    const float t = OverlaySeconds();
     auto hash = [](float n) { const float x = std::sin(n) * 43758.5453f; return x - std::floor(x); };
 
     const char* text = m_ToastText;
@@ -6002,28 +7008,12 @@ void VR::DrawGestureZoneHolograms(IDirect3DDevice9* device, int stereoEye, UINT 
 {
     if (!device || !m_SettingsOpen || !m_BodyFrameValid || !GestureTabShown() || w == 0 || h == 0)
         return;
-    const float pixelAspect = static_cast<float>(w) / static_cast<float>(h);
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : (bmvr::UseGbMatchViewLock() && m_Aspect > 0.1f) ? m_Aspect : pixelAspect;
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * kPi / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
         return;
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
 
     // One time per frame (the present tick), so both eyes match.
-    static uint32_t s_tick = ~0u;
-    static float s_t = 0.f;
-    if (m_PresentTick != s_tick)
-    {
-        s_tick = m_PresentTick;
-        LARGE_INTEGER f{}, c{};
-        QueryPerformanceFrequency(&f);
-        QueryPerformanceCounter(&c);
-        s_t = f.QuadPart ? static_cast<float>(std::fmod(static_cast<double>(c.QuadPart) / f.QuadPart, 600.0)) : 0.f;
-    }
-    const float t = s_t;
+    const float t = OverlaySeconds();
     auto hash = [](float n) { const float x = std::sin(n) * 43758.5453f; return x - std::floor(x); };
     const float flicker = 0.75f + 0.25f * hash(std::floor(t * 14.f));
     const float scale = m_VRScale > 1.f ? m_VRScale : 39.37f;
@@ -6275,7 +7265,7 @@ void VR::DrawGestureZoneHolograms(IDirect3DDevice9* device, int stereoEye, UINT 
     const float glow[4] = { blue ? 0.08f : 0.78f, blue ? 0.27f : 0.27f, blue ? 0.75f : 0.f, 1.f };
     const float core[4] = { blue ? 0.35f : 1.f, blue ? 0.70f : 0.62f, blue ? 1.f : 0.18f, 1.f };
     const float params[4] = { t, s_level, walls ? 1.f : 0.f, flicker };
-    const float proj[4] = { ocSx / tanHalf, ocSy * aspect / tanHalf, ocOx, ocOy };
+    const float proj[4] = { ep.sx / ep.tanHalf, ep.sy * ep.aspect / ep.tanHalf, ep.ox, ep.oy };
     const float misc[4] = { 1.f, 0.f, 0.f, 0.f };   // near plane: 1 unit
 
     IDirect3DVertexShader9* oldVs = nullptr;
@@ -6322,7 +7312,10 @@ bool VR::FindBoundButton(bmvr::BindAction a, bool holdFirst, const char*& label,
 {
     const L4D2VROpenXrInputStateDesc& in = m_OpenXrLastInputState;
     const uint32_t family = in.reserved0;
-    const bool mapped = m_ButtonMapActive;
+    // The mapping is suspended while the panel is open (UpdateButtonMap): name the
+    // buttons that work once it closes, not the fixed layout's (setup wizard).
+    const bool mapped = m_ButtonMapActive || (m_SettingsOpen && m_RuntimeBackend == VrRuntimeBackend::OpenXR
+        && bmvr::g_ButtonMapping && bmvr::ButtonMapper::RawAvailable(in));
     label = nullptr;
     for (int pass = 0; pass < 2; ++pass)
     {
@@ -6447,20 +7440,14 @@ void VR::DrawToast(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
         ReleaseGfx();
     g_Gfx.device = device;
     const bool detail = m_ToastDetail[0] != 0;
-    // Detail may hold a second line after '\n' (first-run welcome).
+    // Detail may hold a second line after '\n' (guided test session).
     const char* detail2 = detail ? std::strchr(m_ToastDetail, '\n') : nullptr;
     char detail1[128]{};
     if (detail)
         strncpy_s(detail1, m_ToastDetail, detail2 ? static_cast<size_t>(detail2 - m_ToastDetail) : _TRUNCATE);
     if (detail2)
         ++detail2;
-    // First-run welcome sits at the panel's texel density (below), so its
-    // lines use the panel's row font (34 px) and are opaque like the panel;
-    // 24 px there came out ~70% of the panel's text and read blurry (user
-    // 2026-11-24). Other detail toasts keep 24 px at their own scale.
-    const bool welcome = m_WelcomeActive && !m_ToastSmall;
-    const int detailPx = welcome ? 34 : 24;
-    const int lineH = welcome ? 46 : 36;
+    constexpr int detailPx = 24, lineH = 36;
     const int texH = detail2 ? 92 + 2 * lineH + 16 : detail ? 144 : 96;
     if (!g_Gfx.toastGpu || std::strcmp(g_Gfx.toastText, m_ToastText) != 0
         || std::strcmp(g_Gfx.toastDetail, m_ToastDetail) != 0)
@@ -6499,7 +7486,7 @@ void VR::DrawToast(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
         }
         else if (detail)
             c.text(detail1, 8, 92, c.w - 8, c.h - 8, kText, detailPx, false, DT_CENTER);
-        c.setAlpha(welcome ? 255 : 225);
+        c.setAlpha(225);
         IDirect3DTexture9* sys = nullptr;
         if (!Upload(device, c, sys, g_Gfx.toastGpu) && g_Gfx.toastGpu)
         {
@@ -6514,111 +7501,20 @@ void VR::DrawToast(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
     if (!g_Gfx.toastGpu)
         return;
 
-    const float pixelAspect = (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : m_Aspect;
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : (bmvr::UseGbMatchViewLock() && m_Aspect > 0.1f) ? m_Aspect : pixelAspect;
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * kPi / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
         return;
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
-    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) -> bool {
-        const Vector d = world - eyeOrig;
-        const float z = d.Dot(fwd);
-        if (z < 0.5f)
-            return false;
-        rhw = 1.f / z;
-        const float ndcX = (d.Dot(right) * rhw) / tanHalf * ocSx + ocOx;
-        const float ndcY = ((d.Dot(up) * rhw) * aspect) / tanHalf * ocSy + ocOy;
-        sx = (ndcX * 0.5f + 0.5f) * static_cast<float>(w);
-        sy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(h);
-        return true;
-    };
     // Both eyes share the head-centred placement, so it fuses at 30 HU.
-    Vector po = HeadDrawOrigin() + fwd * 30.f - up * 5.f;
-    Vector qr = right, qu = up;
+    const Vector po = HeadDrawOrigin() + fwd * 30.f - up * 5.f;
+    const Vector qr = right, qu = up;
     // Small (reload hints): 4.2 (3.5 was hard to read, user 2026-11-18).
     // hw is per 512 texels, so a wider texture keeps the letter size.
     const float texScale = static_cast<float>(g_Gfx.toastW) / 512.f;
-    float hw0 = m_ToastSmall ? 4.2f : detail ? 10.f : 6.f;  // warnings: larger, readable
-    // First-run welcome: head-locked it smeared under reprojection and filled
-    // the view at 30 HU (user 2026-11-23, the VR panel looked sharp). Placed
-    // like the panel instead: latched in the room, centred in front at the
-    // panel's distance and texel density; follows only when you look >40 deg away.
-    if (m_WelcomeActive && !m_ToastSmall)
-    {
-        Vector mb;
-        float rotY = 0.f;
-        MenuDrawBody(mb, rotY);
-        Vector yawFwd = fwd;
-        yawFwd.z = 0.f;
-        if (VectorNormalize(yawFwd) <= 0.01f)
-            yawFwd = Vector(1.f, 0.f, 0.f);
-        const Vector worldUp(0.f, 0.f, 1.f);
-        auto frame = [&](Vector& o, Vector& f, Vector& r) {
-            const float a = (rotY - m_WelcomeLatchYaw) * (kPi / 180.f), c = cosf(a), sn = sinf(a);
-            auto yaw = [&](const Vector& v) { return Vector(v.x * c - v.y * sn, v.x * sn + v.y * c, v.z); };
-            o = mb + yaw(m_WelcomeLatchDelta);
-            f = yaw(m_WelcomeLatchFwd);
-            r = yaw(m_WelcomeLatchRight);
-        };
-        Vector lo, lf, lr;
-        if (m_WelcomeLatched)
-            frame(lo, lf, lr);
-        if (!m_WelcomeLatched || lf.Dot(yawFwd) < cosf(40.f * kPi / 180.f))
-        {
-            Vector yawRight = CrossProduct(yawFwd, worldUp);
-            VectorNormalize(yawRight);
-            m_WelcomeLatchDelta = GetViewOrigin(mb) + yawFwd * kPanelMinDistanceHu - worldUp * kPanelDropHu - mb;
-            m_WelcomeLatchFwd = yawFwd;
-            m_WelcomeLatchRight = yawRight;
-            m_WelcomeLatchYaw = rotY;
-            m_WelcomeLatched = true;
-            frame(lo, lf, lr);
-        }
-        po = lo;
-        qr = lr;
-        qu = worldUp;
-        hw0 = kPanelWidthHu * 0.5f * 512.f / kTexW;   // panel density: 512 texels = 10 HU
-    }
-    else
-        m_WelcomeLatched = false;
+    const float hw0 = m_ToastSmall ? 4.2f : detail ? 10.f : 6.f;  // warnings: larger, readable
     const float hw = hw0 * texScale, hh = hw0 * static_cast<float>(texH) / 512.f;
     const Vector corners[4] = { po - qr * hw + qu * hh, po + qr * hw + qu * hh, po - qr * hw - qu * hh, po + qr * hw - qu * hh };
     const int left = static_cast<int>(m_ToastUntilMs - GetTickCount());
     const int alpha = (std::min)(255, (std::max)(0, left * 255 / 400));
-    MenuVertTex v[4]{};
-    const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
-    for (int i = 0; i < 4; ++i)
-    {
-        if (!project(corners[i], v[i].x, v[i].y, v[i].rhw))
-            return;
-        v[i].color = D3DCOLOR_ARGB(alpha, 255, 255, 255);
-        v[i].u = uv[i][0];
-        v[i].v = uv[i][1];
-    }
-    device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-    device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-    device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-    device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-    device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    device->SetTexture(0, g_Gfx.toastGpu);
-    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-    device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-    device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(MenuVertTex));
-    device->SetTexture(0, nullptr);
-    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    if (!DrawWorldTexQuad(device, ep, corners, g_Gfx.toastGpu, D3DCOLOR_ARGB(alpha, 255, 255, 255)))
+        return;
 }

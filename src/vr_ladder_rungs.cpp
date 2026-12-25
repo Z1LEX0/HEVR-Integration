@@ -4,8 +4,11 @@
 #include "bmvr_seh.h"
 #include "bmvr_lzma.h"
 #include "bmvr_entity_lump.h"
+#include "vr_button_models.h"
 #include "server_datamap.h"
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <windows.h>
 #include <cmath>
@@ -320,9 +323,53 @@ namespace
         return c;
     }
 
+    // Lump indices of the static props with misplaced collision (see
+    // bmvr::staticprops). Written at map load, read by the hand / gun traces.
+    constexpr int kMisplacedMax = 64;   // most in one map: 7 (bs_c2m0d)
+    std::atomic<int> g_Misplaced[kMisplacedMax]{};
+    std::atomic<int> g_MisplacedCount{ 0 };
+
+    // Static props with a button model (bmvr::staticprops::ButtonProps):
+    // written at map load, read by the server's button scan.
+    std::mutex g_ButtonPropsLock;
+    std::vector<bmvr::staticprops::ButtonProp> g_ButtonProps;
+    std::vector<bmvr::staticprops::LeverProp> g_LeverProps;   // same lock
+
+    // The path in lower case when the file name has "lever" in it, else empty.
+    std::string LeverModelPath(const char* path, size_t len)
+    {
+        std::string n(path, len);
+        for (char& ch : n)
+            ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+        const size_t slash = n.find_last_of("/\\");
+        return n.find("lever", slash == std::string::npos ? 0 : slash) != std::string::npos ? n : std::string{};
+    }
+
+    bool IsMisplacedModel(const char* path, size_t len)
+    {
+        std::string n(path, len);
+        for (char& ch : n)
+            ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+        return n.find("faf_lever_cover.mdl") != std::string::npos || n.find("faf_lever_handle.mdl") != std::string::npos;
+    }
+
     void Load(const char* map, std::vector<bmvr::ladders::Rung>& rungs)
     {
         rungs.clear();
+        g_MisplacedCount.store(0, std::memory_order_release);
+        std::vector<bmvr::staticprops::ButtonProp> buttonProps;
+        std::vector<bmvr::staticprops::LeverProp> leverProps;
+        struct Publish   // every return below: the map's button and lever props (or none)
+        {
+            std::vector<bmvr::staticprops::ButtonProp>& v;
+            std::vector<bmvr::staticprops::LeverProp>& l;
+            ~Publish()
+            {
+                std::lock_guard<std::mutex> lock(g_ButtonPropsLock);
+                g_ButtonProps.swap(v);
+                g_LeverProps.swap(l);
+            }
+        } publish{ buttonProps, leverProps };
         std::vector<char> d;
         int version = 0;
         if (!ReadStaticProps(map, d, version))
@@ -337,12 +384,18 @@ namespace
         p += 4;
         // Which dictionary entries are ladder models.
         std::vector<int> modelOf(nDict, -1);
+        std::vector<char> misplaced(nDict, 0);
+        std::vector<int> buttonOf(nDict, -1);
+        std::vector<std::string> leverOf(nDict);
         for (int i = 0; i < nDict; ++i)
         {
             if (p + 128 > d.size())
                 return;
             const char* name = d.data() + p;
             modelOf[i] = LadderModelOf(name, strnlen(name, 128));
+            misplaced[i] = IsMisplacedModel(name, strnlen(name, 128));
+            buttonOf[i] = bmvr::buttonmodels::Of(name, strnlen(name, 128));
+            leverOf[i] = LeverModelPath(name, strnlen(name, 128));
             p += 128;
         }
         int nLeaf = 0;
@@ -360,7 +413,7 @@ namespace
                 map, static_cast<unsigned>(rec), version);
             return;
         }
-        int ladderProps = 0;
+        int ladderProps = 0, misplacedProps = 0;
         for (int i = 0; i < nProps; ++i)
         {
             const size_t o = p + rec * i;
@@ -369,6 +422,12 @@ namespace
             unsigned short type = 0;
             if (!Get(d, o, origin) || !Get(d, o + 12, ang) || !Get(d, o + 24, type))
                 break;
+            if (type < misplaced.size() && misplaced[type] && misplacedProps < kMisplacedMax)
+                g_Misplaced[misplacedProps++].store(i, std::memory_order_relaxed);
+            if (type < buttonOf.size() && buttonOf[type] >= 0)
+                buttonProps.push_back(bmvr::staticprops::ButtonProp{ buttonOf[type], origin, ang });
+            if (type < leverOf.size() && !leverOf[type].empty())
+                leverProps.push_back(bmvr::staticprops::LeverProp{ leverOf[type], origin, ang });
             if (type >= modelOf.size() || modelOf[type] < 0)
                 continue;
             AppendRungs(modelOf[type], Frame::FromAngles(origin, ang), rungs);
@@ -376,6 +435,12 @@ namespace
         }
         Game::logMsg("Ladder rungs: %s: %d ladder props, %d rungs (lump v%d, %u-byte props)",
             map, ladderProps, static_cast<int>(rungs.size()), version, static_cast<unsigned>(rec));
+        g_MisplacedCount.store(misplacedProps, std::memory_order_release);
+        if (!buttonProps.empty())
+            Game::logMsg("Static props: %s: %d with a button model (finger press zones)", map, static_cast<int>(buttonProps.size()));
+        if (misplacedProps)
+            Game::logMsg("Static props: %s: hands and gun pass %d lever cabinet part(s) with misplaced collision (first: prop %d)",
+                map, misplacedProps, g_Misplaced[0].load(std::memory_order_relaxed));
     }
 
     void StartMap(Cache& c, const char* map)
@@ -511,6 +576,51 @@ namespace
     }
 }
 
+namespace bmvr::staticprops
+{
+    bool HasMisplaced()
+    {
+        return g_MisplacedCount.load(std::memory_order_acquire) > 0;
+    }
+
+    void ButtonProps(std::vector<ButtonProp>& out)
+    {
+        std::lock_guard<std::mutex> lock(g_ButtonPropsLock);
+        out = g_ButtonProps;
+    }
+
+    void LeverProps(std::vector<LeverProp>& out)
+    {
+        std::lock_guard<std::mutex> lock(g_ButtonPropsLock);
+        out = g_LeverProps;
+    }
+
+    bool IsMisplaced(const void* handleEntity)
+    {
+        const int n = g_MisplacedCount.load(std::memory_order_acquire);
+        if (!handleEntity || n <= 0)
+            return false;
+        // IHandleEntity::GetRefEHandle (vtable slot 2) returns a reference to
+        // the handle. A static prop's is 0x40000000 | its index in the map's
+        // lump (engine.dll CStaticProp::Init, CStaticPropMgr::IsStaticProp).
+        using tGetRefEHandle = const unsigned int*(__thiscall*)(const void*);
+        const auto vtbl = *static_cast<void* const* const*>(handleEntity);
+        const unsigned int* handle = reinterpret_cast<tGetRefEHandle>(vtbl[2])(handleEntity);
+        if (!handle || (*handle & 0xFFFFE000u) != 0x40000000u)
+            return false;
+        const int index = static_cast<int>(*handle & 0x1FFFu);
+        for (int i = 0; i < n; ++i)
+            if (g_Misplaced[i].load(std::memory_order_relaxed) == index)
+            {
+                static std::atomic<int> s_logged{ -1 };
+                if (s_logged.exchange(index) != index)
+                    Game::logMsg("Static props: hand / gun passes lever cabinet part, prop %d", index);
+                return true;
+            }
+        return false;
+    }
+}
+
 namespace bmvr::ladders
 {
     int MapRungs(const char* map, const Rung** out)
@@ -525,6 +635,21 @@ namespace bmvr::ladders
             StartMap(c, map);
         *out = c.rungs.empty() ? nullptr : c.rungs.data();
         return static_cast<int>(c.rungs.size());
+    }
+
+    bool ServerWorldPose(Game* game, void* ent, Vector& origin, Vector& fwd, Vector& right, Vector& up, int* depth)
+    {
+        Frame fr;
+        int d = 0;
+        if (!game || !ent || !ComposePose(game, ent, fr, d))
+            return false;
+        origin = fr.o;
+        fwd = fr.f;
+        right = fr.l * -1.f;
+        up = fr.u;
+        if (depth)
+            *depth = d;
+        return true;
     }
 
     void AddMapEntities(const char* map, const std::string& lump)

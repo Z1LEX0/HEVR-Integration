@@ -243,10 +243,13 @@ namespace
             return m_CapUs / 1000.0;
         }
 
-        void End(Logger& log, double nowMs, double waitedMs, bool caught)
+        // shortened = the pick-up point cut this wait: a timeout then says
+        // nothing about the game's rate, so it does not count for a pause.
+        void End(Logger& log, double nowMs, double waitedMs, bool caught, bool shortened)
         {
             ++m_Waits;
-            m_History = (m_History << 1) | (caught ? 0u : 1u);
+            if (caught || !shortened)
+                m_History = (m_History << 1) | (caught ? 0u : 1u);
             if (caught)
             {
                 m_LastNewMs = nowMs;
@@ -288,6 +291,162 @@ namespace
         double m_SummaryMs = 0.0, m_LastNewMs = 0.0, m_PauseUntilMs = 0.0, m_SumCaughtMs = 0.0, m_MaxCaughtMs = 0.0;
         uint32_t m_OnTime = 0, m_Waits = 0, m_Caught = 0, m_TimedOut = 0, m_Idle = 0, m_Paused = 0, m_Pauses = 0;
     };
+
+    // Pick-up phase (2026-12-15; game Debug rows, Keep fast by default). SteamVR picks frames up at one point per display
+    // period (xrEndFrame returns there). Submitting just past it makes
+    // xrEndFrame wait for the next one, after which every frame is late: a
+    // stable late state. Two game Debug rows: end the read wait before that
+    // point; leave the late state (or enter it on purpose, for comparison).
+    // XrTime and QPC share a clock here (SteamVR/Proton); checked per frame,
+    // everything is off when they do not.
+    class PickupPhase
+    {
+    public:
+        enum Mode { kOff = 0, kKeepFast = 1, kForceLate = 2 };
+
+        void SetWord(Logger& log, uint32_t word)
+        {
+            const bool game = (word & 0x80000000u) != 0;
+            const bool shorten = game && (word & 0x10000u) != 0;
+            const int mode = game ? static_cast<int>((word >> 17) & 3u) : kOff;
+            if (shorten == m_Shorten && mode == m_Mode)
+                return;
+            m_Shorten = shorten;
+            m_Mode = mode;
+            m_LateRun = m_FastRun = 0;
+            m_Tries = 0;
+            m_NextTryMs = 0.0;
+            m_CheckMs = 0.0;
+            log.Print("[Phase] rows: stop waiting before the pick-up %s, mode %s; now %s", shorten ? "on" : "off",
+                mode == kKeepFast ? "keep fast" : mode == kForceLate ? "force blocked" : "off", m_Late ? "BLOCKED" : "fast");
+        }
+
+        // Before xrWaitFrame: late for half a second -> start this one frame
+        // later, so the runtime schedules the next one afresh. The submit
+        // still makes the next pick-up.
+        void BeforeWaitFrame(Logger& log)
+        {
+            const double now = QpcNowMs();
+            if (m_CheckMs != 0.0 && now >= m_CheckMs)
+            {
+                m_CheckMs = 0.0;
+                const bool ok = m_Late == (m_Mode == kForceLate);
+                log.Print("[Phase] try %u: %s (now %s, xrWaitFrame %.2f ms, xrEndFrame returns %.2f ms before display)",
+                    m_Tries, ok ? "worked" : "no effect", m_Late ? "BLOCKED" : "fast", m_WaitFrameMs, m_ReturnBefore);
+                if (ok)
+                    m_Tries = 0;
+            }
+            if (m_Mode != kKeepFast || !m_ClockOk || m_LateRun < 45 || now < m_NextTryMs)
+                return;
+            const double delayMs = 4.0 + 2.0 * (m_Tries % 3u);
+            StartTry(now);
+            log.Print("[Phase] try %u: blocked, starting one frame %.1f ms later", m_Tries, delayMs);
+            SleepUntil(now + delayMs);
+        }
+
+        void WaitFrameDone(double waitFrameMs, int64_t displayTime, int64_t periodNs)
+        {
+            m_WaitFrameMs = waitFrameMs;
+            m_DoneMs = QpcNowMs();
+            m_DisplayMs = displayTime / 1.0e6;
+            m_PeriodMs = periodNs > 0 ? periodNs / 1.0e6 : 11.11;
+            const double horizon = m_DisplayMs - m_DoneMs;
+            m_ClockOk = horizon > 0.0 && horizon < 6.0 * m_PeriodMs;
+        }
+
+        // Read wait cap that still leaves time to submit before the pick-up.
+        double LimitWait(double capMs, double nowMs, bool& shortened)
+        {
+            shortened = false;
+            if (!m_Shorten || !m_ClockOk || !m_HavePoint || capMs <= 0.0)
+                return capMs;
+            double point = m_DisplayMs - m_PointBefore;
+            if (m_WaitFrameMs < 0.2 && point - m_DoneMs < 2.0)
+                point += m_PeriodMs;   // late state: that one is gone, the next counts
+            // Read -> xrEndFrame call takes ~0.2-0.5 ms; a new image submitted
+            // 0.3 ms before the point was already too late.
+            const double left = point - 1.2 - nowMs;
+            if (left >= capMs)
+                return capMs;
+            shortened = true;
+            ++m_Shortened;
+            return left > 0.0 ? left : 0.0;
+        }
+
+        // Force blocked: hand this frame over just past the pick-up.
+        void BeforeEndFrame(Logger& log)
+        {
+            const double now = QpcNowMs();
+            if (m_Mode != kForceLate || !m_ClockOk || !m_HavePoint || m_FastRun < 45 || now < m_NextTryMs)
+                return;
+            const double until = m_DisplayMs - m_PointBefore + 0.7;
+            if (until - now > m_PeriodMs)
+                return;
+            StartTry(now);
+            log.Print("[Phase] try %u: fast, handing one frame over past the pick-up (%.2f ms later)", m_Tries, until > now ? until - now : 0.0);
+            SleepUntil(until);
+        }
+
+        void EndFrameDone(Logger& log)
+        {
+            const double now = QpcNowMs();
+            const double toEnd = now - m_DoneMs;
+            m_ReturnBefore = m_DisplayMs - now;
+            if (m_ClockOk)
+            {
+                const bool waited = m_WaitFrameMs > 0.3;
+                if (waited && toEnd < m_PeriodMs * 0.9)
+                {
+                    m_PointBefore = m_HavePoint ? m_PointBefore + (m_ReturnBefore - m_PointBefore) * 0.05 : m_ReturnBefore;
+                    m_HavePoint = true;
+                    m_Late = false;
+                    ++m_FastRun;
+                    m_LateRun = 0;
+                }
+                else if (!waited && toEnd > m_PeriodMs * 0.8
+                    && m_ReturnBefore < (m_HavePoint ? m_PointBefore : 17.0) - m_PeriodMs * 0.5)
+                {
+                    m_Late = true;
+                    ++m_LateRun;
+                    m_FastRun = 0;
+                }
+                else
+                    m_LateRun = m_FastRun = 0;
+            }
+            if (m_SummaryMs == 0.0)
+                m_SummaryMs = now;
+            if (now - m_SummaryMs >= 10000.0)
+            {
+                m_SummaryMs = now;
+                log.Print("[Phase] 10 s: now %s, clock %s, pick-up %.2f ms before display (%s), read waits shortened %u, tries %u",
+                    m_Late ? "BLOCKED" : "fast", m_ClockOk ? "ok" : "NOT COMPARABLE", m_PointBefore, m_HavePoint ? "measured" : "unknown", m_Shortened, m_SumTries);
+                m_Shortened = m_SumTries = 0;
+            }
+        }
+
+    private:
+        void StartTry(double now)
+        {
+            ++m_Tries;
+            ++m_SumTries;
+            m_CheckMs = now + 400.0;
+            // Three quick tries (4, 6, 8 ms), then one a minute.
+            m_NextTryMs = now + (m_Tries < 3u ? 2000.0 : 60000.0);
+            m_LateRun = m_FastRun = 0;
+        }
+        static void SleepUntil(double untilMs)
+        {
+            while (QpcNowMs() < untilMs)
+                SwitchToThread();
+        }
+
+        bool m_Shorten = false, m_ClockOk = false, m_HavePoint = false, m_Late = false;
+        int m_Mode = kOff;
+        uint32_t m_LateRun = 0, m_FastRun = 0, m_Tries = 0, m_SumTries = 0, m_Shortened = 0;
+        double m_WaitFrameMs = 0.0, m_DoneMs = 0.0, m_DisplayMs = 0.0, m_PeriodMs = 11.11, m_PointBefore = 0.0,
+            m_ReturnBefore = 0.0, m_NextTryMs = 0.0, m_CheckMs = 0.0, m_SummaryMs = 0.0;
+    };
+    PickupPhase g_PickupPhase;
 
     std::wstring ExeDirectory()
     {
@@ -6261,6 +6420,48 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         }
     }
 
+    // The game's texture handle, ready to import. KMT handles are valid in every process. NT handles
+    // (OPAQUE_WIN32, only sent when the driver refuses KMT: Intel Arc, issue #44) belong to the game:
+    // copy it here and close the copy after the import. Their upper 32 bits are a serial, see
+    // D3D9CommonTexture::CreateNtSharedImage.
+    struct GameTextureHandle
+    {
+        HANDLE value = nullptr;
+        bool copied = false;
+
+        GameTextureHandle(const L4D2VROpenXrSharedTextureDesc& desc, VkExternalMemoryHandleTypeFlagBits type,
+            DWORD gamePid, Logger& log)
+        {
+            if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
+            {
+                value = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(desc.kmtHandle));
+                return;
+            }
+            const HANDLE source = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(static_cast<uint32_t>(desc.kmtHandle)));
+            const HANDLE game = OpenProcess(PROCESS_DUP_HANDLE, FALSE, gamePid);
+            copied = game && DuplicateHandle(game, source, GetCurrentProcess(), &value, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            const DWORD error = copied ? 0 : GetLastError();
+            if (game)
+                CloseHandle(game);
+            if (!copied)
+            {
+                value = nullptr;
+                log.Print("Copying the game's texture handle 0x%llX failed (pid=%lu open=%d err=%lu)",
+                    static_cast<unsigned long long>(desc.kmtHandle), static_cast<unsigned long>(gamePid),
+                    game ? 1 : 0, static_cast<unsigned long>(error));
+            }
+        }
+
+        ~GameTextureHandle()
+        {
+            if (copied)
+                CloseHandle(value);
+        }
+
+        GameTextureHandle(const GameTextureHandle&) = delete;
+        GameTextureHandle& operator=(const GameTextureHandle&) = delete;
+    };
+
     class OpenXrVulkanSubmitProbe
     {
     public:
@@ -6275,6 +6476,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             m_SwapProjectionEyesOption = options.swapProjectionEyes;
             m_WantHandTracking = options.enableHandTracking;
             m_Bridge.Open(options.mappingName, m_Log);
+            m_ParentPid = options.parentPid;
             m_ParentProcess = OpenParentProcess(options.parentPid);
 
             if (!LoadOpenXrLoader())
@@ -8381,7 +8583,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 ? static_cast<VkExternalMemoryHandleTypeFlagBits>(desc.handleType)
                 : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
             const VkFormat format = static_cast<VkFormat>(desc.format);
-            const HANDLE handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(desc.kmtHandle));
+            const GameTextureHandle gameHandle(desc, handleType, m_ParentPid, m_Log);
+            const HANDLE handle = gameHandle.value;
+            if (!handle)
+                return false;
 
             std::array<VkFormat, 2> viewFormats = {};
             const uint32_t viewFormatCount = BuildMutableViewFormats(format, viewFormats);
@@ -8430,7 +8635,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
             uint32_t memoryTypeIndex = 0;
             uint32_t typeBits = memoryRequirements.memoryTypeBits;
-            if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT)
+            // The properties query is not allowed for opaque handles (KMT or NT).
+            if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT &&
+                handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
             {
                 VkMemoryWin32HandlePropertiesKHR handleProperties{ VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR };
                 vkResult = m_Vk.vkGetMemoryWin32HandlePropertiesKHR(m_VkDevice, handleType, handle, &handleProperties);
@@ -8446,7 +8653,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
             else
             {
-                m_Log.Print("Skipping memory handle properties query for KMT eye=%u; using image memoryTypeBits=0x%X",
+                m_Log.Print("Skipping memory handle properties query for opaque handle eye=%u; using image memoryTypeBits=0x%X",
                     eyeIndex, memoryRequirements.memoryTypeBits);
             }
             if (!FindMemoryType(typeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memoryTypeIndex))
@@ -8676,7 +8883,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 ? static_cast<VkExternalMemoryHandleTypeFlagBits>(desc.handleType)
                 : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
             const VkFormat format = static_cast<VkFormat>(desc.format);
-            const HANDLE handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(desc.kmtHandle));
+            const GameTextureHandle gameHandle(desc, handleType, m_ParentPid, m_Log);
+            const HANDLE handle = gameHandle.value;
+            if (!handle)
+                return false;
 
             std::array<VkFormat, 2> viewFormats = {};
             const uint32_t viewFormatCount = BuildMutableViewFormats(format, viewFormats);
@@ -8725,7 +8935,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
             uint32_t memoryTypeIndex = 0;
             uint32_t typeBits = memoryRequirements.memoryTypeBits;
-            if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT)
+            // The properties query is not allowed for opaque handles (KMT or NT).
+            if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT &&
+                handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
             {
                 VkMemoryWin32HandlePropertiesKHR handleProperties{ VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR };
                 vkResult = m_Vk.vkGetMemoryWin32HandlePropertiesKHR(m_VkDevice, handleType, handle, &handleProperties);
@@ -9478,6 +9690,267 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 eyeIndex, width, height, recW, recH, restored ? 1u : 0u);
         }
 
+        bool EnsureFrameCapture()
+        {
+            if (m_CapImage != VK_NULL_HANDLE)
+                return true;
+            if (m_CapFailed || m_VkDevice == VK_NULL_HANDLE || m_CommandPool == VK_NULL_HANDLE)
+                return false;
+            m_CapFailed = true;   // until everything below worked
+            VkImageCreateInfo info{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+            info.imageType = VK_IMAGE_TYPE_2D;
+            info.format = VK_FORMAT_B8G8R8A8_UNORM;
+            info.extent = { kCapW, kCapH, 1 };
+            info.mipLevels = 1;
+            info.arrayLayers = kCapLayers;
+            info.samples = VK_SAMPLE_COUNT_1_BIT;
+            info.tiling = VK_IMAGE_TILING_OPTIMAL;
+            info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (m_Vk.vkCreateImage(m_VkDevice, &info, nullptr, &m_CapImage) != VK_SUCCESS)
+            {
+                m_CapImage = VK_NULL_HANDLE;
+                m_Log.Print("[FrameCapture] vkCreateImage failed; capture off");
+                return false;
+            }
+            VkMemoryRequirements req{};
+            m_Vk.vkGetImageMemoryRequirements(m_VkDevice, m_CapImage, &req);
+            uint32_t type = 0;
+            FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, type);
+            VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            alloc.allocationSize = req.size;
+            alloc.memoryTypeIndex = type;
+            VkCommandBufferAllocateInfo cbInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+            cbInfo.commandPool = m_CommandPool;
+            cbInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cbInfo.commandBufferCount = 1;
+            if (m_Vk.vkAllocateMemory(m_VkDevice, &alloc, nullptr, &m_CapMemory) != VK_SUCCESS
+                || m_Vk.vkBindImageMemory(m_VkDevice, m_CapImage, m_CapMemory, 0) != VK_SUCCESS
+                || (m_CapCommandBuffer == VK_NULL_HANDLE
+                    && m_Vk.vkAllocateCommandBuffers(m_VkDevice, &cbInfo, &m_CapCommandBuffer) != VK_SUCCESS))
+            {
+                m_Log.Print("[FrameCapture] memory/command buffer failed; capture off");
+                DestroyFrameCapture();
+                return false;
+            }
+            m_CapFailed = false;
+            m_Log.Print("[FrameCapture] on: %u frames of %ux%u (both eyes), %.0f MB; the \"Save last frames\" gesture writes the last 4 s",
+                kCapLayers, kCapW, kCapH, static_cast<double>(req.size) / (1024.0 * 1024.0));
+            return true;
+        }
+
+        void DestroyFrameCapture()
+        {
+            // m_CapCommandBuffer stays for the next time; freed with the pool.
+            if (m_CapImage != VK_NULL_HANDLE)
+                m_Vk.vkDestroyImage(m_VkDevice, m_CapImage, nullptr);
+            if (m_CapMemory != VK_NULL_HANDLE)
+                m_Vk.vkFreeMemory(m_VkDevice, m_CapMemory, nullptr);
+            m_CapImage = VK_NULL_HANDLE;
+            m_CapMemory = VK_NULL_HANDLE;
+            m_CapLayoutReady = false;
+            m_CapHead = m_CapCount = 0;
+        }
+
+        // Into m_CommandBuffer, after this eye's blit: the same game image,
+        // scaled into this eye's half of the ring's head layer.
+        void CmdCaptureEye(uint32_t eyeIndex, const VulkanGameEyeTexture& src)
+        {
+            if (!m_CapWanted || eyeIndex > 1 || src.image == VK_NULL_HANDLE || !EnsureFrameCapture())
+                return;
+            if (!m_CapLayoutReady)
+            {
+                VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = m_CapImage;
+                b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, kCapLayers };
+                b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                m_Vk.vkCmdPipelineBarrier(m_CommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 0, nullptr, 1, &b);
+                m_CapLayoutReady = true;
+            }
+            VkImageBlit blit{};
+            blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            blit.srcOffsets[0] = { 0, 0, 0 };
+            blit.srcOffsets[1] = { static_cast<int32_t>(src.width), static_cast<int32_t>(src.height), 1 };
+            blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_CapHead, 1 };
+            const int32_t x0 = eyeIndex == 0 ? 0 : static_cast<int32_t>(kCapW / 2);
+            blit.dstOffsets[0] = { x0, 0, 0 };
+            blit.dstOffsets[1] = { x0 + static_cast<int32_t>(kCapW / 2), static_cast<int32_t>(kCapH), 1 };
+            m_Vk.vkCmdBlitImage(m_CommandBuffer, src.image, src.layout, m_CapImage, VK_IMAGE_LAYOUT_GENERAL,
+                1, &blit, VK_FILTER_LINEAR);
+        }
+
+        void CaptureFrameDone(uint32_t frameId)
+        {
+            if (m_CapImage == VK_NULL_HANDLE)
+                return;
+            m_CapFrameId[m_CapHead] = frameId;
+            m_CapMs[m_CapHead] = QpcNowMs();
+            m_CapHead = (m_CapHead + 1) % kCapLayers;
+            if (m_CapCount < kCapLayers)
+                ++m_CapCount;
+        }
+
+        std::string CaptureSubmitsText(double now) const
+        {
+            std::string text = "ms before the mark, game frame, new/held picture, layer (stereo/flat), flat flag of the pose, "
+                "pose gen, overlays, then per eye: position, orientation, fov L R U D (rad)\n";
+            const uint32_t n = std::min(m_CapSubmitCount, kCapSubmits);
+            for (uint32_t i = m_CapSubmitCount - n; i != m_CapSubmitCount; ++i)
+            {
+                const CapSubmit& s = m_CapSubmits[i % kCapSubmits];
+                if (now - s.ms > 4000.0)
+                    continue;
+                char line[512];
+                int len = std::snprintf(line, sizeof(line), "%7.1f f%u %s %s mono=%u gen=%u ov=%u", now - s.ms, s.frameId,
+                    s.fresh ? "new " : "held", s.stereo ? "stereo" : s.flat ? "flat  " : "none  ", s.monoFlag ? 1u : 0u,
+                    s.poseGen, s.overlays);
+                for (uint32_t e = 0; e < 2 && len > 0 && len < static_cast<int>(sizeof(line)); ++e)
+                    len += std::snprintf(line + len, sizeof(line) - len,
+                        " | %.4f %.4f %.4f  %.4f %.4f %.4f %.4f  %.4f %.4f %.4f %.4f",
+                        s.pose[e].position.x, s.pose[e].position.y, s.pose[e].position.z,
+                        s.pose[e].orientation.x, s.pose[e].orientation.y, s.pose[e].orientation.z, s.pose[e].orientation.w,
+                        s.fov[e].angleLeft, s.fov[e].angleRight, s.fov[e].angleUp, s.fov[e].angleDown);
+                text += line;
+                text += '\n';
+            }
+            return text;
+        }
+
+        // Once per frame, outside command buffer recording: the game's word
+        // (bit 19 = keep the ring, bits 20-27 = save request counter).
+        void UpdateFrameCapture(uint32_t word)
+        {
+            if ((word & 0x80000000u) == 0)
+                return;
+            const bool want = (word & 0x80000u) != 0;
+            const uint32_t seq = (word >> 20) & 0xFFu;
+            if (want)
+                CheckFrameCaptureMark(seq);
+            else
+                m_CapMarkSeen = seq;
+            if (m_CapWanted && !want && m_CapImage != VK_NULL_HANDLE)
+            {
+                WaitGraphicsQueueIdle();
+                DestroyFrameCapture();
+                m_Log.Print("[FrameCapture] off");
+            }
+            m_CapWanted = want;
+        }
+
+        void CheckFrameCaptureMark(uint32_t markSeq)
+        {
+            if (markSeq == m_CapMarkSeen)
+                return;
+            m_CapMarkSeen = markSeq;
+            if (markSeq == 0 || m_CapImage == VK_NULL_HANDLE || m_CapCount == 0 || m_CapCommandBuffer == VK_NULL_HANDLE)
+                return;
+            const double now = QpcNowMs();
+            uint32_t n = 0;   // newest first, within 4 s
+            while (n < m_CapCount && now - m_CapMs[(m_CapHead + kCapLayers - 1 - n) % kCapLayers] <= 4000.0)
+                ++n;
+            if (n == 0)
+                return;
+            const VkDeviceSize layerBytes = static_cast<VkDeviceSize>(kCapW) * kCapH * 4u;
+            VulkanImageDumpTarget buf{};
+            VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+            bi.size = layerBytes * n;
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (m_Vk.vkCreateBuffer(m_VkDevice, &bi, nullptr, &buf.buffer) != VK_SUCCESS)
+            {
+                m_Log.Print("[FrameCapture] mark #%u: vkCreateBuffer failed", markSeq);
+                return;
+            }
+            VkMemoryRequirements req{};
+            m_Vk.vkGetBufferMemoryRequirements(m_VkDevice, buf.buffer, &req);
+            uint32_t type = 0;
+            VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            alloc.allocationSize = req.size;
+            if (!FindExactMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, type)
+                || (alloc.memoryTypeIndex = type, m_Vk.vkAllocateMemory(m_VkDevice, &alloc, nullptr, &buf.memory)) != VK_SUCCESS
+                || m_Vk.vkBindBufferMemory(m_VkDevice, buf.buffer, buf.memory, 0) != VK_SUCCESS)
+            {
+                m_Log.Print("[FrameCapture] mark #%u: staging memory failed", markSeq);
+                DestroyImageDumpTarget(buf);
+                return;
+            }
+            WaitGraphicsQueueIdle();
+            m_Vk.vkResetCommandBuffer(m_CapCommandBuffer, 0);
+            VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            m_Vk.vkBeginCommandBuffer(m_CapCommandBuffer, &begin);
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            m_Vk.vkCmdPipelineBarrier(m_CapCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 1, &mb, 0, nullptr, 0, nullptr);
+            std::vector<uint32_t> order(n);   // oldest first
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                const uint32_t layer = (m_CapHead + kCapLayers - n + i) % kCapLayers;
+                order[i] = layer;
+                VkBufferImageCopy c{};
+                c.bufferOffset = layerBytes * i;
+                c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1 };
+                c.imageExtent = { kCapW, kCapH, 1 };
+                m_Vk.vkCmdCopyImageToBuffer(m_CapCommandBuffer, m_CapImage, VK_IMAGE_LAYOUT_GENERAL, buf.buffer, 1, &c);
+            }
+            m_Vk.vkEndCommandBuffer(m_CapCommandBuffer);
+            VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &m_CapCommandBuffer;
+            const double t0 = QpcNowMs();
+            if (m_Vk.vkQueueSubmit(m_GraphicsQueue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
+            {
+                m_Log.Print("[FrameCapture] mark #%u: submit failed", markSeq);
+                DestroyImageDumpTarget(buf);
+                return;
+            }
+            WaitGraphicsQueueIdle();
+            auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(layerBytes * n));
+            void* mapped = nullptr;
+            if (m_Vk.vkMapMemory(m_VkDevice, buf.memory, 0, layerBytes * n, 0, &mapped) == VK_SUCCESS && mapped)
+            {
+                std::memcpy(pixels->data(), mapped, pixels->size());
+                m_Vk.vkUnmapMemory(m_VkDevice, buf.memory);
+            }
+            DestroyImageDumpTarget(buf);
+            char dir[64];
+            SYSTEMTIME st{};
+            ::GetLocalTime(&st);
+            std::snprintf(dir, sizeof(dir), "frame_capture_%04u%02u%02u-%02u%02u%02u", unsigned(st.wYear), unsigned(st.wMonth),
+                unsigned(st.wDay), unsigned(st.wHour), unsigned(st.wMinute), unsigned(st.wSecond));
+            ::CreateDirectoryA(dir, nullptr);
+            char full[MAX_PATH] = {};
+            ::GetFullPathNameA(dir, MAX_PATH, full, nullptr);
+            m_Log.Print("[FrameCapture] mark #%u: %u frames (%.0f ms back) -> %s (copy %.0f ms; files f<game frame>_<ms before the mark>.bmp)",
+                markSeq, n, now - m_CapMs[order[0]], full, QpcNowMs() - t0);
+            auto names = std::make_shared<std::vector<std::string>>();
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                char path[160];
+                std::snprintf(path, sizeof(path), "%s\\%03u_f%u_%04.0fms.bmp", dir, i, m_CapFrameId[order[i]], now - m_CapMs[order[i]]);
+                names->push_back(path);
+            }
+            const std::string submits = CaptureSubmitsText(now);
+            const std::string submitsPath = std::string(dir) + "\\submits.txt";
+            std::thread([pixels, names, layerBytes, submits, submitsPath]() {
+                if (FILE* f = std::fopen(submitsPath.c_str(), "wb"))
+                {
+                    std::fwrite(submits.data(), 1, submits.size(), f);
+                    std::fclose(f);
+                }
+                for (size_t i = 0; i < names->size(); ++i)
+                    WriteImageDumpBmp((*names)[i], kCapW, kCapH, VK_FORMAT_B8G8R8A8_UNORM, pixels->data() + layerBytes * i);
+            }).detach();
+        }
+
         bool RenderEye(uint32_t eyeIndex, uint32_t frameIndex, uint32_t sharedFrameId,
             bool waitForQueueIdle = true, bool releaseSwapchain = true)
         {
@@ -9717,6 +10190,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
                     eye.layouts[imageIndex] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 }
+                CmdCaptureEye(eyeIndex, blitSource);
 
                 if (ShouldDumpOpenXrDebugImages(eyeIndex, frameIndex, sharedFrameId))
                 {
@@ -10058,9 +10532,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
                 XrFrameWaitInfo waitInfo{ XR_TYPE_FRAME_WAIT_INFO };
                 XrFrameState frameState{ XR_TYPE_FRAME_STATE };
+                g_PickupPhase.SetWord(m_Log, m_Bridge.ReadHelperReadWaitWord());
+                g_PickupPhase.BeforeWaitFrame(m_Log);
+                const double waitFrameStartMs = QpcNowMs();
                 XrResult result = m_Xr.xrWaitFrame(m_Session, &waitInfo, &frameState);
                 if (!Succeeded(m_Log, "xrWaitFrame", result))
                     return 22;
+                g_PickupPhase.WaitFrameDone(QpcNowMs() - waitFrameStartMs, static_cast<int64_t>(frameState.predictedDisplayTime),
+                    static_cast<int64_t>(frameState.predictedDisplayPeriod));
                 {
                     const double waitFrameMs = QpcNowMs();
                     if (lastWaitFrameMs > 0.0)
@@ -10175,8 +10654,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                         static ReadWait s_readWait;
                         static uint32_t s_prevReadGeneration = 0;
                         const double readMs = QpcNowMs();
-                        const double capMs = s_readWait.Begin(readMs, m_Bridge.ReadHelperReadWaitWord(),
-                            sharedTextureFrameReady && sharedTextureFrameGeneration != s_prevReadGeneration);
+                        bool waitShortened = false;
+                        const double capMs = g_PickupPhase.LimitWait(s_readWait.Begin(readMs, m_Bridge.ReadHelperReadWaitWord(),
+                            sharedTextureFrameReady && sharedTextureFrameGeneration != s_prevReadGeneration), readMs, waitShortened);
                         if (capMs > 0.0 && s_prevReadGeneration != 0)
                         {
                             bool caught = false;
@@ -10196,7 +10676,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                                 }
                                 nowMs = QpcNowMs();
                             }
-                            s_readWait.End(m_Log, nowMs, nowMs - readMs, caught);
+                            s_readWait.End(m_Log, nowMs, nowMs - readMs, caught, waitShortened);
                         }
                         s_readWait.Summary(m_Log, QpcNowMs());
                         if (sharedTextureFrameReady)
@@ -10258,6 +10738,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                                     return 25;
                             }
                             blittedSharedTextureFrameId = sharedTextureFrameId;
+                            CaptureFrameDone(sharedTextureFrameId);
                             blittedGpuWork = true;
 
                             eyeSwapchainsHaveContent = true;
@@ -10995,10 +11476,32 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                             rightRect.extent.height);
                     }
                 }
+                g_PickupPhase.BeforeEndFrame(m_Log);
                 result = m_Xr.xrEndFrame(m_Session, &endInfo);
                 if (!Succeeded(m_Log, "xrEndFrame", result))
                     return 26;
+                g_PickupPhase.EndFrameDone(m_Log);
                 ++compositorFrames;
+                if (m_CapWanted)
+                {
+                    static uint32_t s_shownFrame = 0;
+                    if (blittedSharedTextureFrameId != 0)
+                        s_shownFrame = blittedSharedTextureFrameId;
+                    CapSubmit& s = m_CapSubmits[m_CapSubmitCount++ % kCapSubmits];
+                    s.ms = QpcNowMs();
+                    s.frameId = s_shownFrame;
+                    s.fresh = blittedSharedTextureFrameId != 0;
+                    s.stereo = submitProjectionLayer;
+                    s.flat = addedMono2dQuad;
+                    s.monoFlag = poseMono2d;
+                    s.poseGen = lastGameRenderPoseGeneration;
+                    s.overlays = overlayLayerCount;
+                    for (uint32_t e = 0; e < 2; ++e)
+                    {
+                        s.pose[e] = projectionViews[e].pose;
+                        s.fov[e] = projectionViews[e].fov;
+                    }
+                }
                 {
                     // "Mark log" gesture: the same mark in this log.
                     static uint32_t s_markSeen = 0;
@@ -11009,6 +11512,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                         if (mark != 0)
                             m_Log.Print("========== LOG MARK #%u (from the game) ==========", mark);
                     }
+                    UpdateFrameCapture(m_Bridge.ReadHelperReadWaitWord());
                 }
                 if (layerCount != 0)
                 {
@@ -11109,6 +11613,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 if (m_BlitFence[i] != VK_NULL_HANDLE && m_Vk.vkDestroyFence)
                     m_Vk.vkDestroyFence(m_VkDevice, m_BlitFence[i], nullptr);
             }
+            DestroyFrameCapture();
             if (m_CommandPool != VK_NULL_HANDLE && m_Vk.vkDestroyCommandPool)
                 m_Vk.vkDestroyCommandPool(m_VkDevice, m_CommandPool, nullptr);
             if (m_StageSpace != XR_NULL_HANDLE && m_Xr.xrDestroySpace)
@@ -11247,6 +11752,30 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         VkFence m_BlitFence[kHelperBlitSets]{};
         bool m_BlitFenceOutstanding[kHelperBlitSets]{};
         uint32_t m_BlitFenceFrameId[kHelperBlitSets]{};
+        // Frame capture ("Save last frames" gesture): every new game image, both
+        // eyes side by side at kCapW x kCapH, in a ring of kCapLayers (~4 s).
+        static constexpr uint32_t kCapW = 768, kCapH = 384, kCapLayers = 360;
+        VkImage m_CapImage = VK_NULL_HANDLE;
+        VkDeviceMemory m_CapMemory = VK_NULL_HANDLE;
+        VkCommandBuffer m_CapCommandBuffer = VK_NULL_HANDLE;
+        bool m_CapWanted = false, m_CapFailed = false, m_CapLayoutReady = false;
+        uint32_t m_CapHead = 0, m_CapCount = 0, m_CapMarkSeen = 0;
+        uint32_t m_CapFrameId[kCapLayers]{};
+        double m_CapMs[kCapLayers]{};
+        // What went to the runtime with each display frame, held pictures
+        // included: the pictures alone do not show a wrong pose, FOV or
+        // flat / stereo choice. Written as submits.txt next to them.
+        struct CapSubmit
+        {
+            double ms;
+            uint32_t frameId, poseGen, overlays;
+            bool fresh, stereo, flat, monoFlag;
+            XrPosef pose[2];
+            XrFovf fov[2];
+        };
+        static constexpr uint32_t kCapSubmits = 720;
+        CapSubmit m_CapSubmits[kCapSubmits]{};
+        uint32_t m_CapSubmitCount = 0;
         uint32_t m_BlitSet = 0;
         uint32_t m_BlitSkips = 0;
         bool m_UseShaderBlit = false;
@@ -11272,6 +11801,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         bool m_DownsampleBox = false;
         std::array<VkDescriptorSet, kBlitDescriptorSetCount> m_BlitDescriptorSets{};
         HANDLE m_ParentProcess = nullptr;
+        DWORD m_ParentPid = 0;
         std::vector<XrViewConfigurationView> m_ViewConfigs;
         std::vector<VulkanEyeSwapchain> m_Eyes;
         std::array<VulkanGameEyeTexture, L4D2VR_OPENXR_EYE_COUNT> m_GameEyes;

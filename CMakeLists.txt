@@ -29,6 +29,7 @@ endforeach()
 
 set(BMVR_SOURCES
   src/dllmain.cpp
+  src/bmvr_queued_space.cpp
   src/game.cpp
   src/hooks.cpp
   src/vr.cpp
@@ -42,9 +43,16 @@ set(BMVR_SOURCES
   src/vr_godrays.cpp
   src/vr_xen_fog_patch.cpp
   src/vr_shotgun_bolt_patch.cpp
+  src/vr_console_meter_patch.cpp
+  src/vr_arm_clip.cpp
   src/vr_ladder_rungs.cpp
+  src/vr_mirror_camera.cpp
   src/vr_valves.cpp
+  src/vr_tram.cpp
+  src/vr_mounted_gun.cpp
+  src/vr_test_session.cpp
   src/vr_carry.cpp
+  src/vr_body_radius.cpp
   src/vr_prop_push.cpp
   src/vr_pickup.cpp
   src/bmvr_lzma.cpp
@@ -101,6 +109,25 @@ add_custom_target(bmvr_seh_guards
   VERBATIM
 )
 add_dependencies(d3d9 bmvr_seh_guards)
+# offsets.h changed without regenerating the boot check table is a build error.
+option(BMVR_ALLOW_STALE_OFFSETS "Local experiments only: warn instead of stopping on a stale offsets_checks.inc" OFF)
+add_custom_target(bmvr_offset_table
+  COMMAND "${CMAKE_COMMAND}" -DSRC_DIR=${ROOT}/src -DALLOW_STALE=${BMVR_ALLOW_STALE_OFFSETS}
+          -P "${ROOT}/tools/check_offset_table.cmake"
+  COMMENT "BMVR: check the offset table"
+  VERBATIM
+)
+add_dependencies(d3d9 bmvr_offset_table)
+# New copy-pasted code is a warning, never an error (skipped without Python).
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_custom_target(bmvr_duplicates
+    COMMAND "${Python3_EXECUTABLE}" -I "${ROOT}/tools/find_duplicates.py" --new
+    COMMENT "BMVR: check for new duplicate code"
+    VERBATIM
+  )
+  add_dependencies(d3d9 bmvr_duplicates)
+endif()
 set_target_properties(d3d9 PROPERTIES
   OUTPUT_NAME "d3d9"
   PREFIX ""

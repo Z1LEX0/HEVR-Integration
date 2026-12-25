@@ -118,6 +118,11 @@ namespace MagReload
         // approach; the hand then pushes it the rest of the way (MP5, user
         // 2026-12-01).
         float tipSnapCm = 0.f;
+        // Ejected: how far (cm) it slides out of the well riding the gun before
+        // it falls free; 0 = slideDepth (6-12 cm). The crossbow's rail is a
+        // short straight push into a deep well: on it the magazine went free
+        // still inside the gun and fell through its side (user 2026-12-20).
+        float ejectCm = 0.f;
     };
     const WeaponDef& Def(int weapon);
 
@@ -229,6 +234,13 @@ namespace MagReload
             && g_NeedRack.load(std::memory_order_relaxed)
             && g_BoltScore.load(std::memory_order_relaxed) < 1.8f;
     }
+    // The off hand's squeeze belongs to the gun: it holds the handle / bolt
+    // or a seated magazine, or a handle / bolt that needs drawing is within
+    // reach (g_BoltScore, set every frame, so before the squeeze's edge
+    // reaches either side). The off hand's gesture slots then
+    // do nothing (user 2026-12-18: the crossbow handle taken by the forehead
+    // also turned the flashlight on). Defined below g_SqueezeSpent.
+    inline bool OffHandSqueezeIsGuns();
     // A bolt / handle that needs racking (MP5 right after a magazine): the
     // nearer of it and the grip spot takes the squeeze. Was: anywhere in the
     // (large) bolt zone the bolt took it and the grip could not be taken at
@@ -269,6 +281,21 @@ namespace MagReload
     // (user 2026-12-06: the toggle-grip press that let go of the crossbow
     // briefly took its handle through the 0.4 s grab grace).
     extern std::atomic<bool> g_SqueezeSpent;
+    inline bool OffHandSqueezeIsGuns()
+    {
+        if (g_Weapon.load(std::memory_order_relaxed) == kWeaponNone)
+            return false;
+        return g_BoltGrab.load(std::memory_order_relaxed) || g_MagHold.load(std::memory_order_relaxed)
+            || XbowHandleFirst() || (g_NeedRack.load(std::memory_order_relaxed) && RackWins());
+    }
+    // The hands reload this gun (in the hand or put away with empty hands):
+    // the game's own reload of it is a silent refill.
+    inline bool HandsReload(int weapon)
+    {
+        return weapon != kWeaponNone
+            && (g_Weapon.load(std::memory_order_relaxed) == weapon
+                || g_HolsteredWeapon.load(std::memory_order_relaxed) == weapon);
+    }
     extern std::atomic<float> g_BoltPull;  // 0..1 of boltTravel while grabbed
     // RPG: the rocket in the hand is on the tube axis in front of the muzzle
     // (0 = just engaged at the muzzle .. 1 = seated), -1 = not in the tube.
@@ -352,6 +379,10 @@ namespace MagReload
     // the glove renderer caps their open HEV cuffs there.
     extern std::atomic<float> g_GunWrist[2][12];
     extern std::atomic<unsigned> g_GunWristMs[2];
+    // The crossbow's "bone_scope" as drawn (x forward, y up), for the picture
+    // on its lens; when = GetTickCount, 0 = never.
+    extern std::atomic<float> g_ScopeBone[12];
+    extern std::atomic<unsigned> g_ScopeBoneMs;
     // Arm bones as drawn (BmHands::kArmCapBones order, same publish as
     // g_GunWrist): the arm caps are skinned to them. Bit j = bone found.
     extern std::atomic<float> g_GunArmBones[2][5][12];

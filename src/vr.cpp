@@ -14,6 +14,8 @@
 #include "game.h"
 #include "sdk.h"
 #include "offsets.h"
+#include "vr_tram.h"
+#include "vr_mounted_gun.h"
 #include "MinHook.h"
 #include "d3d9_vr.h"
 #include "bmvr_glowtrace.h"
@@ -97,6 +99,7 @@ namespace
     // HWND must not be the 2x3 ring: BM deferred lighting/flashlight/fog
     // assume a 1x HMD-sized dest at 0,0 (WorldRenderAtEyeSize).
     thread_local int g_McPlayEye = 0;
+    thread_local bool g_McPlayScope = false;   // the "left eye" being played back is the scope picture
     thread_local bool g_HudPaintActive = false;
     std::atomic<bool> g_McPauseHudBound{ false };
     // Swapchain backbuffer surface (pointer identity only, no reference held).
@@ -576,6 +579,8 @@ namespace
 
     int GpuTimerEye(VR* vr)
     {
+        if (g_McPlayScope)
+            return 0;
         int eye = g_McPlayEye != 0 ? g_McPlayEye : (vr ? vr->m_StereoEye : 0);
         return (eye == 1 || eye == 2) ? eye : 0;
     }
@@ -819,6 +824,17 @@ namespace
                 char zb[128];
                 std::snprintf(zb, sizeof(zb), " z=%lu zw=%lu st=%lu ds=%ux%u%s", zOn, zWrite, stencilOn, depthDesc.Width, depthDesc.Height, msState);
                 line += zb;
+                // User clip plane 0 (water views clip at the surface with it).
+                DWORD clipOn = 0;
+                device->GetRenderState(D3DRS_CLIPPLANEENABLE, &clipOn);
+                if (clipOn)
+                {
+                    float cp[4]{};
+                    device->GetClipPlane(0, cp);
+                    char cb[96];
+                    std::snprintf(cb, sizeof(cb), " clip=0x%lx (%.3g,%.3g,%.3g,%.3g)", clipOn, cp[0], cp[1], cp[2], cp[3]);
+                    line += cb;
+                }
             }
             std::string reads;
             for (DWORD stage = 0; stage < 16; ++stage)
@@ -1484,6 +1500,13 @@ namespace
         if (g_FovGpu.load(std::memory_order_relaxed) < 0)
             g_FovGpu.store(bmvr::FoveationAvailable(device) ? 1 : 0, std::memory_order_relaxed);
         FoveationGazeState& g = g_FovGaze;
+        if (g_McPlayScope && vr)
+        {
+            // Scope picture: one coarse rate all over (map 3), or none.
+            g.lastEye = 0;
+            bmvr::FoveationSelect(device, bmvr::g_ScopePipCoarse >= 0.5f ? 3 : 0, vr->m_RenderWidth, vr->m_RenderHeight, 0.5f, 0.5f);
+            return;
+        }
         int eye = 0;
         // Full rate while the game's menus are up. The VR settings panel and the VR weapon
         // menu (their text / icons sat in the coarse rings, 2026-11-16 / 11-18 headset) are
@@ -1832,10 +1855,10 @@ namespace
         if (now - t.lastLogMs >= 5000 && t.resolved > 0)
         {
             const double n = static_cast<double>(t.resolved);
-            Game::logMsg("GPU ms/frame: reflection-set L=%.2f R=%.2f | refract copy %.2f | eye-size RTs L=%.2f R=%.2f | frame interval %.2f | frames=%d dropped=%d ReflectionRtScale %.2f (%dx%d) RefractCopyRtScale %.2f (%dx%d)",
+            Game::logMsg("GPU ms/frame: reflection-set L=%.2f R=%.2f | refract copy %.2f | eye-size RTs L=%.2f R=%.2f scope/other=%.2f | frame interval %.2f | frames=%d dropped=%d ReflectionRtScale %.2f (%dx%d) RefractCopyRtScale %.2f (%dx%d)",
                 t.sumMs[kSpanRefl][1] / n, t.sumMs[kSpanRefl][2] / n,
                 (t.sumMs[kSpanCopy][0] + t.sumMs[kSpanCopy][1] + t.sumMs[kSpanCopy][2]) / n,
-                t.sumMs[kSpanEye][1] / n, t.sumMs[kSpanEye][2] / n,
+                t.sumMs[kSpanEye][1] / n, t.sumMs[kSpanEye][2] / n, t.sumMs[kSpanEye][0] / n,
                 t.frameIntervals > 0 ? t.frameMs / t.frameIntervals : 0.0,
                 t.resolved, t.dropped, bmvr::g_ReflectionRtScale,
                 bmvr::g_ReflectionRtW, bmvr::g_ReflectionRtH, bmvr::RefractCopyRtScale(),
@@ -3101,19 +3124,6 @@ namespace
     using tEndRTAlloc = void(__thiscall*)(void*);
     using tCreateNamedRTEx = ITexture*(__thiscall*)(void*, const char*, int, int, int, int, int, unsigned, unsigned);
 
-    void SehOverrideAlphaWrite(IMatRenderContext* ctx, bool enable, bool write)
-    {
-        if (!ctx)
-            return;
-        BMVR_TRY
-        {
-            ctx->OverrideAlphaWriteEnable(enable, write);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-        }
-    }
-
     // StretchRect without leaving DXVK's swapchain/viewport on the eye RT.
     // Cover-crop onto the HWND backbuffer from the material thread reset the
     // device viewport to 2560x1440, so CLensflare WorldToScreen (eye size)
@@ -3288,6 +3298,8 @@ namespace
 
     int SehPlayerTeamNumber(void* player)
     {
+        if (!BMVR_OFFSET_OK(kCBasePlayer_GetTeamNumberVt))
+            return 0;
         void** vt = SehObjectVTable(player);
         if (!vt)
             return 0;
@@ -3308,6 +3320,8 @@ namespace
 
     bool SehPlayerEyePose(void* player, Vector& eye, QAngle& ang)
     {
+        if (!BMVR_OFFSET_OK(kCBasePlayer_EyePositionVt) || !BMVR_OFFSET_OK(kCBasePlayer_EyeAnglesVt))
+            return false;
         void** vt = SehObjectVTable(player);
         if (!vt)
             return false;
@@ -3435,7 +3449,8 @@ namespace
     // follows game updates; kClientModeGlobalRva only when the signature did not resolve.
     void SehActivateInGameVgui(uintptr_t clientBase, uintptr_t modeSite, void* panel)
     {
-        if (!clientBase || !panel)
+        if (!clientBase || !panel || !BMVR_OFFSET_OK(kIClientMode_ActivateInGameVGuiContext)
+            || (!modeSite && !BMVR_OFFSET_OK(kClientModeGlobalRva)))
             return;
         BMVR_TRY
         {
@@ -3457,6 +3472,8 @@ namespace
 
     void SehVguiCursorMoved(IInput* in, int x, int y)
     {
+        if (!BMVR_OFFSET_OK(kVguiVtInternalCursorMoved))
+            return;
         void** vt = SehObjectVTable(in);
         if (!vt)
             return;
@@ -3474,6 +3491,9 @@ namespace
 
     void SehVguiMouseButton(IInput* in, bool down)
     {
+        if (!BMVR_OFFSET_OK(kVguiVtSetMouseCodeState) || !BMVR_OFFSET_OK(kVguiVtInternalMousePressed)
+            || !BMVR_OFFSET_OK(kVguiVtInternalMouseReleased))
+            return;
         void** vt = SehObjectVTable(in);
         if (!vt)
             return;
@@ -3577,11 +3597,10 @@ static void ViewmodelDrawsNow(bool begin)
     device->Release();
 }
 
-// Start / end of the held weapon's draws in the queued stream.
-class ViewmodelDrawsFunctor : public CFunctor
+// Base for the mod's queued functors: deleted with the last reference.
+class RefCountedFunctor : public CFunctor
 {
 public:
-    explicit ViewmodelDrawsFunctor(bool begin) : m_begin(begin) {}
     int AddRef() override { return m_refs.fetch_add(1, std::memory_order_relaxed) + 1; }
     int Release() override
     {
@@ -3590,11 +3609,20 @@ public:
             delete this;
         return n;
     }
+
+private:
+    std::atomic<int> m_refs{ 0 };
+};
+
+// Start / end of the held weapon's draws in the queued stream.
+class ViewmodelDrawsFunctor : public RefCountedFunctor
+{
+public:
+    explicit ViewmodelDrawsFunctor(bool begin) : m_begin(begin) {}
     void operator()() override { ViewmodelDrawsNow(m_begin); }
 
 private:
     bool m_begin;
-    std::atomic<int> m_refs{ 0 };
 };
 
 // DXVK drops a draw whose pipeline is still being compiled (enableAsync). For
@@ -3617,10 +3645,10 @@ void VR::QueueViewmodelDraws(bool begin)
     QueueMcMatFunctor(functor, "QueueViewmodelDraws");
 }
 
-class McMatFunctor : public CFunctor
+class McMatFunctor : public RefCountedFunctor
 {
 public:
-    enum class Kind { Bind, Composite, RetireMsaa, RefractReset };
+    enum class Kind { Bind, Composite, RetireMsaa, RefractReset, ScopeBind, ScopeCopy };
 
     McMatFunctor(VR* vr, Kind kind, int stereoEye, uint32_t band, bool flushGpu)
         : McMatFunctor(vr, kind, stereoEye, band, flushGpu, nullptr)
@@ -3642,18 +3670,6 @@ public:
             m_hands = *hands;
     }
 
-    int AddRef() override
-    {
-        return m_refs.fetch_add(1, std::memory_order_relaxed) + 1;
-    }
-
-    int Release() override
-    {
-        const int n = m_refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (n == 0)
-            delete this;
-        return n;
-    }
 
     void operator()() override
     {
@@ -3665,6 +3681,10 @@ public:
             m_vr->RetireMsaaEyeIfBound();
         else if (m_kind == Kind::RefractReset)
             m_vr->m_RefractEyeDone = nullptr;
+        else if (m_kind == Kind::ScopeBind)
+            m_vr->McBindScopePip();
+        else if (m_kind == Kind::ScopeCopy)
+            m_vr->McCopyScopePip();
         else
             m_vr->McBindPlaybackEye(m_stereoEye, m_flushGpu);
     }
@@ -3678,10 +3698,9 @@ private:
     bool m_havePose = false;
     L4D2VROpenXrPoseDesc m_pose{};
     VR::HandDrawSnap m_hands{};
-    std::atomic<int> m_refs{ 0 };
 };
 
-class McPauseHudFunctor : public CFunctor
+class McPauseHudFunctor : public RefCountedFunctor
 {
 public:
     enum class Kind { Begin, End };
@@ -3692,18 +3711,6 @@ public:
     {
     }
 
-    int AddRef() override
-    {
-        return m_refs.fetch_add(1, std::memory_order_relaxed) + 1;
-    }
-
-    int Release() override
-    {
-        const int n = m_refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (n == 0)
-            delete this;
-        return n;
-    }
 
     void operator()() override
     {
@@ -3718,7 +3725,6 @@ public:
 private:
     VR* m_vr;
     Kind m_kind;
-    std::atomic<int> m_refs{ 0 };
 };
 
 // One textured quad over the whole w x h target (pre-transformed XYZRHW,
@@ -3737,6 +3743,8 @@ static bool DrawFullTargetQuad(IDirect3DDevice9* device, UINT w, UINT h,
     return SUCCEEDED(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, tq, sizeof(VT)));
 }
 
+// GetRenderContext's and Release's slots are in the startup check, but not refused here: every eye needs
+// them, and that check also fails when only the function's body changed.
 IMatRenderContext* bmvr::SehGetRenderContext(void* mat)
 {
     IMatRenderContext* ctx = nullptr;
@@ -3925,6 +3933,16 @@ void VR::OnLevelInit(const char* newmap)
     m_GameArmsDrawnMs.store(0, std::memory_order_relaxed);
     m_GameArmsShown.store(false, std::memory_order_relaxed);
     m_GameArmsNoCamera = false;
+    // Engine-FOV scope zoom starts clean on every map: a zoom (or a learned
+    // rest FOV) from the last map's cutscene must not carry over.
+    m_ScopeZoomActive = false;
+    m_CrossbowZoomLatched = false;
+    m_EngineZoomOutRamp = false;
+    m_EngineFovRiseFrames = 0;
+    m_EngineRestFov = 0.f;
+    m_EngineFovStableValue = 0.f;
+    m_EngineFovStableSinceMs = 0;
+    m_EngineZoomAltFireMs = 0;
     Game::logMsg("LevelInit map=%s eligible=%d", m_CurrentMapName.c_str(), m_GameplayEligible ? 1 : 0);
     bmvr::session::Line("level").Str("map", m_CurrentMapName.c_str()).Bool("gameplay", m_GameplayEligible);
     ResetDevCheatRows();
@@ -3936,6 +3954,7 @@ void VR::OnLevelInit(const char* newmap)
             ? m_Game->ReadMapEntityLump(m_CurrentMapName.c_str(), lump) : -100;
         if (rc >= 0)
             bmvr::ladders::AddMapEntities(m_CurrentMapName.c_str(), lump);
+        ScanMapForMirrorCameras(rc >= 0 ? lump : std::string());
         ScanMapForGman(std::move(lump), rc);
     }
     m_PhysicalCrowbarModel = nullptr;
@@ -4056,65 +4075,24 @@ void VR::UpdateVrPhase(bool inGame)
     bmvr::NoteVaPhase(phase == VrPhase::Loading ? 1 : phase == VrPhase::Gameplay ? 2 : 0, m_CurrentMapName.c_str());
     if (phase == VrPhase::Loading && prev != VrPhase::Loading)
         ++m_LoadEpoch;
+    // A load frees the previous models even on the same map (a reload after
+    // dying: the map name never changes, so the map poll does not drop the
+    // cached gun header; crash 2026-12-17 in StudioHdrMatchesModel). Drop it
+    // (and the hand donor, same lifetime) when a load starts; the next gun
+    // draw sets it again.
+    if (phase == VrPhase::Loading && prev != VrPhase::Loading)
+        Hooks::ForgetViewmodelStudioHdr();
     if (prev == VrPhase::Loading && phase != VrPhase::Loading)
         m_PoseDiagUntilMs = now + 30000;   // pose diagnostic after every load
     m_PauseFromLoading = prev == VrPhase::Loading && phase == VrPhase::Pause;
     m_VrPhase = phase;
     m_VrPhaseSinceMs = now;
-    CheckTerrainBlendCvars();
+    CheckGameVideoOptions();
     // Test aid (BMVR_PHASE_DUMP=1, headless): dump what the next publish shows
     // after each change, plus the window backbuffer (dump verb, "-bb.bmp").
     static const bool s_phaseDump = [] { char v[8] = {}; return GetEnvironmentVariableA("BMVR_PHASE_DUMP", v, sizeof(v)) > 0 && v[0] == '1'; }();
     if (s_phaseDump)
         m_PhaseDumpAtMs = now + 150;   // after the switch has reached a publish
-}
-
-void VR::CheckTerrainBlendCvars()
-{
-    if (!m_Game)
-        return;
-    // The video menus write these (both UIs: lights quality 3+ -> minimal
-    // mode 0); addon autoexecs set fast normals 0 / unlock 1 and an addon
-    // switch saves them into Black Mesa's config.cfg (2026-11-30). Not
-    // forced: players keep the game menu's choice. Takes effect on map load.
-    static const char* const kNames[4] = { "r_4way_minimal_mode", "r_4way_use_fast_normals",
-        "mat_unlock_gfx_highend_unsupported", "nr_lights_quality" };
-    int v[4];
-    bool changed = false;
-    for (int i = 0; i < 4; ++i)
-    {
-        if (!m_Game->GetConVarInt(kNames[i], v[i]))
-            v[i] = -1;
-        changed = changed || v[i] != m_TerrainCvars[i];
-    }
-    if (changed)
-    {
-        const bool first = m_TerrainCvars[0] == -99;
-        Game::logMsg("Terrain blend cvars%s: r_4way_minimal_mode %d%s r_4way_use_fast_normals %d%s "
-            "mat_unlock_gfx_highend_unsupported %d%s nr_lights_quality %d%s (phase %s, map %s)%s",
-            first ? "" : " CHANGED",
-            v[0], !first && v[0] != m_TerrainCvars[0] ? "*" : "", v[1], !first && v[1] != m_TerrainCvars[1] ? "*" : "",
-            v[2], !first && v[2] != m_TerrainCvars[2] ? "*" : "", v[3], !first && v[3] != m_TerrainCvars[3] ? "*" : "",
-            VrPhaseName(m_VrPhase), m_CurrentMapName.c_str(),
-            v[0] == 0 ? " -- full 4-way blend: ~2.5 ms/frame in VR (Xen caves), cheap = 2" : "");
-        for (int i = 0; i < 4; ++i)
-            m_TerrainCvars[i] = v[i];
-    }
-    if (v[0] != 0)
-    {
-        m_TerrainToastShown = false;
-        return;
-    }
-    if (!m_TerrainToastShown && m_VrPhase == VrPhase::Gameplay && !ToastVisible())
-    {
-        m_TerrainToastShown = true;
-        // Plain words for players. Set by the video menu (lights quality 3+)
-        // or by addons, so name the cvar rather than a menu option.
-        ShowToast("PERFORMANCE TIP: TERRAIN BLEND", 12000,
-            "Full terrain blending is very inefficient in VR.\n"
-            "For better performance, type r_4way_minimal_mode 2 in the console.");
-        Game::logMsg("Terrain blend: full 4-way blend toast shown");
-    }
 }
 
 // One line per second for 30 s after a load (2026-11-11: head pose stuck
@@ -4224,7 +4202,7 @@ void VR::LogFullFrameSizeIfReady()
     {
         vt = nullptr;
     }
-    if (!vt || !vt[Offsets::kIMaterialSystem_FindTextureVt])
+    if (!vt || !BMVR_OFFSET_OK(kIMaterialSystem_FindTextureVt))
         return;
     using FindFn = ITexture*(__thiscall*)(void*, const char*, const char*, bool, int);
     const char* names[] = { "_rt_FullFrameFB", "_rt_FullFrameFB1", "_rt_gui", "_rt_Hud" };
@@ -4594,7 +4572,7 @@ namespace
         return 1.f / (1.f + tau / dt);
     }
 
-    void SmoothControllerPose(L4D2VROpenXrControllerPoseDesc& d, EuroPose& f)
+    void SmoothControllerPose(L4D2VROpenXrControllerPoseDesc& d, EuroPose& f, float strength)
     {
         if (!d.valid || !d.active)
         {
@@ -4626,7 +4604,7 @@ namespace
             const float aD = EuroAlpha(1.f, dt);
             f.speed += (std::sqrt(dp) / dt - f.speed) * aD;
             f.angSpeed += (ang / dt - f.angSpeed) * aD;
-            const float s = std::clamp(bmvr::g_MotionSmoothingStrength, 0.f, 1.f);
+            const float s = std::clamp(strength, 0.f, 1.f);
             const float minCut = 3.f + (0.4f - 3.f) * s;
             const float aP = EuroAlpha(minCut + 6.f * f.speed, dt);
             const float aR = EuroAlpha(minCut + 0.8f * f.angSpeed, dt);
@@ -4653,26 +4631,53 @@ namespace
         std::memcpy(d.orientation, f.rot, sizeof(f.rot));
     }
 
-    void SmoothControllerPoses(L4D2VROpenXrInputStateDesc& in)
+    // source: 0 = off, 1 = general MotionSmoothing, 2 = crossbow's own
+    // (VR::ControllerSmoothing). A switch of source keeps the filter state:
+    // only the strength changes, so the hand does not jump.
+    void SmoothControllerPoses(L4D2VROpenXrInputStateDesc& in, int source, float strength)
     {
-        static bool s_wasOn = false;
-        const bool on = bmvr::g_MotionSmoothing;
-        if (on != s_wasOn)
+        static int s_was = 0;
+        if (source != s_was)
         {
-            s_wasOn = on;
-            for (auto& set : g_EuroPose)
-                for (auto& f : set)
-                    f.have = false;
-            Game::logMsg("Motion smoothing %s (strength %.2f)", on ? "on" : "off", bmvr::g_MotionSmoothingStrength);
+            if (source == 0 || s_was == 0)
+                for (auto& set : g_EuroPose)
+                    for (auto& f : set)
+                        f.have = false;
+            s_was = source;
+            Game::logMsg("Motion smoothing %s (strength %.2f)",
+                source == 0 ? "off" : source == 1 ? "on" : "on: crossbow", strength);
         }
-        if (!on)
+        if (source == 0)
             return;
         for (uint32_t h = 0; h < L4D2VR_OPENXR_HAND_COUNT; ++h)
         {
-            SmoothControllerPose(in.controllerPoses[h], g_EuroPose[0][h]);
-            SmoothControllerPose(in.controllerAimPoses[h], g_EuroPose[1][h]);
+            SmoothControllerPose(in.controllerPoses[h], g_EuroPose[0][h], strength);
+            SmoothControllerPose(in.controllerAimPoses[h], g_EuroPose[1][h], strength);
         }
     }
+}
+
+int VR::ControllerSmoothing(float* strength) const
+{
+    if (bmvr::g_MotionSmoothing)
+    {
+        if (strength)
+            *strength = bmvr::g_MotionSmoothingStrength;
+        return 1;
+    }
+    const float mode = bmvr::g_ScopeMotionSmoothing;
+    if (mode >= 0.5f && ViewmodelIsCrossbow()
+        && (mode >= 1.5f || m_ScopeZoomActive || (m_ScopePipOn && m_ScopePipBlend > 0.01f)))
+    {
+        if (strength)
+            *strength = bmvr::g_ScopeMotionSmoothingStrength;
+        return 2;
+    }
+    return 0;
+}
+
+namespace
+{
 }
 
 bool VR::ConsumeOpenXrTracking()
@@ -4771,7 +4776,11 @@ bool VR::ConsumeOpenXrTracking()
             m_Ipd = ipd;
     }
     L4D2VR_ReadOpenXrInputState(m_OpenXrLastInputState, &m_OpenXrLastInputStateGeneration);
-    SmoothControllerPoses(m_OpenXrLastInputState);
+    {
+        float strength = 0.f;
+        const int source = ControllerSmoothing(&strength);
+        SmoothControllerPoses(m_OpenXrLastInputState, source, strength);
+    }
 
     const L4D2VROpenXrControllerPoseDesc& physicalLeft = PickOpenXrHandPose(
         m_OpenXrLastInputState.controllerPoses[L4D2VR_OPENXR_HAND_LEFT],
@@ -5190,7 +5199,8 @@ void VR::PublishOpenXrResolvedEyeTextures(uint32_t frameId, bool panel2d)
         L4D2VR_PublishOpenXrMenuQuad(menu);
     }
     L4D2VR_PublishOpenXrSharedTexturePair(publishLeft, publishRight);
-    L4D2VR_PublishOpenXrHelperReadWait(static_cast<uint32_t>(bmvr::g_HelperReadWaitMs * 1000.f + 0.5f));
+    L4D2VR_PublishOpenXrHelperReadWait(static_cast<uint32_t>(bmvr::g_HelperReadWaitMs * 1000.f + 0.5f),
+        bmvr::g_HelperWaitStopsEarly, static_cast<uint32_t>(bmvr::g_HelperPhaseMode + 0.5f));
     L4D2VR_PublishOpenXrSharedTextureFrame(frameId);
     m_OpenXrLastPublishedSharedTextureFrameId.store(frameId, std::memory_order_release);
 }
@@ -5623,6 +5633,66 @@ IDirect3DTexture9* VR::NewUiLayerTexture()
     return best ? best->texture : nullptr;
 }
 
+// Everything bound on the device plus render target 0 and depth; put back by Restore() or at the end of the scope.
+class SavedTargetState
+{
+public:
+    explicit SavedTargetState(IDirect3DDevice9* device) : m_device(device)
+    {
+        if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &m_block)))
+            m_block = nullptr;
+        if (!m_block)
+            return;
+        device->GetRenderTarget(0, &m_rt);
+        device->GetDepthStencilSurface(&m_ds);
+    }
+    ~SavedTargetState() { Restore(); }
+    SavedTargetState(const SavedTargetState&) = delete;
+    SavedTargetState& operator=(const SavedTargetState&) = delete;
+
+    bool ok() const { return m_block != nullptr; }
+    void Restore()
+    {
+        if (!m_block)
+            return;
+        m_block->Apply();
+        m_block->Release();
+        m_block = nullptr;
+        if (m_rt)
+        {
+            m_device->SetRenderTarget(0, m_rt);
+            m_rt->Release();
+        }
+        m_device->SetDepthStencilSurface(m_ds);
+        if (m_ds)
+            m_ds->Release();
+    }
+
+private:
+    IDirect3DDevice9* m_device;
+    IDirect3DStateBlock9* m_block = nullptr;
+    IDirect3DSurface9* m_rt = nullptr;
+    IDirect3DSurface9* m_ds = nullptr;
+};
+
+// Fixed-function 2D drawing over the whole bound target: no depth, no shaders, no tests.
+static void SetFlatDrawState(IDirect3DDevice9* device, UINT w, UINT h)
+{
+    device->SetDepthStencilSurface(nullptr);
+    D3DVIEWPORT9 vp{ 0, 0, w, h, 0.f, 1.f };
+    device->SetViewport(&vp);
+    device->SetVertexShader(nullptr);
+    device->SetPixelShader(nullptr);
+    device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    device->SetRenderState(D3DRS_LIGHTING, FALSE);
+    device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+}
+
 // Copy the QML layer (flipped, cropped to the window size, alpha kept) onto
 // the pause overlay. Its own state block: callers come from the VGUI paint
 // path with the game's state bound.
@@ -5647,13 +5717,9 @@ bool VR::DrawNewUiLayerTo(IDirect3DDevice9* device, IDirect3DSurface9* dst, floa
     const float u1 = static_cast<float>(uiW) / static_cast<float>(td.Width);
     const float vTop = 1.f;
     const float vBottom = static_cast<float>(td.Height - uiH) / static_cast<float>(td.Height);
-    IDirect3DStateBlock9* saved = nullptr;
-    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved)
+    SavedTargetState saved(device);
+    if (!saved.ok())
         return false;
-    IDirect3DSurface9* prevRt = nullptr;
-    IDirect3DSurface9* prevDs = nullptr;
-    device->GetRenderTarget(0, &prevRt);
-    device->GetDepthStencilSurface(&prevDs);
     bool ok = false;
     if (SUCCEEDED(device->SetRenderTarget(0, dst)))
     {
@@ -5699,16 +5765,7 @@ bool VR::DrawNewUiLayerTo(IDirect3DDevice9* device, IDirect3DSurface9* dst, floa
         ok = DrawFullTargetQuad(device, dd.Width, dd.Height, 0.f, vTop, u1, vBottom);
         device->SetTexture(0, nullptr);
     }
-    saved->Apply();
-    saved->Release();
-    if (prevRt)
-    {
-        device->SetRenderTarget(0, prevRt);
-        prevRt->Release();
-    }
-    device->SetDepthStencilSurface(prevDs);
-    if (prevDs)
-        prevDs->Release();
+    saved.Restore();
     static int s_log;
     if (s_log < 6)
     {
@@ -6084,6 +6141,8 @@ void VR::MaybeDebugDumpPublished(uint32_t slot, const L4D2VROpenXrPoseDesc* pose
     }
     else
         Game::logMsg("debug dump: no publish slot (%u)", slot);
+    if (m_D9ScopeSurface && bmvr::g_ScopePip >= 0.5f)
+        DumpSurfaceBmp(dev, m_D9ScopeSurface, base + "-scope.bmp", 1);
     // HUD layer at the dump step capped at 2; step 1 keeps every row (the
     // title layer's scanlines are on odd rows, a step-2 dump drops them all).
     const int hudStep = step < 2 ? step : 2;
@@ -6318,6 +6377,60 @@ bool VR::HandleRestoreCommand(const char* cmd)
     m_RestoreNextMs = GetTickCount() + 300;
     Game::logMsg("restore view: turn %.3f, recenter point (%.2f %.2f %.2f / %.2f %.2f %.2f), moving the engine eye to (%.2f %.2f %.2f)",
         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+    return true;
+}
+
+// Game thread, fake runtime only (headless scenarios, from VR/cmd.txt; user
+// 2026-12-21: runs kept needing several tries to face the right way):
+//   bmvr_face <x y z>   turn the view (turn offset) so the head as it is now
+//                       looks at that world point, horizontally; logs the
+//                       head pitch that would look at it and the distance
+//   bmvr_where          log body, eye, view angles, turn offset, both hands
+// After bmvr_face with fake hmd yaw 0, the target is straight ahead: tracking
+// +x (fake hmd / left / right x) walks or reaches toward it.
+bool VR::HandleAimCommand(const char* cmd)
+{
+    static const char kFace[] = "bmvr_face";
+    static const char kWhere[] = "bmvr_where";
+    if (!cmd || !m_Game)
+        return false;
+    const bool face = std::strncmp(cmd, kFace, sizeof(kFace) - 1) == 0;
+    if (!face && std::strncmp(cmd, kWhere, sizeof(kWhere) - 1) != 0)
+        return false;
+    Vector body{};
+    m_Game->LocalPlayerAbsOrigin(body);
+    const Vector eye = GetViewOrigin(m_SetupOrigin);
+    if (face)
+    {
+        Vector t{};
+        if (std::sscanf(cmd + sizeof(kFace) - 1, "%f %f %f", &t.x, &t.y, &t.z) != 3)
+        {
+            Game::logMsg("face: needs x y z: '%s'", cmd);
+            return true;
+        }
+        const Vector d = t - eye;
+        const float flat = sqrtf(d.x * d.x + d.y * d.y);
+        const float wantYaw = atan2f(d.y, d.x) * (180.f / 3.14159265f);
+        const float pitchDown = atan2f(-d.z, flat) * (180.f / 3.14159265f);
+        const float viewYaw = GetViewAngle().y;
+        const float before = m_RotationOffsetY.load(std::memory_order_acquire);
+        float offset = before + WrapYaw(wantYaw - viewYaw);
+        offset -= 360.f * floorf(offset / 360.f);
+        m_RotationOffsetY.store(offset, std::memory_order_release);
+        m_YawSyncTicks = 0;
+        m_FirstCmdYawPending = false;
+        const float perM = m_VRScale > 0.f ? m_VRScale : 1.f;
+        Game::logMsg("face: target (%.1f %.1f %.1f) from eye (%.1f %.1f %.1f): yaw %.1f (view was %.1f), turn offset %.1f -> %.1f; "
+            "%.1f u = %.2f m away flat, %.1f u = %.2f m below the eye, head pitch %.1f looks at it",
+            t.x, t.y, t.z, eye.x, eye.y, eye.z, wantYaw, viewYaw, before, offset, flat, flat / perM, -d.z, -d.z / perM, pitchDown);
+        return true;
+    }
+    const Vector ang = GetViewAngle();
+    const Vector l = GetLeftControllerAbsPos(BodyOrigin());
+    const Vector r = GetRightControllerAbsPos(BodyOrigin());
+    Game::logMsg("where: body (%.1f %.1f %.1f) eye (%.1f %.1f %.1f) view (%.1f %.1f %.1f) turn offset %.1f, left hand (%.1f %.1f %.1f) right hand (%.1f %.1f %.1f), %.1f u per m",
+        body.x, body.y, body.z, eye.x, eye.y, eye.z, ang.x, ang.y, ang.z, m_RotationOffsetY.load(std::memory_order_acquire),
+        l.x, l.y, l.z, r.x, r.y, r.z, m_VRScale);
     return true;
 }
 
@@ -7084,6 +7197,14 @@ void VR::UpdateScriptedCamera(const Vector& engineAngles)
     BMVR_PROF("vr UpdateScriptedCamera");
     if (!m_LastCmdYawValid || !std::isfinite(engineAngles.x) || !std::isfinite(engineAngles.y))
         return;
+    // Follows the player's own aim: the normal head view (UpdateMirrorCamera).
+    if (m_MirrorCamActive)
+    {
+        m_ScriptedCamActive = false;
+        m_ScriptedCamDiffersNow = false;
+        m_ScriptedCamFrames = 0;
+        return;
+    }
     // Only a cutscene camera (point_viewcontrol) sets the player's view
     // entity. Death (the view rolled onto the floor; followed, it turned the
     // whole view over), view punch, shakes and grabs never do.
@@ -7230,6 +7351,21 @@ bool VR::CameraHeadView(const QAngle& camAngles, float hmdYaw0, Vector& angles, 
     return std::isfinite(angles.x) && std::isfinite(angles.y) && std::isfinite(angles.z);
 }
 
+// Walk direction "Turn only" after a load: the sync puts the restored view where
+// the head points now, so stick forward starts there too. With the head yaw of
+// the last recenter it was off by however far the player had turned in the room
+// since (user 2026-12-16). Transitions without a sync keep the heading, and so
+// does this reference: a glance while walking through must not steer.
+void VR::ResetWalkTurnRef(float headYaw)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    const float before = m_WalkTurnRefYawDeg;
+    m_WalkTurnRefYawDeg = WrapYaw(headYaw);
+    m_WalkTurnRefPending = false;
+    Game::logMsg("Walk direction reference (Turn only): head yaw %.1f -> %.1f (view restored by a load)",
+        before, m_WalkTurnRefYawDeg);
+}
+
 bool VR::SyncTurnToRestoredYaw(float engineYaw)
 {
     const ULONGLONG now = GetTickCount64();
@@ -7279,11 +7415,12 @@ bool VR::SyncTurnToRestoredYaw(float engineYaw)
         m_YawSyncTicks = 0;
         const float viewYaw = GetViewAngle().y;
         const float before = m_RotationOffsetY.load(std::memory_order_acquire);
-        float offset = before + WrapYaw(m_FirstCmdYaw - viewYaw);
+        float offset = before + WrapYaw(m_FirstCmdYaw + m_MirrorCamYaw - viewYaw);
         offset -= 360.f * floorf(offset / 360.f);
         m_RotationOffsetY.store(offset, std::memory_order_release);
         Game::logMsg("Turn synced to the start view (no earlier command): engine yaw %.1f, view %.1f, turn offset %.1f -> %.1f",
             m_FirstCmdYaw, viewYaw, before, offset);
+        ResetWalkTurnRef(m_FirstCmdYaw + m_MirrorCamYaw - offset);
         m_RideYawPending.store(0.f, std::memory_order_release);
         return true;
     }
@@ -7303,11 +7440,12 @@ bool VR::SyncTurnToRestoredYaw(float engineYaw)
     m_YawSyncTicks = 0;
     const float viewYaw = GetViewAngle().y;
     const float before = m_RotationOffsetY.load(std::memory_order_acquire);
-    float offset = before + WrapYaw(engineYaw - viewYaw);
+    float offset = before + WrapYaw(engineYaw + m_MirrorCamYaw - viewYaw);
     offset -= 360.f * floorf(offset / 360.f);
     m_RotationOffsetY.store(offset, std::memory_order_release);
     Game::logMsg("Turn synced to the restored view: engine yaw %.1f (last sent in gameplay %.1f valid=%d), view %.1f, turn offset %.1f -> %.1f",
         engineYaw, m_LastGameplayCmdYaw, m_LastGameplayCmdYawValid ? 1 : 0, viewYaw, before, offset);
+    ResetWalkTurnRef(engineYaw + m_MirrorCamYaw - offset);
     m_RideYawPending.store(0.f, std::memory_order_release);
     return true;
 }
@@ -7645,7 +7783,7 @@ void VR::UpdateButtonMap()
     // still does it on a short stick click, UpdateWeaponMenu).
     if (m_ButtonMapper.Pressed(BindAction::HandsToggle) && m_Game && !m_WeaponMenuOpen && !PauseUiActive())
         ToggleEmptyHands();
-    if (m_ButtonMapper.Pressed(BindAction::VrSettings) && (!paused || m_WelcomeActive) && !m_WeaponMenuOpen)
+    if (m_ButtonMapper.Pressed(BindAction::VrSettings) && !paused && !m_WeaponMenuOpen)
     {
         Game::logMsg("Button map: VR settings panel");
         OpenSettingsPanel();
@@ -7920,7 +8058,9 @@ void VR::ProcessInput()
         // the handles like L2, and secondary fire shoots the gun: the game
         // fires it on IN_ATTACK only.
         UpdateMountedGun();
-        const bool gunGripRight = m_OnGun || m_GunRightNear;
+        // Gripped by its handles (PhysicalMountedGuns): the triggers fire it.
+        const int gunPins = m_GunPins.load(std::memory_order_acquire);
+        const bool gunGripRight = m_OnGun || m_GunRightNear || gunPins != 0;
         static bool s_detWas = false;
         if (!menuOwnsButtons && primaryHeld && !emptyHands && !IsCrowbarEquipped() && !gunGripRight)
         {
@@ -7969,7 +8109,8 @@ void VR::ProcessInput()
         if (m_OnGun && !s_gunHintWas)
         {
             char hint[32]{};
-            const bool bound = BoundButtonHint(bmvr::BindAction::AltFire, "ALT-FIRE", "FIRE", hint, sizeof(hint));
+            const bool bound = BoundButtonHint(gunPins ? bmvr::BindAction::Fire : bmvr::BindAction::AltFire,
+                gunPins ? "TRIGGER" : "ALT-FIRE", "FIRE", hint, sizeof(hint)) || gunPins != 0;
             if (!bound)
                 strncpy_s(hint, "FIRE = UNBOUND", _TRUNCATE);
             ShowUsageHint(UsageHint::MountedFire, hint, 2, bound ? nullptr : kAltFireUnbound);
@@ -7980,8 +8121,22 @@ void VR::ProcessInput()
             if (PressedDigitalAction(m_ActionSecondaryAttack))
                 buttons |= IN_ATTACK;
         }
-        else if (!menuOwnsButtons && !emptyHands && !s_carryAltWas && PressedDigitalAction(m_ActionSecondaryAttack))
+        else if (!menuOwnsButtons && !emptyHands && !gunPins && !s_carryAltWas && PressedDigitalAction(m_ActionSecondaryAttack))
             buttons |= IN_ATTACK2;
+        // Held by the handles: either trigger fires. One already down when the
+        // hand closed on the handle counts from its next pull.
+        static bool s_gunTriggerArmed = false;
+        if (gunPins == 0)
+            s_gunTriggerArmed = false;
+        else
+        {
+            const bool trigger = primaryHeld || (satchelHands ? satchelThrow : leftUse);
+            if (!trigger)
+                s_gunTriggerArmed = true;
+            else if (s_gunTriggerArmed && m_OnGun && !menuOwnsButtons)
+                buttons |= IN_ATTACK;
+            satchelThrow = false;
+        }
         if (UpdateScopeRaise(!menuOwnsButtons && !emptyHands && !m_OnGun && !paused))
             buttons |= IN_ATTACK2;
         // Right stick up = jump, down = crouch. Only past
@@ -8063,8 +8218,22 @@ void VR::ProcessInput()
             s_ladderUseLogged = leftUse || rightUse;
             leftUse = rightUse = false;
         }
+        // Hands gripping a mounted gun are its Use, not the triggers.
+        if (gunPins)
+        {
+            leftUse = (gunPins & 1) != 0;
+            rightUse = (gunPins & 2) != 0;
+        }
         m_GunHeldLeft = leftUse;
         m_GunHeldRight = rightUse;
+        // Any hand on the gun is one Use hold, on the hand that latched it: as
+        // a "free hand" the second one sent the gun its own Use, and letting go
+        // of the first got off with the other still holding.
+        if ((m_OnGun || gunPins) && (leftUse || rightUse) && m_GrabLatched)
+        {
+            leftUse = m_GrabHandLeft;
+            rightUse = !m_GrabHandLeft;
+        }
         UpdateUseGrab(buttons, leftUse, rightUse);
         if (!menuOwnsButtons && PressedDigitalAction(m_ActionReload))
             buttons |= IN_RELOAD;
@@ -8293,7 +8462,7 @@ void VR::ProcessInput()
     // Mapped buttons resolve tap vs hold in the mapper (Pause on release,
     // VrSettings on hold), so the Pause action here is already a tap.
     const bool pauseHoldable = bmvr::g_SettingsTriangleHold && !m_ButtonMapActive
-        && (!paused || m_WelcomeActive) && !IsMenuUp() && !m_SettingsOpen;
+        && !paused && !IsMenuUp() && !m_SettingsOpen;
     if (m_GameplayEligible && pauseHeld && !s_pause)
     {
         s_pauseHoldFired = false;
@@ -8560,6 +8729,21 @@ void VR::ChooseEyeRenderSize()
     m_RenderHeight = winH;
 }
 
+// View angles along dir with up; pitch and yaw in -180..180. Left alone when dir / up give none.
+static void LookAlong(const Vector& dir, const Vector& up, float& pitch, float& yaw, float& roll)
+{
+    QAngle out{};
+    QAngle::VectorAngles(dir, up, out);
+    if (!std::isfinite(out.x) || !std::isfinite(out.y) || !std::isfinite(out.z))
+        return;
+    pitch = out.x;
+    yaw = out.y;
+    roll = out.z;
+    if (pitch > 180.f) pitch -= 360.f;
+    if (pitch < -180.f) pitch += 360.f;
+    yaw -= 360.f * floorf((yaw + 180.f) / 360.f);
+}
+
 Vector VR::GetViewAngle() const
 {
     BMVR_PROF("vr GetViewAngle");
@@ -8592,17 +8776,7 @@ Vector VR::GetViewAngle() const
         Vector up = u - m_ScopeGunDir * DotProduct(u, m_ScopeGunDir);
         if (VectorNormalize(up) < 0.05f)
             up = u;
-        QAngle out{};
-        QAngle::VectorAngles(m_ScopeGunDir, up, out);
-        if (std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z))
-        {
-            pitch = out.x;
-            yaw = out.y;
-            roll = out.z;
-            if (pitch > 180.f) pitch -= 360.f;
-            if (pitch < -180.f) pitch += 360.f;
-            yaw -= 360.f * floorf((yaw + 180.f) / 360.f);
-        }
+        LookAlong(m_ScopeGunDir, up, pitch, yaw, roll);
         return Vector(pitch, yaw, roll);
     }
     // Zoomed: look along the laser direction captured at zoom start, kept
@@ -8614,17 +8788,7 @@ Vector VR::GetViewAngle() const
         QAngle::AngleVectors(QAngle(pitch, yaw, roll), &f, &r, &u);
         const Vector& d = m_ScopeAimLocal;
         const Vector dir = f * d.x + r * d.y + u * d.z;
-        QAngle out{};
-        QAngle::VectorAngles(dir, u, out);
-        if (std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z))
-        {
-            pitch = out.x;
-            yaw = out.y;
-            roll = out.z;
-            if (pitch > 180.f) pitch -= 360.f;
-            if (pitch < -180.f) pitch += 360.f;
-            yaw -= 360.f * floorf((yaw + 180.f) / 360.f);
-        }
+        LookAlong(dir, u, pitch, yaw, roll);
     }
     // L4D2VR GetViewAngle keeps HMD roll. Zeroing it here while OpenVR
     // Submit uses the full pose makes a head tilt rotate the world.
@@ -8645,12 +8809,14 @@ void VR::UpdateScopeAimOffset()
         // Motion smoothing already filters the controller pose this aim comes
         // from (adaptive: little lag on fast moves); smoothing it again here
         // stacked a second lag on slow aiming while zoomed. The dev row
-        // "Zoom smoothing" applies only with motion smoothing off.
-        const float tau = bmvr::g_MotionSmoothing ? 0.f : bmvr::g_ScopeGunSmoothSec;
+        // "Zoom smoothing" applies only with motion smoothing off (general or
+        // the crossbow's own).
+        const bool motionSmooth = ControllerSmoothing(nullptr) != 0;
+        const float tau = motionSmooth ? 0.f : bmvr::g_ScopeGunSmoothSec;
         if (!m_ScopeGunDirValid || !(tau > 0.005f))
         {
             if (!m_ScopeGunDirValid)
-                Game::logMsg("Scope follows gun: on (smoothing %.2f s%s)", tau, bmvr::g_MotionSmoothing ? ", off: motion smoothing on" : "");
+                Game::logMsg("Scope follows gun: on (smoothing %.2f s%s)", tau, motionSmooth ? ", off: motion smoothing on" : "");
             m_ScopeGunDir = aim;
             m_ScopeGunDirValid = true;
             m_ScopeGunDirMs = nowMs;
@@ -8704,7 +8870,12 @@ bool VR::UpdateScopeRaise(bool allowed)
 {
     // Black Mesa's crossbow zooms while alt-fire is held, so this holds it
     // for as long as the crossbow is at the face. Returns true while held.
-    if (!bmvr::g_ScopeRaiseToZoom || !allowed || !ViewmodelIsScoped())
+    // The picture on the crossbow's own lens (ScopePip) takes its place: the
+    // zoom would hide it. Alt-fire still zooms. Any lens draw so far counts:
+    // the gun is not drawn while zoomed, and the raise would take over there.
+    const bool lensPicture = bmvr::g_ScopePip >= 0.5f && bmvr::g_ScopePipLens && bmvr::g_MulticoreMode
+        && ViewmodelIsCrossbow() && MagReload::g_ScopeBoneMs.load(std::memory_order_relaxed) != 0;
+    if (!bmvr::g_ScopeRaiseToZoom || !allowed || !ViewmodelIsScoped() || lensPicture)
     {
         m_ScopeRaised = false;
         return false;
@@ -8957,17 +9128,22 @@ Vector VR::GetLeftControllerAbsPos(const Vector& eyePosition) const
     return ControllerTrackingToWorld(eyePosition, m_LeftControllerPosAbs);
 }
 
+static void LowerModelName(const char* model, char (&out)[128])
+{
+    size_t n = 0;
+    for (; n + 1 < sizeof(out) && model[n]; ++n)
+        out[n] = static_cast<char>(tolower(static_cast<unsigned char>(model[n])));
+    out[n] = 0;
+}
+
 bool VR::IsScopedWeaponModel(const char* model)
 {
     if (!model || !model[0])
         return false;
     // Requiring the crossbow as well as m_bZooming means a scan that landed on
     // the wrong byte cannot hijack the aim on every other weapon.
-    char m[128]{};
-    size_t n = 0;
-    for (; n + 1 < sizeof(m) && model[n]; ++n)
-        m[n] = static_cast<char>(tolower(static_cast<unsigned char>(model[n])));
-    m[n] = 0;
+    char m[128];
+    LowerModelName(model, m);
     return std::strstr(m, "crossbow") != nullptr;
 }
 
@@ -8975,11 +9151,8 @@ bool VR::IsRpgWeaponModel(const char* model)
 {
     if (!model || !model[0])
         return false;
-    char m[128]{};
-    size_t n = 0;
-    for (; n + 1 < sizeof(m) && model[n]; ++n)
-        m[n] = static_cast<char>(tolower(static_cast<unsigned char>(model[n])));
-    m[n] = 0;
+    char m[128];
+    LowerModelName(model, m);
     return std::strstr(m, "rpg") != nullptr || std::strstr(m, "rocket") != nullptr;
 }
 
@@ -8987,11 +9160,8 @@ bool VR::IsGluonWeaponModel(const char* model)
 {
     if (!model || !model[0])
         return false;
-    char m[128]{};
-    size_t n = 0;
-    for (; n + 1 < sizeof(m) && model[n]; ++n)
-        m[n] = static_cast<char>(tolower(static_cast<unsigned char>(model[n])));
-    m[n] = 0;
+    char m[128];
+    LowerModelName(model, m);
     return std::strstr(m, "egon") != nullptr || std::strstr(m, "gluon") != nullptr;
 }
 
@@ -10149,6 +10319,8 @@ bool VR::RoomscaleWish(Vector& wish, bool onLadder)
             why = "stick";
         else if (flags >= 0 && !(flags & 1))   // FL_ONGROUND
             why = "in the air";
+        else if (TramLever::Pinned())          // a hand on a tram's lever: the body stays put
+            why = "tram lever";
     }
     if (quiet != r.paused)
     {
@@ -10160,7 +10332,7 @@ bool VR::RoomscaleWish(Vector& wish, bool onLadder)
     }
     if (why)
     {
-        if (!quiet && why[0] == 's')   // stick: its moves are not the head's
+        if (!quiet && (why[0] == 's' || why[0] == 't'))   // stick, tram: those moves are not the head's
             r.wishUntilMs = 0;
         return false;
     }
@@ -10216,6 +10388,9 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
     const ULONGLONG now = GetTickCount64();
     Vector moved = body - r.lastBody;
     moved.z = 0.f;
+    // The body walks in the fixed copy of the tram, the view is in the real one.
+    if (m_MirrorCamActive)
+        PivotYaw(moved, m_MirrorCamYaw);
     bool measured = r.haveBody;
     // The intro tram (player parented to it), trains and lifts carry the
     // body: only the player's own walk may go into the head offset
@@ -10231,6 +10406,8 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
         const double dt = (r.lastQpc && freq.QuadPart) ? double(qpc.QuadPart - r.lastQpc) / double(freq.QuadPart) : 0.0;
         if (measured && dt > 0.0 && dt < 0.25 && (haveVel = m_Game->LocalPlayerVelocity(vel)))
         {
+            if (m_MirrorCamActive)
+                PivotYaw(vel, m_MirrorCamYaw);
             Vector own(vel.x * float(dt), vel.y * float(dt), 0.f);
             const Vector carry = moved - own;
             if (carry.Length() > 0.4f + 0.3f * own.Length())
@@ -10276,6 +10453,10 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
         m_HmdPosAbsZero.x += worldDelta.x;
         m_HmdPosAbsZero.y += worldDelta.y;
     };
+    // Pinned at a tram's lever: the view stays where it is on the tram, whatever
+    // moves the body on it (the step back from the console, a shove).
+    if (Vector slid; TramLever::PinSlide(m_Game, body, slid) && slid.Length() > 0.001f && slid.Length() < 24.f)
+        shiftZero(slid, "tram");
     Vector h = headOffset();
     const float len = h.Length();
     // Only while walking after the head (+ settle); a teleport, level change
@@ -10308,6 +10489,14 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
         Game::logMsg("Roomscale trace: body (%.2f %.2f) moved (%.2f %.2f) head offset (%.2f %.2f) yaw %.1f hmd (%.2f %.2f) zero (%.2f %.2f) window %d",
             body.x, body.y, moved.x, moved.y, h.x, h.y, yaw, m_HmdPosAbs.x, m_HmdPosAbs.y,
             m_HmdPosAbsZero.x, m_HmdPosAbsZero.y, now < r.wishUntilMs ? 1 : 0);
+    }
+    {
+        const Vector add = RoomscaleCloserStep(body, viewOrigin, h, vel, haveVel, yaw);
+        if (add.x != 0.f || add.y != 0.f)
+        {
+            shiftZero(add * -1.f, "closer");
+            h = headOffset();
+        }
     }
     // View near the body: past deadzone + 10 cm (walking into a wall, or the
     // body still catching up) the view stops; stepping back moves it again
@@ -10348,21 +10537,185 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
         }
         limit = r.holdLen;
     }
+    // Lean over tables (RoomscaleLean, user 2026-12-21: buttons at the back
+    // of desks were out of reach): the body stays where it is held (the
+    // desk edge), the view (and the hands with it) goes on toward the real
+    // head while a head-sized box from above the body gets there; a wall
+    // stops it at the wall. Hands move with the view, so the real arm reaches.
+    if (hl > limit && bmvr::g_RoomscaleLean)
+    {
+        const float leanMax = bmvr::g_RoomscaleLeanCm * 0.01f * m_VRScale;
+        if (leanMax > limit)
+        {
+            const float want = hl < leanMax ? hl : leanMax;
+            const float free = RoomscaleLeanFree(GetViewOriginUnshifted(viewOrigin), h, want);
+            if (free > limit)
+            {
+                if (free - limit > r.leanUnits)
+                    r.leanUnits = free - limit;
+                if (free < want - 0.5f)
+                    r.leanBlocked = true;
+                limit = free;
+            }
+        }
+    }
     if (hl > limit)
     {
         shiftZero(h * (1.f - limit / hl), "hold");
         r.clampedUnits += hl - limit;
     }
-    if (r.followedUnits + r.clampedUnits > 0.5f && now - r.lastLogMs > 5000)
+    if ((r.followedUnits + r.clampedUnits > 0.5f || r.leanUnits > 0.5f) && now - r.lastLogMs > 5000)
     {
-        Game::logMsg("Roomscale: body followed the head %.1f u, view held at the body %.1f u, carried %.1f u (deadzone %.0f cm, keep up %d, last wish %.0f u/s)",
-            r.followedUnits, r.clampedUnits, r.carriedUnits, bmvr::g_RoomscaleDeadzoneCm,
-            bmvr::g_RoomscaleKeepUp ? 1 : 0, r.wishSpeed);
+        Game::logMsg("Roomscale: body followed the head %.1f u, view held at the body %.1f u, carried %.1f u, leaned up to %.1f u past the hold%s (deadzone %.0f cm, keep up %d, lean %s %.0f cm, last wish %.0f u/s)",
+            r.followedUnits, r.clampedUnits, r.carriedUnits, r.leanUnits, r.leanBlocked ? " (head trace cut a lean short)" : "",
+            bmvr::g_RoomscaleDeadzoneCm, bmvr::g_RoomscaleKeepUp ? 1 : 0, bmvr::g_RoomscaleLean ? "on" : "off", bmvr::g_RoomscaleLeanCm, r.wishSpeed);
         r.followedUnits = 0.f;
         r.clampedUnits = 0.f;
         r.carriedUnits = 0.f;
+        r.leanUnits = 0.f;
+        r.leanBlocked = false;
         r.lastLogMs = now;
     }
+}
+
+Vector VR::RoomscaleCloserStep(const Vector& body, const Vector& viewOrigin, const Vector& h, const Vector& vel, bool haveVel, float yaw)
+{
+    RoomscaleState& r = m_Roomscale;
+    const Vector none(0.f, 0.f, 0.f);
+    LARGE_INTEGER qpc{}, freq{};
+    QueryPerformanceCounter(&qpc);
+    QueryPerformanceFrequency(&freq);
+    const float dt = r.closerQpc && freq.QuadPart ? static_cast<float>(double(qpc.QuadPart - r.closerQpc) / double(freq.QuadPart)) : 0.f;
+    r.closerQpc = qpc.QuadPart;
+    // Never more than the head offset there is (the body may have walked after the head since).
+    const float cl = r.closer.Length(), hl = h.Length();
+    if (cl > hl)
+        r.closer = cl > 0.01f ? r.closer * (hl / cl) : none;
+    const float bodySpeed = haveVel ? sqrtf(vel.x * vel.x + vel.y * vel.y) : 0.f;
+    if (!(dt > 0.f && dt < 0.1f) || !haveVel || !m_Game->m_EngineTrace || !m_Game->m_EngineClient)
+        return none;
+    auto toTracking = [&](Vector v) { PivotYaw(v, -yaw); return v; };
+    Vector dir = r.stickWish;
+    dir.z = 0.f;
+    const float push = dir.Length();
+    const int flags = m_Game->LocalPlayerFlags();
+    const bool stick = push > 60.f && m_GameplayEligible && !IsMenuUp();
+    bool gliding = false;
+    Vector add = none;
+    if (stick && bmvr::g_RoomscaleCloser && bmvr::g_RoomscaleLean && flags >= 0 && (flags & 1) && !(flags & 2))   // on the ground, standing
+    {
+        dir = dir * (1.f / push);
+        C_BaseEntity* player = m_Game->GetClientEntity(m_Game->m_EngineClient->GetLocalPlayer());
+        CTraceFilterSkipSelf filter(player, 0);
+        // A thin box at desk height (18..42 u up) from the middle of the body.
+        const Vector start(body.x, body.y, body.z + 30.f);
+        auto trace = [&](const Vector& d, float dist, CGameTrace& tr) {
+            tr.fraction = 1.f;
+            tr.startsolid = tr.allsolid = false;
+            Ray_t ray;
+            ray.Init(start, start + d * dist, Vector(-1.f, -1.f, -12.f), Vector(1.f, 1.f, 12.f));
+            m_Game->m_EngineTrace->TraceRay(ray, CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_WINDOW | CONTENTS_GRATE, &filter, &tr);
+            return !tr.startsolid && !tr.allsolid && tr.fraction < 1.f;
+        };
+        // The player's box (16 u each way, never turned) touches within 23 u.
+        constexpr float kReachHu = 27.f;
+        CGameTrace hit{}, face{};
+        if (trace(dir, kReachHu, hit))
+        {
+            Vector in(-hit.plane.normal.x, -hit.plane.normal.y, 0.f);
+            const float flat = in.Length();
+            if (flat > 0.7f)
+            {
+                in = in * (1.f / flat);
+                // Pushed at squarely enough. The body may still be walking: only the speed it loses is made up.
+                const float bodyIn = vel.x * in.x + vel.y * in.y;
+                if (in.Dot(dir) > 0.5f && bodyIn > -15.f && trace(in, kReachHu, face))
+                {
+                    // Closer with a control ahead to reach than at a plain railing or window (user 2026-12-22).
+                    float usableDist = 0.f;
+                    const int usable = bmvr::g_RoomscaleCloserUseM > 0.f
+                        ? UsableAhead(body, in, bmvr::g_RoomscaleCloserUseM * m_VRScale, usableDist) : 0;
+                    const float gap = (usable ? bmvr::g_RoomscaleCloserGapCm : bmvr::g_RoomscaleCloserPlainGapCm) * 0.01f * m_VRScale;
+                    const float want = face.fraction * kReachHu - gap;
+                    const float have = h.x * in.x + h.y * in.y;
+                    // Low only: a head-sized box must get well past the face (a wall keeps its distance).
+                    const Vector past = in * (want + gap + 8.f);   // from above the body: LeanFree starts at head - past
+                    if (want > have + 0.05f
+                        && RoomscaleLeanFree(GetViewOriginUnshifted(viewOrigin) - h + past, past, want + gap + 8.f) >= want + gap + 7.f)
+                    {
+                        // One motion with the walk: on at the speed the body had, easing to a cruise of 80 u/s
+                        // (user 2026-12-21: a nudge after the stop), and braking softly before the end.
+                        constexpr float kAccel = 300.f;
+                        const float cruise = (std::min)(push, 80.f);
+                        float s = r.closerSpeed;
+                        s = s < cruise ? (std::min)(cruise, s + kAccel * dt) : (std::max)(cruise, s - kAccel * dt);
+                        s = (std::max)(s, bodyIn);
+                        s = (std::min)(s, sqrtf(2.f * kAccel * (want - have)) + 2.f);
+                        r.closerSpeed = s;
+                        const float step = (std::min)(want - have, (std::max)(0.f, s - bodyIn) * dt);
+                        add = in * step;
+                        gliding = true;
+                        if (!r.closerOn)
+                        {
+                            static int s_logs = 0;
+                            if (s_logs++ < 60)
+                                Game::logMsg("Roomscale: closer to a low obstacle %.1f u from the body: view %.1f -> %.1f u ahead of it (control %d, %.0f u away)",
+                                    want + gap, have, want, usable, usableDist);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.closerOn = gliding;
+    if (gliding)
+    {
+        r.closerBack = 0.f;
+        r.closer += toTracking(add);
+        return add;
+    }
+    r.closerSpeed = stick ? bodySpeed : 0.f;
+    // Walking on (away, or past it): the added offset goes again, up to 0.35 x the walking speed, ramped in.
+    const float left = r.closer.Length();
+    if (stick && bodySpeed > 40.f && left > 0.01f)
+    {
+        r.closerBack = (std::min)(0.35f * bodySpeed, r.closerBack + 150.f * dt);
+        const float ease = (std::min)(r.closerBack, 6.f * left + 2.f);   // and out
+        const Vector back = r.closer * ((std::min)(left, ease * dt) / left);
+        r.closer = r.closer - back;
+        Vector w = back * -1.f;
+        PivotYaw(w, yaw);
+        return w;
+    }
+    r.closerBack = 0.f;
+    return none;
+}
+
+float VR::RoomscaleLeanFree(const Vector& headWorld, const Vector& h, float want)
+{
+    const float hl = h.Length();
+    if (!m_Game || !m_Game->m_EngineTrace || !m_Game->m_EngineClient || hl < 0.01f || want <= 0.f)
+        return 0.f;
+    // From above the body at head height, toward the real head. Head box
+    // 4 u (~8 cm) each way: the head itself, not the shoulders. Solid,
+    // props, windows and grates stop it; NPCs and player clips do not (a
+    // passing NPC must not yank the view; clips keep bodies off counters).
+    constexpr float kHeadHu = 4.f;
+    const Vector dir = h * (1.f / hl);
+    Vector start = headWorld - h;
+    const Vector end = start + dir * want;
+    C_BaseEntity* player = m_Game->GetClientEntity(m_Game->m_EngineClient->GetLocalPlayer());
+    CTraceFilterSkipSelf filter(player, 0);
+    CGameTrace tr{};
+    tr.fraction = 1.f;
+    tr.startsolid = false;
+    tr.allsolid = false;
+    Ray_t ray;
+    ray.Init(start, end, Vector(-kHeadHu, -kHeadHu, -kHeadHu), Vector(kHeadHu, kHeadHu, kHeadHu));
+    m_Game->m_EngineTrace->TraceRay(ray, CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_WINDOW | CONTENTS_GRATE, &filter, &tr);
+    if (tr.startsolid || tr.allsolid || !(tr.fraction >= 0.f && tr.fraction <= 1.f))
+        return 0.f;   // head over the body already in something (low ceiling): no lean
+    return want * tr.fraction;
 }
 
 void VR::RoomscaleTurnPivot(float yawBefore, float yawAfter)
@@ -11093,6 +11446,18 @@ bool VR::TryGetVrShootOrigin(Vector& origin) const
     return true;
 }
 
+void VR::ShootOriginBackToHand(Vector& origin) const
+{
+    Vector fwd{};
+    QAngle::AngleVectors(GetAimAngles(), &fwd, nullptr, nullptr);
+    const Vector hand = GetRightControllerAbsPos(BodyOrigin());
+    if (VectorNormalize(fwd) <= 0.01f || hand.LengthSqr() <= 1.f)
+        return;
+    const float along = (origin - hand).Dot(fwd);
+    if (along > 0.f && along < 80.f)
+        origin = origin - fwd * along;
+}
+
 bool VR::TryGetVrUseOrigin(Vector& origin) const
 {
     const bool left = UseFollowsLeftHand();
@@ -11201,22 +11566,54 @@ void VR::UpdateMountedGun()
         m_GunAimBaseValid = false;
 }
 
+void VR::MountedGunFrame()
+{
+    if (m_Game && bmvr::g_PhysicalMountedGuns)
+        MountedGun::Frame(m_Game, BodyOrigin(), m_GameplayEligible);
+}
+
 bool VR::MountedGunAim(QAngle& out)
 {
-    if (!m_OnGun || !m_Game)
+    if (!m_Game)
+        return false;
+    // Held by its handles (PhysicalMountedGuns): the gun as drawn gives the
+    // real pivot and barrel, so the handles go with the hands one to one.
+    const int pins = m_GunPins.load(std::memory_order_acquire);
+    MountedGun::Pose held;
+    const bool byHandles = pins != 0 && MountedGun::Now(held);
+    if (byHandles && !m_OnGun)
+    {
+        // Not taken yet: the Use press looks from the eye along these angles.
+        // The gun's Use brush is a box round it whose top is about level with
+        // the barrel: a little below and ahead of the handles is inside on
+        // every map's gun.
+        const Vector toGun = held.pivot + held.back * 14.f - held.up * 5.f - m_SetupOrigin;
+        if (m_SetupOrigin.LengthSqr() <= 1.f || toGun.LengthSqr() <= 1.f)
+            return false;
+        QAngle aim{};
+        QAngle::VectorAngles(toGun, aim);
+        if (aim.x > 180.f) aim.x -= 360.f;
+        aim.x = std::clamp(aim.x, -89.f, 89.f);
+        aim.z = 0.f;
+        out = aim;
+        return true;
+    }
+    if (!m_OnGun)
         return false;
     C_BaseEntity* prop = m_Game->GetClientEntity(m_GunPropIndex);
     Vector pivot{};
     QAngle pivotAngles{};
-    const bool haveAttach = prop && m_Game->GetEntityAttachment(prop, "aimrotation", pivot, pivotAngles);
-    if (!haveAttach && !(prop && m_Game->GetEntityAbsOrigin(prop, pivot)))
+    const bool haveAttach = !byHandles && prop && m_Game->GetEntityAttachment(prop, "aimrotation", pivot, pivotAngles);
+    if (byHandles)
+        pivot = held.pivot;
+    else if (!haveAttach && !(prop && m_Game->GetEntityAbsOrigin(prop, pivot)))
         return false;
     // The hands on the handles: those holding a trigger, both = their midpoint.
     Vector body = BodyOrigin();
     if (body.LengthSqr() <= 1.f)
         return false;
-    const bool left = m_GunHeldLeft && m_LeftControllerTrackingValid;
-    const bool right = m_GunHeldRight && m_RightControllerTrackingValid;
+    const bool left = (byHandles ? (pins & 1) != 0 : m_GunHeldLeft) && m_LeftControllerTrackingValid;
+    const bool right = byHandles ? (pins & 2) != 0 && m_PhysicalRightTrackingValid : m_GunHeldRight && m_RightControllerTrackingValid;
     if (!left && !right)
     {
         // Between letting go and the game taking the player off the gun.
@@ -11226,16 +11623,28 @@ bool VR::MountedGunAim(QAngle& out)
         return true;
     }
     Vector hands{};
-    if (left)
+    if (byHandles)
+    {
+        // The controllers themselves, as the grab and the gloves go by them.
+        std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+        if (left)
+            hands = ControllerTrackingToWorld(body, m_LeftControllerPosAbs);
+        if (right)
+        {
+            const Vector r = ControllerTrackingToWorld(body, m_PhysicalRightPosAbs);
+            hands = left ? (hands + r) * 0.5f : r;
+        }
+    }
+    else if (left)
         hands = GetLeftControllerAbsPos(body);
-    if (right)
+    if (right && !byHandles)
         hands = left ? (hands + GunHandPointAbs(body)) * 0.5f : GunHandPointAbs(body);
     Vector push = pivot - hands;
     if (VectorNormalize(push) <= 0.01f)
         return false;
     QAngle handAngles{};
     QAngle::VectorAngles(push, handAngles);
-    const int handMask = (left ? 1 : 0) | (right ? 2 : 0);
+    const int handMask = (left ? 1 : 0) | (right ? 2 : 0) | (byHandles ? 4 : 0);
     if (!m_GunAimBaseValid || handMask != m_GunAimHands)
     {
         // A new hold (or a hand added / let go): the barrel stays where it
@@ -11243,7 +11652,9 @@ bool VR::MountedGunAim(QAngle& out)
         Vector muzzle{};
         QAngle unused{};
         Vector barrel{};
-        if (prop && m_Game->GetEntityAttachment(prop, "muzzle", muzzle, unused)
+        if (byHandles)
+            QAngle::VectorAngles(held.back * -1.f, m_GunBarrelBase);
+        else if (prop && m_Game->GetEntityAttachment(prop, "muzzle", muzzle, unused)
             && (barrel = muzzle - pivot, VectorNormalize(barrel) > 0.01f))
             QAngle::VectorAngles(barrel, m_GunBarrelBase);
         else if (m_GunAimBaseValid)
@@ -11261,7 +11672,7 @@ bool VR::MountedGunAim(QAngle& out)
         m_GunAimBaseValid = true;
         Game::logMsg("Mounted gun hold: hands %s, pivot (%.0f,%.0f,%.0f)%s, barrel yaw %.1f pitch %.1f",
             left && right ? "both" : (left ? "left" : "right"), pivot.x, pivot.y, pivot.z,
-            haveAttach ? "" : " (prop origin)", m_GunBarrelBase.y, m_GunBarrelBase.x);
+            byHandles ? " by the handles" : haveAttach ? "" : " (prop origin)", m_GunBarrelBase.y, m_GunBarrelBase.x);
     }
     auto wrap = [](float a) {
         while (a > 180.f) a -= 360.f;
@@ -11271,7 +11682,8 @@ bool VR::MountedGunAim(QAngle& out)
     // MountedGunGain > 1: the barrel turns further than the hands swing, so
     // aiming low/high or far sideways needs less reach (the handle leads the
     // hand instead of staying in it).
-    const float gain = std::clamp(bmvr::g_MountedGunGain, 0.5f, 4.f);
+    // By the handles: one to one, the handle is in the hand.
+    const float gain = byHandles ? 1.f : std::clamp(bmvr::g_MountedGunGain, 0.5f, 4.f);
     QAngle wanted{};
     wanted.x = wrap(m_GunBarrelBase.x) + gain * wrap(handAngles.x - m_GunHandBase.x);
     wanted.y = wrap(m_GunBarrelBase.y + gain * wrap(handAngles.y - m_GunHandBase.y));
@@ -11313,8 +11725,9 @@ bool VR::MountedGunAim(QAngle& out)
         QAngle unused{};
         float barrelYaw = 0.f, barrelPitch = 0.f;
         Vector barrel{};
-        if (prop && m_Game->GetEntityAttachment(prop, "muzzle", muzzle, unused)
-            && (barrel = muzzle - pivot, VectorNormalize(barrel) > 0.01f))
+        if (byHandles ? (barrel = held.back * -1.f, true)
+            : prop && m_Game->GetEntityAttachment(prop, "muzzle", muzzle, unused)
+                && (barrel = muzzle - pivot, VectorNormalize(barrel) > 0.01f))
         {
             QAngle b{};
             QAngle::VectorAngles(barrel, b);
@@ -12282,16 +12695,18 @@ void VR::FlushPendingGameUi()
     FlushPanelEngineCommands();
     FlushCaptureEngineState();
     TickRestoreView();
+    TickTestSession();
     if (bmvr::g_FakeRuntime && m_Game)
     {
         char cmd[512];
         while (L4D2VR_FakeHelperPopCommand(cmd, sizeof(cmd)))
         {
-            if (HandleRestoreCommand(cmd))
+            if (HandleRestoreCommand(cmd) || HandleAimCommand(cmd) || HandlePropWatchCommand(cmd))
                 continue;
             const bool ok = m_Game->ClientCmd_Unrestricted(cmd);
             Game::logMsg("fakehelper cmd '%s' ok=%d", cmd, ok ? 1 : 0);
         }
+        TickPropWatch();
     }
     if (const int pc = m_PendingPauseCmd.exchange(0, std::memory_order_acq_rel); pc && m_Game)
     {
@@ -12360,9 +12775,16 @@ void VR::NoteEngineVGui(void* engineVgui)
 
 namespace
 {
-    // vgui2.dll VGUI_Panel009 (VPanelWrapper; slot 0 is the destructor).
-    // Slots from the Steam BM vgui2.dll thunks (2026-11-01): 14 SetVisible,
-    // 15 IsVisible, 17 GetChildCount, 18 GetChild, 20 GetParent, 37 GetName.
+    // vgui2.dll VGUI_Panel009. m_VguiPanel is only set when all of its slots passed the startup check.
+    bool PanelSlotsOk()
+    {
+        return BMVR_OFFSET_OK(kIPanel_GetPosVt) && BMVR_OFFSET_OK(kIPanel_SetSizeVt) && BMVR_OFFSET_OK(kIPanel_GetSizeVt)
+            && BMVR_OFFSET_OK(kIPanel_GetAbsPosVt) && BMVR_OFFSET_OK(kIPanel_GetClipRectVt)
+            && BMVR_OFFSET_OK(kIPanel_SetVisibleVt) && BMVR_OFFSET_OK(kIPanel_IsVisibleVt)
+            && BMVR_OFFSET_OK(kIPanel_GetChildCountVt) && BMVR_OFFSET_OK(kIPanel_GetChildVt)
+            && BMVR_OFFSET_OK(kIPanel_GetParentVt) && BMVR_OFFSET_OK(kIPanel_GetNameVt);
+    }
+
     template <typename R, typename... A>
     R PanelCall(void* ipanel, int slot, A... a)
     {
@@ -12370,14 +12792,6 @@ namespace
         return (*reinterpret_cast<Fn**>(ipanel))[slot](ipanel, a...);
     }
 
-    constexpr int kPanelGetPos = 3;
-    constexpr int kPanelGetSize = 5;
-    constexpr int kPanelSetVisible = 14;
-    constexpr int kPanelIsVisible = 15;
-    constexpr int kPanelGetChildCount = 17;
-    constexpr int kPanelGetChild = 18;
-    constexpr int kPanelGetParent = 20;
-    constexpr int kPanelGetName = 37;
 
     // HudCredits = the "BL@CK MESA" intro logo, HudMessage = chapter titles,
     // CHudIntroCredits = the developer names (bottom left, env_introcredits
@@ -12402,7 +12816,7 @@ namespace
             {
                 const unsigned int p = stack[--sp];
                 ++visited;
-                const char* name = PanelCall<const char*>(ipanel, kPanelGetName, p);
+                const char* name = PanelCall<const char*>(ipanel, Offsets::kIPanel_GetNameVt, p);
                 if (name)
                 {
                     for (int i = 0; i < kTitleHudCount; ++i)
@@ -12416,10 +12830,10 @@ namespace
                     all = found[i] != 0;
                 if (all)
                     return true;
-                const int n = PanelCall<int>(ipanel, kPanelGetChildCount, p);
+                const int n = PanelCall<int>(ipanel, Offsets::kIPanel_GetChildCountVt, p);
                 for (int c = 0; c < n && sp < 64; ++c)
                 {
-                    const unsigned int child = PanelCall<unsigned int>(ipanel, kPanelGetChild, p, c);
+                    const unsigned int child = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetChildVt, p, c);
                     if (child)
                         stack[sp++] = child;
                 }
@@ -12432,8 +12846,6 @@ namespace
         }
     }
 
-    constexpr int kPanelGetAbsPos = 10;
-    constexpr int kPanelGetClipRect = 11;
 
     // One line per panel from p up to the root: what VGUI clips the title
     // paint against (abs pos + clip rect are only valid during a paint).
@@ -12444,16 +12856,16 @@ namespace
             for (int depth = 0; p && depth < 12; ++depth)
             {
                 int x = 0, y = 0, w = 0, h = 0, ax = 0, ay = 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-                PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetPos, p, &x, &y);
-                PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetSize, p, &w, &h);
-                PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetAbsPos, p, &ax, &ay);
-                PanelCall<void, unsigned int, int*, int*, int*, int*>(ipanel, kPanelGetClipRect, p,
+                PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetPosVt, p, &x, &y);
+                PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetSizeVt, p, &w, &h);
+                PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetAbsPosVt, p, &ax, &ay);
+                PanelCall<void, unsigned int, int*, int*, int*, int*>(ipanel, Offsets::kIPanel_GetClipRectVt, p,
                     &c0, &c1, &c2, &c3);
-                const char* name = PanelCall<const char*>(ipanel, kPanelGetName, p);
+                const char* name = PanelCall<const char*>(ipanel, Offsets::kIPanel_GetNameVt, p);
                 Game::logMsg("Title HUD chain %s d%d %s vis=%d pos %d,%d size %dx%d abs %d,%d clip %d,%d-%d,%d",
-                    tag, depth, name ? name : "?", PanelCall<bool>(ipanel, kPanelIsVisible, p) ? 1 : 0,
+                    tag, depth, name ? name : "?", PanelCall<bool>(ipanel, Offsets::kIPanel_IsVisibleVt, p) ? 1 : 0,
                     x, y, w, h, ax, ay, c0, c1, c2, c3);
-                p = PanelCall<unsigned int>(ipanel, kPanelGetParent, p);
+                p = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetParentVt, p);
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
@@ -12466,8 +12878,8 @@ namespace
     {
         BMVR_TRY
         {
-            PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetPos, p, &out[0], &out[1]);
-            PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetSize, p, &out[2], &out[3]);
+            PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetPosVt, p, &out[0], &out[1]);
+            PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetSizeVt, p, &out[2], &out[3]);
             return true;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
@@ -12480,7 +12892,7 @@ namespace
     {
         BMVR_TRY
         {
-            return PanelCall<bool>(ipanel, kPanelIsVisible, p);
+            return PanelCall<bool>(ipanel, Offsets::kIPanel_IsVisibleVt, p);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -12493,18 +12905,18 @@ namespace
     {
         BMVR_TRY
         {
-            const int n = PanelCall<int>(ipanel, kPanelGetChildCount, p);
+            const int n = PanelCall<int>(ipanel, Offsets::kIPanel_GetChildCountVt, p);
             int vis = 0;
             size_t used = 0;
             if (buf && bufLen)
                 buf[0] = 0;
             for (int c = 0; c < n; ++c)
             {
-                const unsigned int child = PanelCall<unsigned int>(ipanel, kPanelGetChild, p, c);
-                const bool v = child && PanelCall<bool>(ipanel, kPanelIsVisible, child);
+                const unsigned int child = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetChildVt, p, c);
+                const bool v = child && PanelCall<bool>(ipanel, Offsets::kIPanel_IsVisibleVt, child);
                 if (v)
                     ++vis;
-                const char* name = child ? PanelCall<const char*>(ipanel, kPanelGetName, child) : nullptr;
+                const char* name = child ? PanelCall<const char*>(ipanel, Offsets::kIPanel_GetNameVt, child) : nullptr;
                 if (buf && used + 40 < bufLen && c < 8)
                     used += static_cast<size_t>(snprintf(buf + used, bufLen - used, "%s%s=%d", c ? " " : "", name ? name : "?", v ? 1 : 0));
             }
@@ -12532,21 +12944,21 @@ namespace
             {
                 if (keepCount < 40)
                     keep[keepCount++] = targets[t];
-                unsigned int p = PanelCall<unsigned int>(ipanel, kPanelGetParent, targets[t]);
+                unsigned int p = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetParentVt, targets[t]);
                 for (int depth = 0; p && depth < 16 && keepCount < 40 && parentCount < 32; ++depth)
                 {
                     keep[keepCount++] = p;
                     parents[parentCount++] = p;
-                    p = PanelCall<unsigned int>(ipanel, kPanelGetParent, p);
+                    p = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetParentVt, p);
                 }
             }
             for (int a = 0; a < parentCount; ++a)
             {
                 const unsigned int parent = parents[a];
-                const int n = PanelCall<int>(ipanel, kPanelGetChildCount, parent);
+                const int n = PanelCall<int>(ipanel, Offsets::kIPanel_GetChildCountVt, parent);
                 for (int c = 0; c < n && count < cap; ++c)
                 {
-                    const unsigned int child = PanelCall<unsigned int>(ipanel, kPanelGetChild, parent, c);
+                    const unsigned int child = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetChildVt, parent, c);
                     if (!child)
                         continue;
                     bool kept = false;
@@ -12554,9 +12966,9 @@ namespace
                         kept = keep[k] == child;
                     for (int h = 0; h < count && !kept; ++h)
                         kept = hidden[h] == child;
-                    if (kept || !PanelCall<bool>(ipanel, kPanelIsVisible, child))
+                    if (kept || !PanelCall<bool>(ipanel, Offsets::kIPanel_IsVisibleVt, child))
                         continue;
-                    PanelCall<void>(ipanel, kPanelSetVisible, child, false);
+                    PanelCall<void>(ipanel, Offsets::kIPanel_SetVisibleVt, child, false);
                     hidden[count++] = child;
                 }
             }
@@ -12567,7 +12979,6 @@ namespace
         return count;
     }
 
-    constexpr int kPanelSetSize = 4;
 
     // Sizes p and its parents that are bigger than w x h down to w x h;
     // returns how many were changed (old sizes in sizes[]).
@@ -12579,7 +12990,7 @@ namespace
             for (int depth = 0; p && depth < 12 && count < cap; ++depth)
             {
                 int pw = 0, ph = 0;
-                PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetSize, p, &pw, &ph);
+                PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetSizeVt, p, &pw, &ph);
                 bool seen = false;
                 for (int i = 0; i < count && !seen; ++i)
                     seen = panels[i] == p;
@@ -12589,9 +13000,9 @@ namespace
                     sizes[count][0] = pw;
                     sizes[count][1] = ph;
                     ++count;
-                    PanelCall<void, unsigned int, int, int>(ipanel, kPanelSetSize, p, w, h);
+                    PanelCall<void, unsigned int, int, int>(ipanel, Offsets::kIPanel_SetSizeVt, p, w, h);
                 }
-                p = PanelCall<unsigned int>(ipanel, kPanelGetParent, p);
+                p = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetParentVt, p);
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
@@ -12611,16 +13022,16 @@ namespace
         int count = 0;
         BMVR_TRY
         {
-            const int n = PanelCall<int>(ipanel, kPanelGetChildCount, p);
+            const int n = PanelCall<int>(ipanel, Offsets::kIPanel_GetChildCountVt, p);
             const int mid = screenW / 2, band = screenW / 20;
             for (int c = 0; c < n && count < cap; ++c)
             {
-                const unsigned int child = PanelCall<unsigned int>(ipanel, kPanelGetChild, p, c);
-                if (!child || !PanelCall<bool>(ipanel, kPanelIsVisible, child))
+                const unsigned int child = PanelCall<unsigned int>(ipanel, Offsets::kIPanel_GetChildVt, p, c);
+                if (!child || !PanelCall<bool>(ipanel, Offsets::kIPanel_IsVisibleVt, child))
                     continue;
                 int x = 0, y = 0, w = 0, h = 0;
-                PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetPos, child, &x, &y);
-                PanelCall<void, unsigned int, int*, int*>(ipanel, kPanelGetSize, child, &w, &h);
+                PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetPosVt, child, &x, &y);
+                PanelCall<void, unsigned int, int*, int*>(ipanel, Offsets::kIPanel_GetSizeVt, child, &w, &h);
                 if (w <= 0 || h <= 0)
                     continue;
                 const int cx = x + w / 2;
@@ -12643,7 +13054,7 @@ namespace
         BMVR_TRY
         {
             for (int i = count - 1; i >= 0; --i)
-                PanelCall<void, unsigned int, int, int>(ipanel, kPanelSetSize, panels[i], sizes[i][0], sizes[i][1]);
+                PanelCall<void, unsigned int, int, int>(ipanel, Offsets::kIPanel_SetSizeVt, panels[i], sizes[i][0], sizes[i][1]);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -12655,7 +13066,7 @@ namespace
         BMVR_TRY
         {
             for (int i = 0; i < count; ++i)
-                PanelCall<void>(ipanel, kPanelSetVisible, panels[i], true);
+                PanelCall<void>(ipanel, Offsets::kIPanel_SetVisibleVt, panels[i], true);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -12679,10 +13090,19 @@ namespace
     const char* const kVrSkippedScreenEffects[kScreenFxCount] = { "__ep1introeffect", "__stuneffect", "__ep2stuneffect",
         "__gbxog0" };
 
-    // Code-made materials are not in FindMaterial's lookup; walk the list.
-    int SehFindScreenEffectMaterials(void* matsys, IMaterial** out)
+    bool MaterialWalkOk()
     {
-        int found = 0;
+        return BMVR_OFFSET_OK(kIMaterialSystem_FirstMaterialVt) && BMVR_OFFSET_OK(kIMaterialSystem_NextMaterialVt)
+            && BMVR_OFFSET_OK(kIMaterialSystem_InvalidMaterialVt) && BMVR_OFFSET_OK(kIMaterialSystem_GetMaterialVt);
+    }
+
+    // Every loaded material with a name; false on a fault or when the slots failed their check.
+    using MaterialVisit = void (*)(void* ctx, IMaterial* m, const char* name);
+
+    bool SehWalkMaterials(void* matsys, MaterialVisit visit, void* ctx, int* count)
+    {
+        if (!MaterialWalkOk())
+            return false;
         BMVR_TRY
         {
             void** vt = *reinterpret_cast<void***>(matsys);
@@ -12698,26 +13118,43 @@ namespace
             {
                 IMaterial* m = get(matsys, h);
                 const char* name = m ? m->GetName() : nullptr;
-                if (!name || name[0] != '_' || name[1] != '_')
-                    continue;
-                for (int i = 0; i < kScreenFxCount; ++i)
-                {
-                    if (!out[i] && std::strcmp(name, kVrSkippedScreenEffects[i]) == 0)
-                    {
-                        out[i] = m;
-                        ++found;
-                    }
-                }
+                if (count)
+                    ++*count;
+                if (name)
+                    visit(ctx, m, name);
             }
+            return true;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
+            return false;
         }
-        return found;
+    }
+
+    // Code-made materials are not in FindMaterial's lookup; walk the list.
+    int SehFindScreenEffectMaterials(void* matsys, IMaterial** out)
+    {
+        struct Ctx { IMaterial** out; int found; } ctx{ out, 0 };
+        SehWalkMaterials(matsys, [](void* p, IMaterial* m, const char* name) {
+            Ctx& c = *static_cast<Ctx*>(p);
+            if (name[0] != '_' || name[1] != '_')
+                return;
+            for (int i = 0; i < kScreenFxCount; ++i)
+            {
+                if (!c.out[i] && std::strcmp(name, kVrSkippedScreenEffects[i]) == 0)
+                {
+                    c.out[i] = m;
+                    ++c.found;
+                }
+            }
+        }, &ctx, nullptr);
+        return ctx.found;
     }
 
     int SehNumMaterials(void* matsys)
     {
+        if (!BMVR_OFFSET_OK(kIMaterialSystem_GetNumMaterialsVt))
+            return -1;
         BMVR_TRY
         {
             using tNum = int(__thiscall*)(void*);
@@ -12731,6 +13168,8 @@ namespace
 
     void SehSetNoDraw(IMaterial* m, bool on)
     {
+        if (!BMVR_OFFSET_OK(kIMaterial_SetMaterialVarFlagVt))
+            return;
         BMVR_TRY
         {
             using tSetFlag = void(__thiscall*)(IMaterial*, int, bool);
@@ -12852,6 +13291,8 @@ namespace
     // vector, or null.
     void* SehFindVarFloats(IMaterial* m, const char* name, bool vector, float* out)
     {
+        if (!BMVR_OFFSET_OK(kIMaterial_FindVarVt))
+            return nullptr;
         BMVR_TRY
         {
             using tFindVar = void*(__thiscall*)(IMaterial*, const char*, bool*, bool);
@@ -12911,6 +13352,8 @@ namespace
     // $envmaptint as a vector var, or null.
     void* SehFindEnvmapTint(IMaterial* m, float* rgb)
     {
+        if (!BMVR_OFFSET_OK(kIMaterial_FindVarVt) || !BMVR_OFFSET_OK(kIMaterialVar_SetVecValue3Vt))
+            return nullptr;
         BMVR_TRY
         {
             using tFindVar = void*(__thiscall*)(IMaterial*, const char*, bool*, bool);
@@ -12950,37 +13393,6 @@ namespace
         int tinted[3] = {};
         int changed = 0;
     };
-
-    using EnvmapVisit = void (*)(void* ctx, IMaterial* m, const char* name);
-
-    bool SehWalkMaterials(void* matsys, EnvmapVisit visit, void* ctx, int* count)
-    {
-        BMVR_TRY
-        {
-            void** vt = *reinterpret_cast<void***>(matsys);
-            using tFirst = unsigned short(__thiscall*)(void*);
-            using tNext = unsigned short(__thiscall*)(void*, unsigned short);
-            using tGet = IMaterial*(__thiscall*)(void*, unsigned short);
-            const auto first = reinterpret_cast<tFirst>(vt[Offsets::kIMaterialSystem_FirstMaterialVt]);
-            const auto next = reinterpret_cast<tNext>(vt[Offsets::kIMaterialSystem_NextMaterialVt]);
-            const auto invalid = reinterpret_cast<tFirst>(vt[Offsets::kIMaterialSystem_InvalidMaterialVt]);
-            const auto get = reinterpret_cast<tGet>(vt[Offsets::kIMaterialSystem_GetMaterialVt]);
-            const unsigned short end = invalid(matsys);
-            for (unsigned short h = first(matsys); h != end; h = next(matsys, h))
-            {
-                IMaterial* m = get(matsys, h);
-                const char* name = m ? m->GetName() : nullptr;
-                ++*count;
-                if (name)
-                    visit(ctx, m, name);
-            }
-            return true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
-    }
 }
 
 // Cubemap reflection strength per material class, as one-time material
@@ -13199,7 +13611,7 @@ void VR::UpdateTitleHud()
     m_TitleHudActive = false;
     if (!m_IsVREnabled || !m_GameplayEligible || !m_SeenGameplay || PauseUiActive())
         return;
-    if (!m_VguiPanel && m_Game)
+    if (!m_VguiPanel && m_Game && PanelSlotsOk())
         m_VguiPanel = m_Game->GetInterface("vgui2.dll", "VGUI_Panel009");
     if (!m_VguiPanel || !m_Game->m_EngineVGui)
         return;
@@ -13415,12 +13827,12 @@ void VR::LogBootHudChildren()
         {
             for (int c = 0; c < total && c < 24; ++c)
             {
-                const unsigned int child = PanelCall<unsigned int>(m_VguiPanel, kPanelGetChild, p, c);
+                const unsigned int child = PanelCall<unsigned int>(m_VguiPanel, Offsets::kIPanel_GetChildVt, p, c);
                 if (!child)
                     continue;
                 int cb[4] = {};
                 SehPanelBounds(m_VguiPanel, child, cb);
-                const char* name = PanelCall<const char*>(m_VguiPanel, kPanelGetName, child);
+                const char* name = PanelCall<const char*>(m_VguiPanel, Offsets::kIPanel_GetNameVt, child);
                 Game::logMsg("Boot HUD   child %d %s vis=%d bounds %d,%d %dx%d", c, name ? name : "?",
                     SehPanelVisible(m_VguiPanel, child) ? 1 : 0, cb[0], cb[1], cb[2], cb[3]);
             }
@@ -13785,6 +14197,14 @@ void VR::LatchMenuPanelIfNeeded()
         (m_Game && SehIsPaused(m_Game->m_EngineClient)) ? 1 : 0, m_MenuOverlayEpoch);
 }
 
+// The pose a menu laser comes from: aim, else grip; null when the hand is not tracked.
+static const L4D2VROpenXrControllerPoseDesc* PointerPose(const L4D2VROpenXrInputStateDesc& input, uint32_t hand)
+{
+    const L4D2VROpenXrControllerPoseDesc& aim = input.controllerAimPoses[hand];
+    const L4D2VROpenXrControllerPoseDesc& grip = input.controllerPoses[hand];
+    return (aim.valid && aim.active) ? &aim : (grip.valid && grip.active) ? &grip : nullptr;
+}
+
 bool VR::IntersectMenuPanelUv(float& u, float& v)
 {
     if (!m_OpenXrHelperBridgeActive || !m_MenuPanelPoseValid)
@@ -13825,15 +14245,7 @@ bool VR::IntersectMenuPanelUv(float& u, float& v)
     auto tryHand = [&](uint32_t hand) -> bool {
         if (hand >= L4D2VR_OPENXR_HAND_COUNT)
             return false;
-        const L4D2VROpenXrControllerPoseDesc& aim =
-            m_OpenXrLastInputState.controllerAimPoses[hand];
-        const L4D2VROpenXrControllerPoseDesc& grip =
-            m_OpenXrLastInputState.controllerPoses[hand];
-        const L4D2VROpenXrControllerPoseDesc* pose = nullptr;
-        if (aim.valid && aim.active)
-            pose = &aim;
-        else if (grip.valid && grip.active)
-            pose = &grip;
+        const L4D2VROpenXrControllerPoseDesc* pose = PointerPose(m_OpenXrLastInputState, hand);
         if (!pose)
             return false;
         float dir[3];
@@ -14106,15 +14518,7 @@ void VR::ApplyMenuCursor()
     {
         const uint32_t hand = (m_MenuPointerHand == 0)
             ? L4D2VR_OPENXR_HAND_LEFT : L4D2VR_OPENXR_HAND_RIGHT;
-        const L4D2VROpenXrControllerPoseDesc& aim =
-            m_OpenXrLastInputState.controllerAimPoses[hand];
-        const L4D2VROpenXrControllerPoseDesc& grip =
-            m_OpenXrLastInputState.controllerPoses[hand];
-        const L4D2VROpenXrControllerPoseDesc* pose = nullptr;
-        if (aim.valid && aim.active)
-            pose = &aim;
-        else if (grip.valid && grip.active)
-            pose = &grip;
+        const L4D2VROpenXrControllerPoseDesc* pose = PointerPose(m_OpenXrLastInputState, hand);
         if (pose)
         {
             pointerPos[0] = pose->position[0];
@@ -14764,7 +15168,10 @@ void VR::UpdateAimCrosshair()
     ray.Init(origin, origin + dir * kMaxRangeHu);
     CGameTrace tr{};
     m_Game->m_EngineTrace->TraceRay(ray, MASK_SHOT, &filter, &tr);
-    const bool hit = tr.fraction < 1.f;
+    // The sky is a surface too: outdoors the dot hung in the air (user 2026-12-21). Counts as no hit,
+    // the beam then fades out as it does into nothing.
+    constexpr unsigned short kSurfSky = 0x2 | 0x4;   // SURF_SKY2D | SURF_SKY
+    const bool hit = tr.fraction < 1.f && !(tr.surface.flags & kSurfSky);
     if (bmvr::g_AimHitLog)
         LogAimHit(weaponKey, origin, dir, tr, player);
 
@@ -14788,6 +15195,15 @@ void VR::UpdateAimCrosshair()
         }
     }
     commit.stage = 10;
+    // Looking through the crossbow's scope picture: its own crosshair marks the hit. No dot or beam in either
+    // eye; the eye beside the scope still showed them, which with both eyes open lands in the picture (user
+    // 2026-12-21). After the muzzle update above: the shot needs that. On from ~27 cm, off a little further out.
+    m_AimHiddenByScope = m_ScopePipOn && m_ScopePipBlend >= (m_AimHiddenByScope ? 0.2f : 0.3f);
+    if (m_AimHiddenByScope)
+    {
+        commit.beam = false;
+        return;
+    }
     if (!wantDot || !hit)
         return;
 
@@ -15153,7 +15569,7 @@ void VR::DrawAimCrosshair(IDirect3DDevice9* device, float sx, float sy, UINT h) 
 // Laser dot: a red disc with a dark rim. The caller sizes it like a real
 // laser spot (fixed world size, so it shrinks with distance) with a floor
 // that keeps it visible across a hangar.
-void VR::DrawAimDot(IDirect3DDevice9* device, float sx, float sy, float radius, float depth) const
+void VR::DrawAimDot(IDirect3DDevice9* device, float sx, float sy, float radius, float depth, bool rim) const
 {
     if (!device)
         return;
@@ -15173,8 +15589,39 @@ void VR::DrawAimDot(IDirect3DDevice9* device, float sx, float sy, float radius, 
         }
         device->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, kSegs, v, sizeof(Vert));
     };
-    disc(radius + (std::max)(0.75f, radius * 0.3f), D3DCOLOR_ARGB(120, 0, 0, 0), D3DCOLOR_ARGB(120, 0, 0, 0));
+    if (rim)   // not inside the world glow
+        disc(radius + (std::max)(0.75f, radius * 0.3f), D3DCOLOR_ARGB(120, 0, 0, 0), D3DCOLOR_ARGB(120, 0, 0, 0));
     disc(radius, D3DCOLOR_ARGB(255, 255, 90, 70), D3DCOLOR_ARGB(235, 230, 20, 10));
+}
+
+bool VR::AimDotWorldSprite(const Vector& viewOrigin, Vector& dot, float& halfSize) const
+{
+    if (!m_IsVREnabled || !bmvr::g_VrAimDotWorld || !bmvr::g_VrCrosshairDot || !IsGameplayEligible())
+        return false;
+    // As the overlay (DrawFrame): no aim marker with the panel or wheel open, with the
+    // game's arms shown, or while the RPG laser guides (the game's own dot is the mark).
+    if (!m_AimCrosshairValid || SettingsPanelOpen() || WeaponMenuOpen() || GameArmsShown()
+        || (ViewmodelIsRpg() && RpgLaserActive()))
+        return false;
+    // Nor behind the pause menu, where it reads as a second, wrong mouse pointer (user 2026-12-21). The aim
+    // update stops while the menu is up, so m_AimCrosshairValid keeps its last value.
+    if (IsMenuUp())
+        return false;
+    Vector beamA{}, beamB{};
+    if (!AimOverlayPointsNow(beamA, beamB, dot))
+        dot = m_AimCrosshairWorld;
+    float scale = bmvr::g_VrCrosshairScale;
+    if (!(scale > 0.05f) || scale > 8.f)
+        scale = 1.f;
+    const float dist = (std::max)(4.f, (dot - viewOrigin).Length());
+    // The overlay's radius: 0.25 u x scale, floored at 1.25 px per 1440 px of eye
+    // height x scale, here as the angle that many pixels cover.
+    const float aspect = m_Aspect > 0.1f ? m_Aspect : 1.f;
+    const float tanHalfV = tanf(HorizontalFovForAspect(aspect) * 0.5f * 3.14159265f / 180.f) / aspect;
+    const float floorHu = 1.25f * scale / 1440.f * 2.f * tanHalfV * dist;
+    // x2.5: the glow texture's bright core is well inside the quad.
+    halfSize = (std::max)(floorHu, 0.25f * scale) * 2.5f;
+    return std::isfinite(dot.x) && std::isfinite(dot.y) && std::isfinite(dot.z) && std::isfinite(halfSize);
 }
 
 // Four short red lines rotating around the laser point, about the size of
@@ -15347,22 +15794,6 @@ void VR::UpdateControllerTracking(const vr::TrackedDevicePose_t& hmdPose)
         dst.right = src.right;
         dst.up = src.up;
     };
-    auto rollAroundForward = [](Sample& s, float deg) {
-        if (!s.valid || deg == 0.f)
-            return;
-        s.up = VectorRotate(s.up, s.fwd, deg);
-        s.right = VectorRotate(s.right, s.fwd, deg);
-        QAngle ctrlAng{};
-        QAngle::VectorAngles(s.fwd, s.up, ctrlAng);
-        ctrlAng.y = WrapYaw(ctrlAng.y);
-        Vector fwd, right, up;
-        QAngle::AngleVectors(ctrlAng, &fwd, &right, &up);
-        s.ang = ctrlAng;
-        s.fwd = fwd;
-        s.right = right;
-        s.up = up;
-    };
-
     Sample physLeft{};
     Sample physRight{};
     Sample weaponLeft{};
@@ -15391,8 +15822,9 @@ void VR::UpdateControllerTracking(const vr::TrackedDevicePose_t& hmdPose)
         {
             // Touch / Index grip -Z follows the handle. Point with the aim
             // pose; keep the palm at the grip origin. Weapons use the full
-            // aim pose (Index user-verified). Index aim +Y is the controller
-            // face, ~90Â° from the palm â roll only the hands inward.
+            // aim pose (Index user-verified). The hands get the same unrolled
+            // frame on every controller: the magazine, grab and HUD offsets are
+            // tuned in it. The drawn glove's roll is VrHandsRollDeg (vr_hands.cpp).
             if (aimLeft.valid)
             {
                 weaponLeft = aimLeft;
@@ -15402,12 +15834,6 @@ void VR::UpdateControllerTracking(const vr::TrackedDevicePose_t& hmdPose)
             {
                 weaponRight = aimRight;
                 copyOrientation(aimRight, physRight);
-            }
-            if (family == L4D2VR_OPENXR_CONTROLLER_FAMILY_KNUCKLES)
-            {
-                const float roll = bmvr::g_VrHandsIndexRollDeg;
-                rollAroundForward(physLeft, -roll);
-                rollAroundForward(physRight, roll);
             }
         }
     }
@@ -15527,14 +15953,13 @@ void VR::UpdateControllerTracking(const vr::TrackedDevicePose_t& hmdPose)
     static int s_ctrlLog;
     if (s_ctrlLog < 4)
     {
-        Game::logMsg("Controller tracking aim=(%.1f,%.1f,%.1f) left=%d right=%d tilt=%.1f family=%s aimPose=%d indexRoll=%.1f",
+        Game::logMsg("Controller tracking aim=(%.1f,%.1f,%.1f) left=%d right=%d tilt=%.1f family=%s aimPose=%d",
             m_RightControllerPosAbs.x, m_RightControllerPosAbs.y, m_RightControllerPosAbs.z,
             m_LeftControllerTrackingValid ? 1 : 0,
             m_PhysicalRightTrackingValid ? 1 : 0,
             tilt,
             L4D2VR_ControllerFamilyName(family),
-            L4D2VR_ControllerFamilyPrefersAimPose(family) ? 1 : 0,
-            (family == L4D2VR_OPENXR_CONTROLLER_FAMILY_KNUCKLES) ? bmvr::g_VrHandsIndexRollDeg : 0.f);
+            L4D2VR_ControllerFamilyPrefersAimPose(family) ? 1 : 0);
         ++s_ctrlLog;
     }
     bmvr::EndRisky(L"ctrl_pose");
@@ -15718,11 +16143,16 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
             bmvr::g_LeftHanded ? s.leftPos : s.rightPos, bmvr::g_LeftHanded ? s.leftAng : s.rightAng);
         s.pinned[0] = PinnedHandDrawPos(true, s.body, s.leftPos, &s.pinShift[0]);
         s.pinned[1] = PinnedHandDrawPos(false, s.body, s.rightPos, &s.pinShift[1]);
+        for (int h = 0; h < 2; ++h)
+            s.doorOk[h] = HeldDoorForDraw(h, s.door[h]);
         s.gunHudTwoHand = TwoHandGunHudAngles(
             bmvr::g_LeftHanded ? s.leftAng : s.rightAng, s.gunHudAng, s.gunHudShift);
     }
     if (m_Game)
+    {
         s.hudOk = m_Game->ReadWristHudValues(s.hud[0], s.hud[1], s.hud[2], s.hud[3], s.hud[4], s.hud[5]);
+        s.hudHazards = m_Game->RecentHazardMask();
+    }
     GetViewBasis(&s.fwd, &s.right, &s.up);
     s.eyeOrig[0] = GetViewOrigin(s.body);
     s.eyeOrig[1] = GetViewOriginLeft(s.body);
@@ -15754,6 +16184,15 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
     {
         const unsigned ms = MagReload::g_GunWristMs[1].load(std::memory_order_acquire);
         const DWORD now = GetTickCount();
+        const unsigned msScope = MagReload::g_ScopeBoneMs.load(std::memory_order_acquire);
+        s.scopeBoneOk = msScope != 0 && now - msScope <= 100;
+        s.scopePicOn = m_ScopePipOn;
+        s.scopePicBlend = m_ScopePipBlend;
+        s.zNear = m_StereoZNear;
+        s.zFar = m_StereoZFar;
+        if (s.scopeBoneOk)
+            for (int k = 0; k < 12; ++k)
+                s.scopeBone[k] = MagReload::g_ScopeBone[k].load(std::memory_order_relaxed);
         s.gunWristOk = ms != 0 && now - ms <= 100;
         if (s.gunWristOk)
         {
@@ -15782,7 +16221,8 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
     // immutable hand snapshot. No live engine state reads by the body solver.
     if (bmvr::g_HevrNativeBody && bmvr::g_McHandSnapshot && bmvr::g_MulticoreMode
         && m_Game && m_GameplayEligible && m_HmdPoseValid && m_HmdOriginLatched
-        && m_BodyFrameValid && !GameArmsShown() && !m_ScopeZoomActive && !IsMenuUp()
+        && (m_BodyFrameValid || (bmvr::g_HevrBodyTracking && s.track.valid && s.track.originLatched))
+        && !GameArmsShown() && !m_ScopeZoomActive && !IsMenuUp()
         && !bmvr::IsBlueShift() && !bmvr::IsAzureSheep() && !bmvr::IsBmMilitary()
         && !bmvr::ModArmRig() && !(s.hudOk && s.hud[0] <= 0))
     {
@@ -15797,7 +16237,10 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
         {
             static uint64_t serial = 0;
             b.serial = ++serial;
-            b.seconds = GetTickCount64() * .001;
+            // Adjacent stereo samples can share a millisecond tick. Use a
+            // monotonic frame clock for motion and the original tick for stains.
+            b.stainMs = GetTickCount64();
+            b.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             b.root = vec(origin);
             b.velocity = vec(velocity);
             b.suit = WearingHevSuit();
@@ -15814,9 +16257,20 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
             const float hr = DEG2RAD(m_BodyHeadYawDeg);
             const Vector headAhead = ControllerTrackingToWorld(s.body, m_ZoneOrigin + Vector(std::cos(hr),std::sin(hr),0), &s.track);
             b.headForward = hevr::unit(hevr::xy(vec(headAhead - zone)), b.forward);
+            if(bmvr::g_HevrBodyTracking&&hevr::len(b.forward)<.5f)
+                b.forward=hevr::unit(hevr::xy(vec(headAhead-zone)),{1,0,0});
             b.wristOk[0] = s.leftOk; b.wristOk[1] = s.rightOk;
             b.wrist[0] = vec(ControllerTrackingToWorld(s.body, s.leftPos, &s.track));
             b.wrist[1] = vec(ControllerTrackingToWorld(s.body, s.rightPos, &s.track));
+            if(bmvr::g_HevrBodyTracking&&s.track.valid){
+                for(int side=0;side<2;++side){
+                    Vector axis,lateral;
+                    // Snapshot controller angles already include virtual yaw.
+                    QAngle::AngleVectors(side?s.rightAng:s.leftAng,nullptr,&lateral,&axis);
+                    b.wristUp[side]=vec(axis);b.wristSide[side]=vec(lateral);
+                    b.wristAxisOk[side]=b.wristOk[side]&&hevr::finite(b.wristUp[side])&&hevr::len(b.wristUp[side])>.5f;
+                }
+            }
             // Native gun wrists are by weapon role. Apply physical mapping.
             if (s.gunWristOk && !m_EmptyHands)
             {
@@ -15824,6 +16278,11 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
                 b.wrist[side] = {s.gunWrist[3],s.gunWrist[7],s.gunWrist[11]};
                 b.wristUp[side] = hevr::unit({s.gunWrist[2],s.gunWrist[6],s.gunWrist[10]}); b.wristAxisOk[side] = true;
                 b.wristOk[side] = true;
+                b.wristSide[side]={s.gunWrist[1],s.gunWrist[5],s.gunWrist[9]};
+                if(s.gunArmMask&2u){
+                    b.elbowCue[side]=hevr::unit(hevr::V{s.gunArm[1][3],s.gunArm[1][7],s.gunArm[1][11]}-b.wrist[side],{});
+                    b.elbowCueOk[side]=hevr::len(b.elbowCue[side])>.5f;
+                }
             }
             if (s.gunWristLOk && !m_EmptyHands)
             {
@@ -15831,10 +16290,113 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
                 b.wrist[side] = {s.gunWristL[3],s.gunWristL[7],s.gunWristL[11]};
                 b.wristUp[side] = hevr::unit({s.gunWristL[2],s.gunWristL[6],s.gunWristL[10]}); b.wristAxisOk[side] = true;
                 b.wristOk[side] = true;
+                b.wristSide[side]={s.gunWristL[1],s.gunWristL[5],s.gunWristL[9]};
+                if(s.gunArmMaskL&2u){
+                    b.elbowCue[side]=hevr::unit(hevr::V{s.gunArmL[1][3],s.gunArmL[1][7],s.gunArmL[1][11]}-b.wrist[side],{});
+                    b.elbowCueOk[side]=hevr::len(b.elbowCue[side])>.5f;
+                }
             }
             b.valid = hevr::finite(b.root) && hevr::finite(b.head) && hevr::finite(b.zone)
                 && hevr::finite(b.velocity) && hevr::len(b.forward) > .5f
                 && hevr::len(b.head - b.root) < 120.f;
+            // Visual-only legacy walking, sampled once on the game thread.
+            b.bank=bmvr::g_HevrBank;
+            b.tracking22=b.motion22=b.fix23=b.fix24=b.fix26=bmvr::g_HevrBodyTracking;
+            if(b.fix26 && !b.ladder && bmvr::g_Roomscale && !m_MirrorCamActive && s.track.valid && s.track.originLatched){
+                // Same post-RoomscaleFollow stereo sample and world transform as the gloves.
+                b.roomHead=hevr::xy(vec(ControllerTrackingToWorld(s.body,s.track.hmdPos,&s.track)));
+                // Absolute tracking XY is independent of the moving BMVR zero.
+                if(std::isfinite(m_VRScale)&&m_VRScale>0.f){
+                    b.roomCm=hevr::xy(vec(s.track.hmdPos))*(100.f/m_VRScale);
+                    b.roomOn=hevr::finite(b.roomHead)&&hevr::finite(b.roomCm);
+                }
+                b.stickMove=std::fabs(m_WalkForward.load(std::memory_order_acquire))+
+                    std::fabs(m_WalkSide.load(std::memory_order_acquire))>.05f;
+            }
+            if(b.fix24 && b.ladder){
+                Vector rung{},rail{};
+                if(bmvr::ladders::NearestRung(m_CurrentMapName.c_str(),origin+Vector(0,0,48),64.f,rung,nullptr,&rail)){
+                    auto face=hevr::xy(vec(rung-origin));
+                    auto along=hevr::unit(hevr::xy(vec(rail)),{});
+                    face=face-along*hevr::dot(face,along);
+                    if(hevr::finite(face)&&hevr::len(face)>2.f)b.rungFace=hevr::unit(face);
+                }
+            }
+            if(b.fix23){
+                // Same presentation shift as the ladder view, including its exit decay.
+                b.ladderShift={m_LadderView.shift.x,m_LadderView.shift.y,m_LadderView.offset};
+            }
+            if(b.tracking22&&s.track.valid&&s.track.originLatched){
+                // Tracking translation only: no EyeZ/pitch term or gesture-zone offset.
+                Vector delta=s.track.hmdPos-s.track.zero;
+                PivotYaw(delta,s.track.yaw);
+                b.physicalLean=hevr::xy(vec(delta));b.leanValid=hevr::finite(b.physicalLean);
+                b.virtualYaw=s.track.yaw;
+            }
+            b.stretch=bmvr::g_HevrStretch;
+            b.neutral=bmvr::g_HevrNeutral;
+            b.stains=bmvr::g_HevrStains;
+            if(s.track.valid&&s.track.originLatched&&m_VRScale>0.f){
+                float cm=bmvr::g_HevrHeightCm;
+                if(cm==0)cm=s.track.zero.z*100.f/m_VRScale;
+                if(bmvr::g_HevrScale)
+                    b.scale=hevr::fittedBodyScale(cm,s.track.heightUnits*100.f/m_VRScale);
+                if(bmvr::g_HevrTiptoe)b.rise=s.track.hmdPos.z-s.track.zero.z;
+            }
+            b.showArms=bmvr::g_HevrShowArms;
+            b.ladderClearance=bmvr::g_HevrLegacyWalking&&bmvr::g_HevrLadderClearance;
+            b.chestClearance=bmvr::g_HevrChestClearance;
+            b.adaptiveReach=bmvr::g_HevrAdaptiveReach;
+            b.showChestInAir=bmvr::g_HevrShowChestInAir;
+            b.refineBend=bmvr::g_HevrRefineBend;
+            // Scaling already accounts for the offset. Avoid a second pelvis correction.
+            if(!bmvr::g_HevrScale&&bmvr::g_HevrCalibrateHeight&&s.track.valid&&std::isfinite(s.track.heightUnits)&&std::isfinite(m_VRScale)&&m_VRScale>0.f)
+                b.heightReferenceCorrection=std::clamp(.12f*m_VRScale-s.track.heightUnits,-24.f,24.f);
+            b.backset=bmvr::g_HevrBodyBackset;
+            b.sideTrim=bmvr::g_HevrBodySide;
+            b.heightTrim=bmvr::g_HevrBodyHeight;
+            b.legacyCrouch=bmvr::g_HevrLegacyCrouch;
+            b.legacyHipPlant=bmvr::g_HevrLegacyWalking;
+            b.lookDown=std::sin(DEG2RAD(s.viewAngles.x));
+            if (b.valid && (b.legacyCrouch||b.tracking22))
+            {
+                Vector engineEye{};
+                if (m_Game->LocalPlayerEyePosition(engineEye))
+                {
+                    b.eyeHeight=engineEye.z-origin.z;
+                    b.eyeHeightValid=std::isfinite(b.eyeHeight)&&b.eyeHeight>=8.f&&b.eyeHeight<=100.f;
+                }
+                // Same recenter reference as BMVR's physical crouch, from the
+                // current immutable tracking snapshot rather than live HMD.
+                if (s.track.valid && s.track.originLatched && m_VRScale>0.f)
+                {
+                    b.physicalDropCm=(s.track.zero.z-s.track.hmdPos.z)/m_VRScale*100.f;
+                    b.crouchThresholdCm=bmvr::g_PhysicalCrouchDropCm;
+                    b.physicalDropValid=std::isfinite(b.physicalDropCm);
+                }
+            }
+            if (b.valid && b.carrier>0 && bmvr::g_HevrLegacyWalking)
+            {
+                Vector support{};
+                if (m_Game->GetEntityAbsOrigin(m_Game->GetClientEntity(b.carrier),support))
+                {
+                    b.carrierOrigin=vec(support);
+                    b.carrierOriginValid=hevr::finite(b.carrierOrigin);
+                }
+            }
+            b.engineWalk.requested=b.ladder?bmvr::g_HevrLegacyWalking:(b.crouch?b.legacyCrouch:bmvr::g_HevrLegacyWalking);
+            b.engineWalk.required=bmvr::g_HevrRequireEngineWalking;
+            if (b.valid && b.engineWalk.requested && !b.ladder)
+            {
+                static_assert(Offsets::kMaxStudioBones == 128, "HEVR capture size");
+                auto* player = m_Game->GetLocalPlayerEntity();
+                const char* model = m_Game->GetEntityModelName(player);
+                if (model && model[0])
+                {
+                    std::snprintf(b.engineWalk.model, sizeof(b.engineWalk.model), "%.127s", model);
+                    b.engineWalk.captured = m_Game->ClientSetupBones(player, b.engineWalk.bone);
+                }
+            }
             // Two conservative support-plane probes. The solver uses these
             // normals and world-space foot contacts, not synthetic lab terrain.
             // No raycast runs on the material thread.
@@ -15971,6 +16533,54 @@ void VR::NoteViewmodelDrawsForSync(int vmLeft, int vmRight, double pairMs)
     }
 }
 
+bool VR::HeldDoorForDraw(int h, HeldDoorPose& p) const
+{
+    if (h < 0 || h > 1)
+        return false;
+    if (const HandDrawSnap* snap = t_HandSnap)
+    {
+        if (!snap->doorOk[h])
+            return false;
+        p = snap->door[h];
+        return true;
+    }
+    if (m_ValvePin[h].valid && m_ValvePin[h].tram)
+    {
+        TramLever::Pose t;
+        if (!TramLever::Now(m_Game, t) || t.index != m_ValvePin[h].index)
+            return false;
+        p.index = t.index;
+        p.hinge = t.pivot;
+        p.ang = t.ang;
+        p.grip = t.grip;
+        p.out = t.out;
+        // Palm down (user 2026-12-22): the bar runs toward the thumb, so toward the player's
+        // middle. The tilt round the bar stays the controller's, as on rungs and the power
+        // switch. Both hands on it: side by side.
+        p.bar = h == 0 ? t.bar * -1.f : t.bar;
+        if (m_ValvePin[1 - h].valid && m_ValvePin[1 - h].tram)
+            p.grip = p.grip - p.bar * 2.f;
+        return true;
+    }
+    if (m_ValvePin[h].valid && m_ValvePin[h].gun)
+    {
+        MountedGun::Pose g;
+        if (!MountedGun::Now(g) || g.index != m_ValvePin[h].index)
+            return false;
+        p.index = g.index;
+        p.hinge = g.pivot;
+        p.grip = g.Point(m_ValvePin[h].gunHandle, m_ValvePin[h].gunLocal);
+        p.out = g.back;
+        p.bar = g.up;   // thumb up on the upright spade grips
+        return true;
+    }
+    const ValvePin& pin = m_ValvePin[h];
+    if (!pin.valid || (!pin.door && !pin.leverDraw))
+        return false;
+    Vector hand{};
+    return DrawHandWorld(h, hand) && (pin.door ? HeldDoorNow(h, hand, p) : HeldLeverNow(h, hand, p));
+}
+
 void VR::MenuDrawBody(Vector& body, float& rotationOffsetY) const
 {
     // MC: the render thread draws frame N while the game thread has moved the
@@ -16060,6 +16670,13 @@ bool VR::HudValuesForDraw(int& health, int& armor, int& clip, int& reserve, int&
     }
     health = armor = clip = reserve = secondary = air = -1;
     return m_Game && m_Game->ReadWristHudValues(health, armor, clip, reserve, secondary, air);
+}
+
+int VR::HudHazardsForDraw() const
+{
+    if (const HandDrawSnap* snap = t_HandSnap)
+        return snap->hudHazards;
+    return m_Game ? m_Game->RecentHazardMask() : 0;
 }
 
 bool VR::ReloadGhostForDraw(ReloadGhost::GhostFrame& out) const
@@ -16153,6 +16770,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
     // over the lower half of the lens).
     // The game's own arms are acting out a scene: no second pair next to them.
     const bool gameArms = GameArmsShown();
+    const bool lensPass = drawGloves && !m_ScopeZoomActive;
     if (m_ScopeZoomActive || gameArms)
         drawGloves = false;
 
@@ -16290,37 +16908,15 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
     }
     w = desc.Width;
     h = desc.Height;
-    // gbmatch paints an HMD frustum into 16:9 pixels. Use the HMD aspect so
-    // glove projection matches the anamorphic scene that squash-blits to the eye.
-    const float pixelAspect = (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : m_Aspect;
-    // OffCenterEyes: project into the union frustum (WorldRenderFov,
-    // m_OffCenterAspect), then remap to this eye's sub-rectangle.
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : (bmvr::UseGbMatchViewLock() && m_Aspect > 0.1f) ? m_Aspect : pixelAspect;
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * 3.14159265f / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
     {
         device->Release();
         return false;
     }
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
-
-    auto project = [&](const Vector& world, float& sx, float& sy) -> bool {
-        const Vector delta = world - eyeOrig;
-        const float z = delta.Dot(fwd);
-        if (z < 4.f)
-            return false;
-        const float x = delta.Dot(right);
-        const float y = delta.Dot(up);
-        const float ndcX = (x / z) / tanHalf * ocSx + ocOx;
-        const float ndcY = ((y / z) * aspect) / tanHalf * ocSy + ocOy;
-        sx = (ndcX * 0.5f + 0.5f) * static_cast<float>(w);
-        sy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(h);
-        return sx > -40.f && sy > -40.f
-            && sx < static_cast<float>(w) + 40.f && sy < static_cast<float>(h) + 40.f;
-    };
+    const float aspect = ep.aspect, projFov = ep.fov, tanHalf = ep.tanHalf;
+    const float ocSx = ep.sx, ocOx = ep.ox, ocSy = ep.sy, ocOy = ep.oy;
+    auto project = [&](const Vector& world, float& sx, float& sy) { return ep.ProjectVisible(world, sx, sy, 40.f); };
 
     IDirect3DSurface9* oldRt = nullptr;
     IDirect3DSurface9* oldDepth = nullptr;
@@ -16493,6 +17089,9 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             device->SetDepthStencilSurface(nullptr);
     };
 
+    // Clip planes of the frame being drawn (the live members can be the next one's).
+    const float eyeZNear = snap ? snap->zNear : m_StereoZNear;
+    const float eyeZFar = snap ? snap->zFar : m_StereoZFar;
     auto applyHandOverlayState = [&]() {
         device->SetVertexShader(nullptr);
         device->SetPixelShader(nullptr);
@@ -16706,11 +17305,12 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                     sy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(h);
                     return true;
                 };
-                Vert lines[2200];
+                constexpr int kMaxVerts = 12000;
+                static thread_local Vert lines[kMaxVerts];
                 int n = 0;
                 auto line = [&](const Vector& a, const Vector& b, D3DCOLOR c) {
                     float ax, ay, bx, by;
-                    if (n + 2 > 2200 || !toEye(a, ax, ay) || !toEye(b, bx, by))
+                    if (n + 2 > kMaxVerts || !toEye(a, ax, ay) || !toEye(b, bx, by))
                         return;
                     lines[n++] = { ax, ay, 0.f, 1.f, c };
                     lines[n++] = { bx, by, 0.f, 1.f, c };
@@ -16733,7 +17333,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                     for (int i = 0; i < 8; ++i)
                         line(corner(s, h, i), corner(e, h, i), col);
                 };
-                for (int i = 0; i < cd.count && i < 16; ++i)
+                for (int i = 0; i < cd.count && i < CollisionDebug::kMaxSweeps; ++i)
                 {
                     const CollisionDebug::Sweep& sw = cd.sweeps[i];
                     D3DCOLOR col = D3DCOLOR_XRGB(40, 255, 40);
@@ -16745,8 +17345,13 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                     case CollisionDebug::HandTracked: col = D3DCOLOR_XRGB(255, 255, 255); break;
                     case CollisionDebug::HandProxy: col = D3DCOLOR_XRGB(255, 220, 0); break;
                     case CollisionDebug::Arm: col = D3DCOLOR_XRGB(120, 160, 255); break;
+                    case CollisionDebug::Lower: col = D3DCOLOR_XRGB(110, 90, 60); break;
+                    case CollisionDebug::Push: col = D3DCOLOR_XRGB(255, 150, 0); break;
+                    case CollisionDebug::Drag: col = D3DCOLOR_XRGB(255, 80, 220); break;
                     default: break;
                     }
+                    if (sw.kind == CollisionDebug::Push || sw.kind == CollisionDebug::Drag)
+                        box(sw.s, 0.4f, col);
                     if (sw.half <= 0.f)
                     {
                         line(sw.s, sw.e, col);
@@ -16759,19 +17364,21 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                         line(sw.hitPos, sw.hitPos + sw.hitNormal * 8.f, D3DCOLOR_XRGB(255, 150, 0));
                     }
                 }
-                // Free hands (no weapon in them): the palm box where the
-                // controller has it (white), where it is drawn when a surface
-                // holds it (yellow), and the arm to it.
+                // Free hands (no weapon in them): the hand's boxes where it is
+                // drawn, yellow while a surface holds it off the controller
+                // (then the palm's where the controller has it, white), and the
+                // arm to it.
                 for (int i = 0; i < 2; ++i)
                 {
                     if (!fhFresh[i])
                         continue;
                     const FreeHandDebug& d = fhd[i];
-                    const float hb = d.half;
-                    box(d.target, hb, D3DCOLOR_XRGB(255, 255, 255));
-                    if ((d.proxy - d.target).LengthSqr() > 0.25f)
-                        box(d.proxy, hb, D3DCOLOR_XRGB(255, 220, 0));
-                    line(d.chest, d.proxy, d.armBlocked ? D3DCOLOR_XRGB(255, 40, 40) : D3DCOLOR_XRGB(120, 160, 255));
+                    const bool off = (d.proxy - d.target).LengthSqr() > 0.01f;
+                    for (int k = 0; k < d.shape.n; ++k)
+                        box(d.proxy + d.shape.at[k], d.shape.half[k], off ? D3DCOLOR_XRGB(255, 220, 0) : D3DCOLOR_XRGB(255, 255, 255));
+                    if (off)
+                        box(d.target + d.shape.at[0], d.shape.half[0], D3DCOLOR_XRGB(255, 255, 255));
+                    line(d.chest, d.proxy + d.shape.at[0], d.armBlocked ? D3DCOLOR_XRGB(255, 40, 40) : D3DCOLOR_XRGB(120, 160, 255));
                 }
                 for (int hh = 0; hh < 2; ++hh)
                 {
@@ -16826,7 +17433,11 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
         static int s_lines;
         const bool beamRecent = bmvr::AimLaserBeamOn() && (stereoEye == 1 || stereoEye == 2) && s_lastDrawn[stereoEye]
             && GetTickCount() - s_lastDrawn[stereoEye] < 300;
-        if (SettingsPanelOpen() || WeaponMenuOpen())
+        // RPG laser guiding: the game's own dot (at the gun's laser point,
+        // hooks.cpp dSpriteQuad) is the only mark; no beam, aim marker or
+        // ring from the mod (user 2026-12-18).
+        const bool rpgGameDot = ViewmodelIsRpg() && RpgLaserActive();
+        if (SettingsPanelOpen() || WeaponMenuOpen() || rpgGameDot)
             s_lastDrawn[1] = s_lastDrawn[2] = 0;
         else if (!gameArms
             && ((snap ? (aimBeamValid || aimCrosshairValid) : AimCrosshairVisible()) || RpgLockRingVisible() || beamRecent))
@@ -16863,8 +17474,8 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             // Beam and dot are depth-tested against the eye's scene depth
             // (world + gun, as for the gloves), so the gun hides them. Depth
             // as the eye projection writes it: f/(f-n) - n*f/((f-n)*z).
-            const float zn = (m_StereoZNear > 0.01f) ? m_StereoZNear : 7.f;
-            const float zf = (m_StereoZFar > zn + 1.f) ? m_StereoZFar : 28377.f;
+            const float zn = (eyeZNear > 0.01f) ? eyeZNear : 7.f;
+            const float zf = (eyeZFar > zn + 1.f) ? eyeZFar : 28377.f;
             auto depthAt = [&](float z) { return zf / (zf - zn) - (zn * zf) / ((zf - zn) * z); };
             const bool sceneDepth = gloveDepth
                 && (gloveDepth == oldDepth
@@ -16973,7 +17584,33 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             float cx = 0.f, cy = 0.f;
             if (aimCrosshairValid && project(havePoints ? dotNow : aimCrosshairWorld, cx, cy))
             {
-                if (bmvr::g_VrCrosshairDot)
+                const DWORD worldDotMs = m_AimDotWorldDrawnMs.load(std::memory_order_relaxed);
+                const bool worldDot = bmvr::g_VrAimDotWorld && worldDotMs && GetTickCount() - worldDotMs < 250;
+                if (worldDot && bmvr::g_AimDebug && (stereoEye == 1 || stereoEye == 2))
+                {
+                    // Lag check: the world dot (game thread, translucent pass) vs the
+                    // point the overlay would use (frame snapshot), per eye.
+                    static double s_sum[3], s_max[3];
+                    static int s_n[3], s_lines;
+                    const float d = (m_AimDotWorldLast[stereoEye] - (havePoints ? dotNow : aimCrosshairWorld)).Length();
+                    const float z = (std::max)(4.f, ((havePoints ? dotNow : aimCrosshairWorld) - eyeOrig).Length());
+                    const double mrad = 1000.0 * d / z;
+                    s_sum[stereoEye] += mrad;
+                    s_max[stereoEye] = (std::max)(s_max[stereoEye], mrad);
+                    if (++s_n[stereoEye] >= 90 && s_lines < 200)
+                    {
+                        ++s_lines;
+                        Game::logMsg("world dot vs overlay point e%d: mean %.2f max %.2f mrad over %d frames",
+                            stereoEye, s_sum[stereoEye] / s_n[stereoEye], s_max[stereoEye], s_n[stereoEye]);
+                        s_sum[stereoEye] = s_max[stereoEye] = 0.0;
+                        s_n[stereoEye] = 0;
+                    }
+                }
+                if (worldDot && !(stereoEye >= 0 && stereoEye < 3 && m_AimDotWorldDisc[stereoEye].load(std::memory_order_relaxed)))
+                {
+                    // Drawn in the world this frame (hooks.cpp DrawWorldAimDot), without the disc on top.
+                }
+                else if (bmvr::g_VrCrosshairDot)
                 {
                     float scale = bmvr::g_VrCrosshairScale;
                     if (!(scale > 0.05f) || scale > 8.f)
@@ -16989,7 +17626,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                     const float pulled = (std::max)(zn + 0.5f, z - (1.5f + 0.01f * z));
                     beginSceneDepth();
                     DrawAimDot(device, cx, cy, (std::max)(floorPx, 0.25f * scale * pxPerHu / z),
-                        sceneDepth ? depthAt(pulled) : 0.f);
+                        sceneDepth ? depthAt(pulled) : 0.f, !worldDot);
                     endSceneDepth();
                 }
                 else
@@ -17021,6 +17658,17 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
     }
     else if (stereoEye == 2)
         bmvr::EndRisky(L"hand_overlay");
+
+    if (snap && snap->scopeBoneOk && lensPass && gloveDepth && (stereoEye == 1 || stereoEye == 2)
+        && snap->scopePicOn && m_D9ScopeTexture && bmvr::g_ScopePipLens)
+    {
+        device->SetDepthStencilSurface(gloveDepth);
+        applyHandOverlayState();
+        const float ndc[6] = { ocSx / tanHalf, ocOx, aspect / tanHalf * ocSy, ocOy, 0.f, 0.f };
+        DrawScopeLens(device, stereoEye, snap->scopeBone, snap->eyeOrig, fwd, right, up, ndc, eyeZNear, eyeZFar, snap->scopePicBlend, w, h);
+        device->SetFVF(0);
+        restoreEngineDrawState();
+    }
 
     bool drewGloves = false;
     if (drawGloves && bmvr::TryVrGloves() && bmvr::g_VrHandsGlovesEnabled && (m_HasHevSuit || g_VrGloves.HasBareHands()))
@@ -17087,8 +17735,8 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             rightOk,
             toWorld(rightPos),
             rightAng,
-            m_StereoZNear,
-            m_StereoZFar,
+            eyeZNear,
+            eyeZFar,
             stereoEye == 0,
             (snap && snap->nativeBody.valid && (stereoEye == 1 || stereoEye == 2)) ? &snap->nativeBody : nullptr,
             nativeDepthBound && gloveDepth && ((stereoEye == 1 && gloveDepth == m_D9LeftEyeDepthSurface)
@@ -17102,7 +17750,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                 (gloveDepth && (gloveDepth == oldDepth
                     || (stereoEye == 1 && gloveDepth == m_D9LeftEyeDepthSurface)
                     || (stereoEye == 2 && gloveDepth == m_D9RightEyeDepthSurface))) ? 1 : 0,
-                m_StereoZNear, m_StereoZFar);
+                eyeZNear, eyeZFar);
             ++s_gloveDepthLog;
         }
     }
@@ -17479,14 +18127,9 @@ void VR::DrawDamageFlash(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h
     const float edgeA = std::clamp(bmvr::g_DamageFlashStrength * m_DmgFlashLevel * rise * fall, 0.f, 1.f);
     if (edgeA < 0.004f)
         return;
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : static_cast<float>(w) / static_cast<float>(h);
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * 3.14159265f / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;   // head-fixed: only the field of view is used
+    if (!MakeEyeProjection(stereoEye, w, h, Vector(), Vector(), Vector(), Vector(), ep))
         return;
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
 
     // Rings in view-tangent space (head-fixed, matches the off-centre eye
     // projection): centre at half strength, full strength from tan 1.0 out
@@ -17499,8 +18142,8 @@ void VR::DrawDamageFlash(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h
         const float ang = static_cast<float>(seg) * (6.2831853f / kSeg);
         const float tx = cosf(ang) * radius[ring];
         const float ty = sinf(ang) * radius[ring];
-        const float ndcX = tx / tanHalf * ocSx + ocOx;
-        const float ndcY = ty * aspect / tanHalf * ocSy + ocOy;
+        const float ndcX = tx / ep.tanHalf * ep.sx + ep.ox;
+        const float ndcY = ty * ep.aspect / ep.tanHalf * ep.sy + ep.oy;
         const int a = static_cast<int>(edgeA * alphaMul[ring] * 255.f + 0.5f);
         return Vert{ (ndcX * 0.5f + 0.5f) * static_cast<float>(w),
             (-ndcY * 0.5f + 0.5f) * static_cast<float>(h), 0.f, 1.f,
@@ -17578,27 +18221,10 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
             }
         }
     }
-    const float aspect = m_OffCenterActive ? m_OffCenterAspect
-        : (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : m_Aspect;
-    const float projFov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(aspect);
-    const float tanHalf = tanf(projFov * 0.5f * 3.14159265f / 180.f);
-    if (!(tanHalf > 0.01f))
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
         return;
-    float ocSx = 1.f, ocOx = 0.f, ocSy = 1.f, ocOy = 0.f;
-    OffCenterNdc(stereoEye, ocSx, ocOx, ocSy, ocOy);
-    auto project = [&](const Vector& world, float& sx, float& sy) -> bool {
-        const Vector delta = world - eyeOrig;
-        const float z = delta.Dot(fwd);
-        if (z < 4.f)
-            return false;
-        const float x = delta.Dot(right);
-        const float y = delta.Dot(up);
-        const float ndcX = (x / z) / tanHalf * ocSx + ocOx;
-        const float ndcY = ((y / z) * aspect) / tanHalf * ocSy + ocOy;
-        sx = (ndcX * 0.5f + 0.5f) * static_cast<float>(w);
-        sy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(h);
-        return sx > -80.f && sy > -80.f && sx < static_cast<float>(w) + 80.f && sy < static_cast<float>(h) + 80.f;
-    };
+    auto project = [&](const Vector& world, float& sx, float& sy) { return ep.ProjectVisible(world, sx, sy, 80.f); };
 
     auto panelWorld = [](const HudPanel& p, float u, float v) {
         return p.ul + p.xaxis * u + p.yDown * v;
@@ -17713,19 +18339,8 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
             || !project(panelWorld(p, x + iw, y + ih), x11, y11))
             return;
         flushQuads();
-        device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-        device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-        device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        device->SetTexture(0, tex);
-        device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-        device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-        device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        VR::SetLinearClampSampler(device);
+        VR::BindOverlayTexture(device, tex);
         HudVertTex verts[4] = {
             { x00, y00, 0.f, 1.f, tint, 0.f, 0.f },
             { x10, y10, 0.f, 1.f, tint, 1.f, 0.f },
@@ -17842,6 +18457,33 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
         drawValueIcon(p, x0, yTop, cell, fieldW, rowH, iconS, value, color, backing, icon, digits);
     };
 
+    // Hazard icons (fire, freezing, shock, poison, radiation) as the flat HUD's damage
+    // icons, while the player was hurt by one in the last seconds. They share the air
+    // reading's row (user 2026-12-22): air first, then the icons; on land the icons alone.
+    struct HazardIcon { int bit; const char* vtf; };
+    static constexpr HazardIcon kHazardIcons[] = {
+        { Game::kHazardBurn, "damage_burn.vtf" }, { Game::kHazardFreeze, "damage_paralyze.vtf" },
+        { Game::kHazardShock, "damage_shock.vtf" }, { Game::kHazardPoison, "damage_poison.vtf" },
+        { Game::kHazardRadiation, "damage_radiation.vtf" },
+    };
+    const int hazards = HudHazardsForDraw();
+    int hazardCount = 0;
+    for (const HazardIcon& hz : kHazardIcons)
+        hazardCount += (hazards & hz.bit) ? 1 : 0;
+    // Rows of the health panel: health, armor, air + hazards.
+    const bool showArmor = armor >= 0 && armor <= 200;
+    const bool showAir = air >= 0 && air <= 100;
+    const bool showStatusRow = showAir || hazardCount > 0;
+    const int healthRows = 1 + (showArmor ? 1 : 0) + (showStatusRow ? 1 : 0);
+    // Width of that air + hazards line for a row height and panel width (the panel's own
+    // gaps: 0.04 W icon gap, 0.06 W between air and the icons); like the number rows it may
+    // run wider than the square panel.
+    auto statusLineWidth = [&](float rowH, float W) {
+        const float airW = showAir ? rowH * (18.f / 7.f) + 0.04f * W + rowH : 0.f;
+        return airW + (showAir && hazardCount ? 0.06f * W : 0.f)
+            + hazardCount * rowH + (hazardCount > 1 ? (hazardCount - 1) * 0.04f * W : 0.f);
+    };
+
     if (health >= 0 && health <= 200)
     {
         const bool offOk = rightDominant ? leftOk : rightOk;
@@ -17883,9 +18525,10 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
                     const float gapExtra = bmvr::g_AmmoHudHealthGap * W;
                     if (side == 1 || side == 2)
                     {
-                        const int rows = 1 + ((armor >= 0 && armor <= 200) ? 1 : 0) + ((air >= 0 && air <= 100) ? 1 : 0);
+                        const int rows = healthRows;
                         const float hRowH = (W - 0.16f * W - 0.06f * W * static_cast<float>(rows - 1)) / static_cast<float>(rows);
-                        const float healthW = hRowH * (18.f / 7.f) + 0.04f * W + hRowH;
+                        const float healthW = (std::max)(hRowH * (18.f / 7.f) + 0.04f * W + hRowH,
+                            showStatusRow ? statusLineWidth(hRowH, W) : 0.f);
                         const float primaryH = (W - 0.16f * W - 0.06f * W) * 0.62f;
                         const float lowerH = (W - 0.16f * W - 0.06f * W) - primaryH;
                         const float ammoPrimaryW = primaryH * (18.f / 7.f) + 0.04f * W + primaryH;
@@ -17926,9 +18569,7 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
             }
             if (handPanel.valid && !HudIsBackfacing(handPanel, eyeOrig))
             {
-                const bool showArmor = armor >= 0 && armor <= 200;
-                const bool showAir = air >= 0 && air <= 100;
-                const int rows = 1 + (showArmor ? 1 : 0) + (showAir ? 1 : 0);
+                const int rows = healthRows;
                 const float pad = handPanel.width * 0.08f;
                 const float gap = handPanel.width * 0.06f;
                 const float rowH = (handPanel.height - 2.f * pad - gap * static_cast<float>(rows - 1))
@@ -17947,12 +18588,27 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
                         bmvr::AcquireHudIcon(device, "hud_hev_overlay.vtf"));
                     y += rowH + gap;
                 }
-                if (showAir)
+                if (showStatusRow)
                 {
-                    const bool lowAir = air <= 25;
-                    layoutRow(handPanel, pad, y, rowH, cell, air,
-                        lowAir ? red : theme, healthZeros ? (lowAir ? redBack : themeBack) : 0,
-                        bmvr::AcquireHudIcon(device, "damage_drown.vtf"));
+                    // Air (digits + drown icon) and the hazard icons, centred as one line.
+                    const float iconGap = handPanel.width * 0.04f;
+                    const float airFieldW = 3.f * 6.f * cell;
+                    float x = pad + (handPanel.width - 2.f * pad - statusLineWidth(rowH, handPanel.width)) * 0.5f;
+                    if (showAir)
+                    {
+                        const bool lowAir = air <= 25;
+                        drawValueIcon(handPanel, x, y, cell, airFieldW, rowH, rowH, air,
+                            lowAir ? red : theme, healthZeros ? (lowAir ? redBack : themeBack) : 0,
+                            bmvr::AcquireHudIcon(device, "damage_drown.vtf"));
+                        x += airFieldW + iconGap + rowH + gap;
+                    }
+                    for (const HazardIcon& hz : kHazardIcons)
+                    {
+                        if (!(hazards & hz.bit))
+                            continue;
+                        panelIcon(handPanel, bmvr::AcquireHudIcon(device, hz.vtf), x, y, rowH, rowH, red);
+                        x += rowH + iconGap;
+                    }
                 }
             }
         }
@@ -18450,8 +19106,13 @@ void VR::ClassifyViewmodel(const char* modelName, ViewmodelClass& out)
     { out.ox = 9.f; out.oy = 8.f; out.oz = -9.5f; out.ax = -1.5f; out.ay = -4.5f; out.numpadKey = "shotgun"; }
     else if (has("crossbow"))
     { out.ox = 12.5f; out.oy = 11.35f; out.oz = -13.f; out.ax = 1.5f; out.ay = -3.5f; out.az = -3.f; out.numpadKey = "crossbow"; out.crossbow = true; }
+    // RPG yaw -3: its idle points the tube 2.99 deg left of straight ahead
+    // (vm_autopose reference "muzzle" yaw), so the laser, which runs along
+    // the aim from the muzzle, met the wall right of the tube (user
+    // 2026-12-18, confirmed in the headset). Turns about the controller: the
+    // hand stays put.
     else if (has("rpg") || has("rocket"))
-    { out.ox = 12.f; out.oy = 10.5f; out.oz = -6.5f; out.ax = -1.f; out.numpadKey = "rpg"; }
+    { out.ox = 12.f; out.oy = 10.5f; out.oz = -6.5f; out.ax = -1.f; out.ay = -3.f; out.numpadKey = "rpg"; }
     else if (has("gauss") || has("tau"))
     { out.ox = 15.f; out.oy = 11.5f; out.oz = -16.5f; out.ax = -5.5f; out.ay = -8.f; out.numpadKey = "gauss"; }
     else if (has("egon") || has("gluon"))
@@ -18644,7 +19305,8 @@ void VR::RefreshHeldWeaponState()
     // Also with empty hands (held = false): the game's own hands are the
     // put-away gun's viewmodel, which goes with the weapon.
     C_BaseEntity* active = m_Game ? m_Game->GetActiveWeaponEntity() : nullptr;
-    const bool weaponHolstered = active && GrabControllerRecentlyActive() && m_Game->EntityNoDraw(active);
+    // The same on a mounted gun: the game puts the weapon away for it.
+    const bool weaponHolstered = active && (GrabControllerRecentlyActive() || m_OnGun) && m_Game->EntityNoDraw(active);
     if (weaponHolstered != EngineOffHand::g_GameHandsHolstered.load(std::memory_order_relaxed))
     {
         EngineOffHand::g_GameHandsHolstered.store(weaponHolstered, std::memory_order_relaxed);
@@ -18759,8 +19421,11 @@ void VR::ApplyGunWeight()
     else if (key == "crossbow") w0 = 15.f;
     else if (key == "rpg" || key == "gauss" || key == "gluon") w0 = 13.f;
     const float amount = std::clamp(bmvr::g_GunWeight, 0.f, 2.f);
+    // Stays on while the weapon wheel is open (user 2026-12-17: a long gun drawn from the
+    // wheel showed weightless, without droop, and sagged when the wheel closed). The wheel
+    // reads the hand's position only (WeaponMenuHandPosAbs), not this basis.
     const bool on = amount > 0.01f && w0 > 0.f && !m_EmptyHands && m_HasHeldWeapon
-        && m_RightControllerTrackingValid && !IsMenuUp() && !WeaponMenuOpen();
+        && m_RightControllerTrackingValid && !IsMenuUp();
     static bool s_logOn = false;
     static std::string s_logKey;
     if (on != s_logOn || (on && key != s_logKey))
@@ -18779,6 +19444,8 @@ void VR::ApplyGunWeight()
         m_GunWeightSim = false;
         m_GunWeightLive.store(false, std::memory_order_relaxed);
         m_GunWeightKickDeg.store(0.f, std::memory_order_relaxed);
+        m_GunWeightHold = Vector(0.f, 0.f, 0.f);
+        m_GunWeightPrevAimValid = false;
         return;
     }
 
@@ -18808,6 +19475,9 @@ void VR::ApplyGunWeight()
         }
     }
 
+    // The gun hand's aim (with droop) before the release hold turns it.
+    const Vector aimRaw[3] = { Tt[0], Tt[1], Tt[2] };
+
     Vector* S = m_GunWeightBasis;
     if (!m_GunWeightSim || key != m_GunWeightKey || dt <= 0.f || dt > 0.1f)
     {
@@ -18820,6 +19490,7 @@ void VR::ApplyGunWeight()
         m_GunWeightKickDeg.store(0.f, std::memory_order_relaxed);
         m_GunWeightWasTwoHand = twoHand;
         m_GunWeightReleaseUs = 0;
+        m_GunWeightHold = Vector(0.f, 0.f, 0.f);
     }
     else
     {
@@ -18849,6 +19520,75 @@ void VR::ApplyGunWeight()
                     m_GunWeightAngVel += ax * (dipDeg * level * (3.14159265f / 180.f) * w / 0.44f);
                 Game::logMsg("Gun weight: support hand let go, dip %.1f deg, lift x%.2f (%s)",
                     dipDeg * level, liftScale, key.c_str());
+            }
+        }
+        // Release hold (g_GunWeightReleaseHold, user 2026-12-17): with two hands the gun
+        // aims along the hands' line and the gun hand's wrist is free to drift (mostly up),
+        // so letting go turned the gun onto that drifted aim: a heavy gun went up despite
+        // the droop. Now the gun stays where two hands held it: the target is the wrist's
+        // aim turned by the gap at release; the gap fades out over GunWeightReleaseSec
+        // (smoothstep: a tired wrist lifting it back), and a wrist turn toward the gun takes
+        // up the gap with a share that grows as it closes (30 % -> 100 % of the turn: the
+        // gun answers at once, no dead spot, and is fully on the hand when the gap is gone).
+        if (twoHand)
+            m_GunWeightHold = Vector(0.f, 0.f, 0.f);
+        if (m_GunWeightWasTwoHand && !twoHand)
+        {
+            // Turn taking the wrist's aim onto the gun: sum(T_i x S_i) = 2 sin(a) k.
+            const Vector sx = CrossProduct(Tt[0], S[0]) + CrossProduct(Tt[1], S[1]) + CrossProduct(Tt[2], S[2]);
+            const float cs = (Tt[0].Dot(S[0]) + Tt[1].Dot(S[1]) + Tt[2].Dot(S[2]) - 1.f) * 0.5f;
+            const float sl = sx.Length();
+            const float a = std::atan2(sl * 0.5f, cs);
+            // Muzzle height of the gun vs the wrist's aim (+ = the wrist aims higher,
+            // i.e. the gun went up on letting go before this).
+            const float rise = (std::asin(std::clamp(Tt[0].z, -1.f, 1.f)) - std::asin(std::clamp(S[0].z, -1.f, 1.f))) * 57.2957795f;
+            const bool hold = bmvr::g_GunWeightReleaseHold && sl > 1e-6f && a > 0.2f * 3.14159265f / 180.f
+                && a < 30.f * 3.14159265f / 180.f;
+            m_GunWeightHold = hold ? sx * (a / sl) : Vector(0.f, 0.f, 0.f);
+            m_GunWeightHoldStart = hold ? a : 0.f;
+            m_GunWeightHoldT = 0.f;
+            static int s_holdLines = 0;
+            if (s_holdLines < 60)
+            {
+                ++s_holdLines;
+                Game::logMsg("Gun weight: letting go, gun hand aims %.1f deg from the gun (muzzle %+.1f deg %s), %s (%s)",
+                    a * 57.2957795f, rise, rise >= 0.f ? "higher" : "lower",
+                    hold ? "held, eases over the set time" : (bmvr::g_GunWeightReleaseHold ? "not held (out of range)" : "hold off"),
+                    key.c_str());
+            }
+        }
+        if (!twoHand && m_GunWeightHoldStart > 0.f && m_GunWeightHold.LengthSqr() > 0.f)
+        {
+            float mag = m_GunWeightHold.Length();
+            Vector k = m_GunWeightHold * (1.f / mag);
+            // Wrist turn since last frame toward the gun (sum(P_i x T_i) / 2 = sin(a) k).
+            if (m_GunWeightPrevAimValid)
+            {
+                const Vector dW = (CrossProduct(m_GunWeightPrevAim[0], aimRaw[0]) + CrossProduct(m_GunWeightPrevAim[1], aimRaw[1])
+                    + CrossProduct(m_GunWeightPrevAim[2], aimRaw[2])) * 0.5f;
+                const float along = dW.Dot(k);
+                if (along > 0.f)
+                {
+                    const float follow = std::clamp(1.f - 0.7f * mag / m_GunWeightHoldStart, 0.3f, 1.f);
+                    mag = (std::max)(0.f, mag - along * (1.f - follow));
+                }
+            }
+            // Fade over time: smoothstep from 1 to 0 over GunWeightReleaseSec.
+            auto remain = [](float t) { t = std::clamp(t, 0.f, 1.f); return 1.f - t * t * (3.f - 2.f * t); };
+            const float r0 = remain(m_GunWeightHoldT);
+            m_GunWeightHoldT += dt / std::clamp(bmvr::g_GunWeightReleaseSec, 0.25f, 8.f);
+            const float r1 = remain(m_GunWeightHoldT);
+            mag = r0 > 1e-4f ? mag * (r1 / r0) : 0.f;
+            if (mag < 0.02f * 3.14159265f / 180.f || m_GunWeightHoldT >= 1.f)
+            {
+                m_GunWeightHold = Vector(0.f, 0.f, 0.f);
+                m_GunWeightHoldStart = 0.f;
+            }
+            else
+            {
+                m_GunWeightHold = k * mag;
+                for (Vector& v : Tt)
+                    v = rot(v, k, mag);
             }
         }
         m_GunWeightWasTwoHand = twoHand;
@@ -18908,6 +19648,8 @@ void VR::ApplyGunWeight()
                 for (int i = 0; i < 3; ++i)
                     S[i] = Tt[i];
                 m_GunWeightAngVel = Vector(0.f, 0.f, 0.f);
+                m_GunWeightHold = Vector(0.f, 0.f, 0.f);
+                m_GunWeightHoldStart = 0.f;
                 break;
             }
             const Vector err = sl > 1e-6f ? sx * (a / sl) : Vector(0.f, 0.f, 0.f);
@@ -18989,6 +19731,9 @@ void VR::ApplyGunWeight()
         S[2] = CrossProduct(S[1], S[0]);
         VectorNormalize(S[2]);
     }
+    for (int i = 0; i < 3; ++i)
+        m_GunWeightPrevAim[i] = aimRaw[i];
+    m_GunWeightPrevAimValid = true;
     m_GunWeightLive.store(true, std::memory_order_relaxed);
 
     Vector Sw[3] = { S[0], S[1], S[2] };
@@ -19382,10 +20127,17 @@ void VR::ApplyTwoHandWeaponAim()
     // support hand's place in the gun's frame then, turned by how it moves.
     static DWORD s_latchMs = 0;
     static Vector s_latchRel(0.f, 0.f, 0.f);
+    // Rigid hold (XenHandleRigid): the gun's forward / up in the support
+    // controller's frame when it took hold.
+    static Vector s_latchGunF(1.f, 0.f, 0.f), s_latchGunU(0.f, 0.f, 1.f);
+    Vector supF, supR, supU;
+    QAngle::AngleVectors(leftHanded ? m_PhysicalRightAngAbs : m_LeftControllerAngAbs, &supF, &supR, &supU);
     if (!was && m_TwoHandActive)
     {
         s_latchMs = GetTickCount() ? GetTickCount() : 1;
         s_latchRel = Vector(d.Dot(F0), d.Dot(R0), d.Dot(U0));
+        s_latchGunF = Vector(F0.Dot(supF), F0.Dot(supR), F0.Dot(supU));
+        s_latchGunU = Vector(U0.Dot(supF), U0.Dot(supR), U0.Dot(supU));
     }
     const float latchW = [&]() {
         // Side handle (tau / gluon): no blend (user 2026-12-06: the gun and
@@ -19443,6 +20195,111 @@ void VR::ApplyTwoHandWeaponAim()
         return;
     }
 
+    // Tau / gluon: the gun hand's basis turned by a share of the turn from v0 to v1 (about
+    // the gun hand), drawn with the glove on the handle and the ammo panel on the gun (it
+    // stayed on the gun hand's controller while the support hand swung the gun: user
+    // 2026-12-06).
+    auto turnGun = [&](Vector v0, Vector v1, float share) {
+        if (VectorNormalize(v0) <= 0.01f || VectorNormalize(v1) <= 0.01f)
+            return false;
+        const Vector ax = CrossProduct(v0, v1);
+        const float sn = ax.Length();
+        Vector Fx = F0, Ux = U0;
+        if (sn > 1e-5f)
+        {
+            const Vector k = ax * (1.f / sn);
+            const float ang = std::atan2(sn, v0.Dot(v1)) * share;
+            const float c = std::cos(ang), s = std::sin(ang);
+            auto rot = [&](const Vector& p) {
+                return p * c + CrossProduct(k, p) * s + k * (k.Dot(p) * (1.f - c));
+            };
+            Fx = rot(F0);
+            Ux = rot(U0);
+        }
+        Vector Rx = CrossProduct(Fx, Ux);
+        if (VectorNormalize(Fx) <= 0.01f || VectorNormalize(Rx) <= 0.01f)
+            return false;
+        Ux = CrossProduct(Rx, Fx);
+        VectorNormalize(Ux);
+        m_ViewmodelForward = Fx;
+        m_ViewmodelRight = Rx;
+        m_ViewmodelUp = Ux;
+        setGunHud(Fx, Rx, Ux);
+        finishDraw(Fx, Rx, Ux, gx);
+        return true;
+    };
+
+    // Virtual stock (vr_virtual_stock.h). hands = the forward the hands ask for. Gives the
+    // stock point relative to the gun hand, turned like d; false = off. weight 0..1 = how
+    // much of it to use (the gun at the shoulder; the tau / gluon at any height).
+    const float stockLen = bmvr::stock::kLengthM * scale;
+    auto stockPoint = [&](const Vector& hands, Vector& out, float& weight) {
+        const int level = static_cast<int>(bmvr::g_VirtualStock + 0.5f);
+        const bool gunOk = xenHandle ? bmvr::g_VirtualStockXen
+            : (m_VmClass.mp5 || m_VmClass.shotgun || m_VmClass.scoped);
+        const long long nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const float dt = m_StockLastUs ? static_cast<float>(nowUs - m_StockLastUs) * 1e-6f : 0.f;
+        m_StockLastUs = nowUs;
+        if (level <= 0 || !gunOk)
+        {
+            m_Stock.Reset();
+            return false;
+        }
+        if (!was || latchW < 1.f)
+            m_Stock.Reset();
+        const float rotYaw = m_RotationOffsetY.load(std::memory_order_acquire);
+        // Neck pivot as in the body frame: looking around hardly moves it.
+        const Vector neck = m_HmdPosAbs - m_HmdForward * (0.09f * scale) - m_HmdUp * (0.10f * scale);
+        Vector butt = hands * -stockLen;
+        PivotYaw(butt, -rotYaw);
+        butt = gunTracking + butt - neck;
+        const float dist = (butt + Vector(0.f, 0.f, 0.08f * scale)).Length() / scale;
+        const float want = xenHandle ? 1.f : bmvr::stock::ShoulderWeight(dist);
+        const float before = m_Stock.weight;
+        out = m_Stock.Step(butt, dt, scale, bmvr::stock::ForLevel(level), want) + neck - gunTracking;
+        PivotYaw(out, rotYaw);
+        weight = m_Stock.weight;
+        static int s_lines = 0;
+        if (s_lines < 60 && (before < 0.5f) != (weight < 0.5f))
+        {
+            ++s_lines;
+            Game::logMsg("Virtual stock: %s (%s, %s, butt %.2f m from the shoulders)", weight >= 0.5f ? "on" : "off",
+                m_VmClass.numpadKey.c_str(), level >= 2 ? "strong" : "light", dist);
+        }
+        return true;
+    };
+    // Every 2 s while it works: how far it holds the aim off the hands' own (tuning).
+    auto stockLog = [&](const Vector& hands, const Vector& aim, float weight) {
+        static float s_max = 0.f;
+        static DWORD s_nextMs = 0;
+        static int s_lines = 0;
+        const float deg = std::acos(std::clamp(hands.Dot(aim), -1.f, 1.f)) * 57.2957795f;
+        s_max = (std::max)(s_max, deg);
+        if (GetTickCount() < s_nextMs || s_lines >= 300)
+            return;
+        s_nextMs = GetTickCount() + 2000;
+        ++s_lines;
+        Game::logMsg("Virtual stock aim: %s now %.2f deg off the hands' aim, most %.2f, share %.2f",
+            m_VmClass.numpadKey.c_str(), deg, s_max, weight);
+        s_max = 0.f;
+    };
+
+    // Tau / gluon with the stock: the line from the stock point to the support hand, against
+    // the same line when it took hold. The gun hand's wrist sets the stock point, so both
+    // hands turning together turn the gun 1:1 and neither hand's turn is cancelled.
+    if (xenHandle)
+    {
+        Vector point;
+        float weight = 0.f;
+        if (stockPoint(F0, point, weight)
+            && turnGun(F0 * (s_latchRel.x + stockLen) + R0 * s_latchRel.y + U0 * s_latchRel.z, d - point, weight))
+        {
+            stockLog(F0, m_ViewmodelForward, weight);
+            return;
+        }
+    }
+
     // Side handle (tau / gluon): the turn from where the support hand was in
     // the gun's frame when it took hold to where it is now, on top of the
     // gun hand's own aim.
@@ -19457,29 +20314,36 @@ void VR::ApplyTwoHandWeaponAim()
     // hand's aim, the glove stays on the handle, the HUD on the gun, and the
     // support hand's swing turns it by "support hand share" (user
     // 2026-12-06: with none at all the left hand did not matter).
-    const float supportShare = bmvr::g_XenHandleGunHandAims
-        ? (std::max)(0.f, (std::min)(1.f, bmvr::g_XenHandleSupportShare)) : 1.f;
-    if (xenHandle && supportShare <= 0.f)
+    // Rigid hold (Debug row "Tau/gluon: hold like one rigid object",
+    // XenHandleRigid; user 2026-12-19: the share blend still felt awkward).
+    // A hand on a rigid handle holds the gun's rotation too, not only a
+    // point: each controller's rotation since taking hold gives a gun
+    // rotation, and the gun takes a blend of the two (support share = the
+    // support hand's weight). No lever between the hands, so no jitter gain
+    // and no cancelled wrist yaw; both hands turning together turn it 1:1.
+    if (xenHandle && bmvr::g_XenHandleRigid)
     {
-        m_TwoHandHudValid = false;
-        finishDraw(F0, R0, U0, gx);
-        return;
-    }
-    if (xenHandle)
-    {
-        Vector v0 =F0 * s_latchRel.x + R0 * s_latchRel.y + U0 * s_latchRel.z;
-        Vector v1 = d;
-        if (VectorNormalize(v0) > 0.01f && VectorNormalize(v1) > 0.01f)
+        const float w = (std::max)(0.f, (std::min)(1.f, bmvr::g_XenHandleSupportShare));
+        // The gun as the support hand holds it now.
+        Vector SF = supF * s_latchGunF.x + supR * s_latchGunF.y + supU * s_latchGunF.z;
+        Vector SU = supF * s_latchGunU.x + supR * s_latchGunU.y + supU * s_latchGunU.z;
+        Vector SR = CrossProduct(SF, SU);
+        if (VectorNormalize(SF) > 0.01f && VectorNormalize(SR) > 0.01f)
         {
-            const Vector ax = CrossProduct(v0, v1);
-            const float sn = ax.Length(), cs = v0.Dot(v1);
+            SU = CrossProduct(SR, SF);
+            VectorNormalize(SU);
+            // Turn from the gun hand's basis to the support hand's:
+            // sum(e x M e) = 2 sin(a) k, trace = 1 + 2 cos(a).
+            const Vector sk = (CrossProduct(F0, SF) + CrossProduct(R0, SR) + CrossProduct(U0, SU)) * 0.5f;
+            const float sn = sk.Length();
+            const float cs = (F0.Dot(SF) + R0.Dot(SR) + U0.Dot(SU) - 1.f) * 0.5f;
             Vector Fx = F0, Ux = U0;
             if (sn > 1e-5f)
             {
-                const Vector k = ax * (1.f / sn);
-                const float ang = std::atan2(sn, cs) * latchW * supportShare;
+                const Vector k = sk * (1.f / sn);
+                const float ang = std::atan2(sn, cs) * w;
+                const float c = std::cos(ang), s = std::sin(ang);
                 auto rot = [&](const Vector& p) {
-                    const float c = std::cos(ang), s = std::sin(ang);
                     return p * c + CrossProduct(k, p) * s + k * (k.Dot(p) * (1.f - c));
                 };
                 Fx = rot(F0);
@@ -19490,18 +20354,31 @@ void VR::ApplyTwoHandWeaponAim()
             {
                 Ux = CrossProduct(Rx, Fx);
                 VectorNormalize(Ux);
+                static int s_rigidLog;
+                if (s_rigidLog < 20 && !was)
+                {
+                    Game::logMsg("Two-hand %s rigid hold: support weight %.2f", m_VmClass.numpadKey.c_str(), w);
+                    ++s_rigidLog;
+                }
                 m_ViewmodelForward = Fx;
                 m_ViewmodelRight = Rx;
                 m_ViewmodelUp = Ux;
-                // The ammo panel turns with the gun (it stayed on the gun
-                // hand's controller while the support hand swung the gun:
-                // user 2026-12-06).
                 setGunHud(Fx, Rx, Ux);
                 finishDraw(Fx, Rx, Ux, gx);
                 return;
             }
         }
     }
+    const float supportShare = bmvr::g_XenHandleGunHandAims
+        ? (std::max)(0.f, (std::min)(1.f, bmvr::g_XenHandleSupportShare)) : 1.f;
+    if (xenHandle && supportShare <= 0.f)
+    {
+        m_TwoHandHudValid = false;
+        finishDraw(F0, R0, U0, gx);
+        return;
+    }
+    if (xenHandle && turnGun(F0 * s_latchRel.x + R0 * s_latchRel.y + U0 * s_latchRel.z, d, latchW * supportShare))
+        return;
 
     Vector F = d;
     if (VectorNormalize(F) <= 0.01f)
@@ -19534,7 +20411,8 @@ void VR::ApplyTwoHandWeaponAim()
         gxSlide = gxMax;
 
     Vector corrected = d - (R * gy + U * gz);
-    if (VectorNormalize(corrected) > 0.01f)
+    const float corrected0 = VectorNormalize(corrected);   // gun hand to the front point
+    if (corrected0 > 0.01f)
         F = corrected;
     if (!rebuild(F, R, U))
         return;
@@ -19546,6 +20424,26 @@ void VR::ApplyTwoHandWeaponAim()
         U = U0 + (U - U0) * latchW;
         if (VectorNormalize(F) <= 0.01f || !rebuild(F, R, U))
             return;
+    }
+    // Virtual stock: the front point as the hands have it, seen from the stock point.
+    {
+        Vector point;
+        float weight = 0.f;
+        if (stockPoint(F, point, weight) && weight > 0.f)
+        {
+            Vector S = F * corrected0 - point;
+            if (VectorNormalize(S) > 0.01f)
+            {
+                S = F + (S - F) * weight;
+                if (VectorNormalize(S) > 0.01f)
+                {
+                    stockLog(F, S, weight);
+                    F = S;
+                }
+                if (!rebuild(F, R, U))
+                    return;
+            }
+        }
     }
     if (m_TwoHandSmoothValid)
     {
@@ -20242,6 +21140,8 @@ bool VR::UpdateShoulderGestures(bool paused)
     struct Zone { DWORD enteredMs = 0; DWORD holdStartMs = 0; DWORD pulseMs = 0; bool armed = false; bool gripDown = true; };
     static Zone s_left[bmvr::kGestureZoneCount], s_right[bmvr::kGestureWeaponZoneCount];
     static DWORD s_rightLeftMs;
+    struct Swap { int zone = -1; int prevW = -1; int drawW = -1; DWORD startMs = 0; DWORD pulseMs = 0; };
+    static Swap s_swap;
     auto leftAction = [](int z) { return static_cast<int>(std::lround(bmvr::g_GestureLeft[z])); };
     auto rightSetting = [](int z) { return static_cast<int>(std::lround(bmvr::g_GestureRight[z])); };
     // Ammo counts only while manual reload is on: the left hip defaults to
@@ -20264,6 +21164,7 @@ bool VR::UpdateShoulderGestures(bool paused)
             z = Zone{};
         for (Zone& z : s_right)
             z = Zone{};
+        s_swap = Swap{};
         m_GestureZoneLeft = false;
         return false;
     }
@@ -20342,7 +21243,10 @@ bool VR::UpdateShoulderGestures(bool paused)
         const bool ladderBlocked = z == bmvr::kGestureHead
             && (m_LadderActive.load(std::memory_order_relaxed) || m_LadderView.active
                 || m_LadderPin[0].valid || m_LadderPin[1].valid);
-        const bool in = leftOn(z) && OffHandTrackingValid() && !m_TwoHandActive && !ladderBlocked && LeftHandInSlotZone(z);
+        // The gun's handle / bolt / magazine takes the squeeze first
+        // (MagReload::OffHandSqueezeIsGuns), so no slot arms there.
+        const bool in = leftOn(z) && OffHandTrackingValid() && !m_TwoHandActive && !ladderBlocked
+            && !MagReload::OffHandSqueezeIsGuns() && LeftHandInSlotZone(z);
         leftAny = leftAny || in;
         // Ammo: no gesture, the manual-reload grab takes ammo there
         // (LeftHandInAmmoZone); the zone keeps the grip out of its mapped
@@ -20387,6 +21291,10 @@ bool VR::UpdateShoulderGestures(bool paused)
             break;
         case bmvr::kGestureMarkNo:
             MarkLog("gesture", "NO");
+            break;
+        case bmvr::kGestureSaveFrames:
+            MarkLog("gesture, last frames saved");
+            L4D2VR_RequestOpenXrHelperSaveFrames();
             break;
         }
         Game::logMsg("Gesture: left hand at the %s -> %s", bmvr::GestureZoneName(z), bmvr::GestureActionName(a));
@@ -20444,25 +21352,27 @@ bool VR::UpdateShoulderGestures(bool paused)
     // Dynamic zone that held it before gets this zone's old one (swap), so
     // every weapon keeps one place. Then empty hands, as the holster in its
     // own zone.
-    auto storeHeld = [&](int z) {
+    // longGrip: only for the log (the long grip in a Dynamic zone).
+    auto storeHeld = [&](int z, int putW, bool longGrip) {
         const int oldW = bmvr::GestureWeaponAt(z);
         std::vector<std::pair<std::string, std::string>> kv;
         int swapped = -1;
         for (int o = 0; o < bmvr::kGestureWeaponZoneCount; ++o)
         {
-            if (o == z || !isDynamic(o) || bmvr::GestureWeaponAt(o) != heldW)
+            if (o == z || !isDynamic(o) || bmvr::GestureWeaponAt(o) != putW)
                 continue;
             bmvr::g_GestureDyn[o] = static_cast<float>(oldW);
             kv.emplace_back(bmvr::GestureDynKey(o), std::to_string(oldW));
             swapped = o;
         }
-        bmvr::g_GestureDyn[z] = static_cast<float>(heldW);
-        kv.emplace_back(bmvr::GestureDynKey(z), std::to_string(heldW));
+        bmvr::g_GestureDyn[z] = static_cast<float>(putW);
+        kv.emplace_back(bmvr::GestureDynKey(z), std::to_string(putW));
         const bool ok = bmvr::WriteVrConfigValues(kv, {});
         ToggleEmptyHands();
         Buzz(bmvr::haptics::Ev::ZoneAction, GunHandRole());
-        Game::logMsg("Dynamic holster: %s put away at the %s (was %s%s%s), config %s",
-            bmvr::GestureWeaponName(heldW), bmvr::GestureZoneName(z), oldW >= 0 ? bmvr::GestureWeaponName(oldW) : "empty",
+        Game::logMsg("Dynamic holster: %s %s at the %s (was %s%s%s), config %s",
+            bmvr::GestureWeaponName(putW), longGrip ? "put away (long grip)" : "put away",
+            bmvr::GestureZoneName(z), oldW >= 0 ? bmvr::GestureWeaponName(oldW) : "empty",
             swapped >= 0 ? ", that weapon moves to the " : "", swapped >= 0 ? bmvr::GestureZoneName(swapped) : "",
             ok ? "saved" : "SAVE FAILED");
     };
@@ -20514,15 +21424,68 @@ bool VR::UpdateShoulderGestures(bool paused)
     const bool rightOk = GunHandPhysTrackingValid() && !m_TwoHandActive;
     const float rightGrip = PhysicalGripValue(GunHandIsLeft() ? 0 : 1);
     bool anyRightIn = false;
+    // Long grip (g_DynamicHolsterLongSwap, user 2026-12-18): in a Dynamic
+    // zone that holds a carried weapon, the grip only decides on the way:
+    // let go (or pull the hand out of the zone) within tapMs = draw that
+    // weapon, like a fixed zone (a grip press is shorter than that, so the
+    // draw feels immediate). Kept down: a rising buzz, and at the swap time
+    // the held weapon goes into the zone, then empty hands. Let go during the
+    // buzz = nothing (a way out). Nothing is drawn before the choice is made.
     for (int z = 0; z < bmvr::kGestureWeaponZoneCount; ++z)
     {
         const bool in = rightOk && rightSetting(z) >= 0 && RightHandInSlotZone(z) && zoneLive(z);
         anyRightIn = anyRightIn || in;
-        if (!step(s_right[z], in, rightGrip, GunHandRole(), 0, 0))
+        const bool pressed = step(s_right[z], in, rightGrip, GunHandRole(), 0, 0);
+        if (s_swap.zone == z)
+        {
+            const DWORD now = GetTickCount();
+            const DWORD swapMs = static_cast<DWORD>(std::clamp(bmvr::g_DynamicHolsterSwapSec, 0.3f, 3.f) * 1000.f);
+            const DWORD tapMs = std::min<DWORD>(300, swapMs - 100);
+            const DWORD held = now - s_swap.startMs;
+            if (!bmvr::g_DynamicHolsterLongSwap || !isDynamic(z) || !carries(s_swap.prevW) || !carries(s_swap.drawW))
+            {
+                s_swap = Swap{};
+            }
+            else if (!in || rightGrip <= 0.3f)
+            {
+                const Swap sw = s_swap;
+                s_swap = Swap{};
+                if (held < tapMs)
+                {
+                    Game::logMsg("Dynamic holster: grip %u ms at the %s -> draw %s", static_cast<unsigned>(held),
+                        bmvr::GestureZoneName(z), bmvr::GestureWeaponName(sw.drawW));
+                    grabWeapon(bmvr::GestureWeaponName(sw.drawW), bmvr::GestureWeaponParts(sw.drawW));
+                }
+                else
+                    Game::logMsg("Dynamic holster: long grip at the %s let go after %u ms (%s), nothing done",
+                        bmvr::GestureZoneName(z), static_cast<unsigned>(held), in ? "grip released" : "hand left the zone");
+            }
+            else if (held >= swapMs)
+            {
+                const int prevW = s_swap.prevW;
+                s_swap = Swap{};
+                storeHeld(z, prevW, true);
+            }
+            else if (held >= tapMs && now - s_swap.pulseMs >= 100)
+            {
+                s_swap.pulseMs = now;
+                const float t = static_cast<float>(held - tapMs) / static_cast<float>(swapMs - tapMs);
+                Buzz(bmvr::haptics::Ev::ZoneHold, GunHandRole(), 0.25f + 0.75f * std::clamp(t, 0.f, 1.f));
+            }
+        }
+        if (!pressed)
             continue;
         const int w = bmvr::GestureWeaponAt(z);
-        if (storesHere(z))
-            storeHeld(z);
+        if (storesHere(z) && bmvr::g_DynamicHolsterLongSwap && carries(w))
+        {
+            s_swap.zone = z;
+            s_swap.prevW = heldW;
+            s_swap.drawW = w;
+            s_swap.startMs = GetTickCount();
+            s_swap.pulseMs = s_swap.startMs;
+        }
+        else if (storesHere(z))
+            storeHeld(z, heldW, false);
         else if (w >= 0)
             grabWeapon(bmvr::GestureWeaponName(w), bmvr::GestureWeaponParts(w));
     }
@@ -20827,7 +21790,13 @@ bool VR::TryGetLadderPinDrawPos(bool physicalLeft, const Vector& body, Vector& t
     const ValvePin& valve = m_ValvePin[physicalLeft ? 0 : 1];
     if (valve.valid && bmvr::PhysicalValvesOrLevers())
     {
-        Vector dv = valve.world - ControllerTrackingToWorld(body, trackingPos);
+        const Vector handWorld = ControllerTrackingToWorld(body, trackingPos);
+        Vector target = valve.world;
+        // Door: on its handle as drawn this frame (client prediction).
+        HeldDoorPose door;
+        if ((valve.door || valve.tram || valve.gun || valve.leverDraw) && HeldDoorForDraw(physicalLeft ? 0 : 1, door))
+            target = door.grip;
+        Vector dv = target - handWorld;
         if (dv.LengthSqr() > 32.f * 32.f)
             return false;
         PivotYaw(dv, -PairYaw());
@@ -20947,16 +21916,43 @@ bool VR::LadderRungGrip(bool physicalLeft, Vector& point, Vector& axis, float* c
     // thumb whichever way the hand is turned (wheels; a lever's handle bar
     // too: both have no player side; Xen stick levers: round the stick).
     const ValvePin& valve = m_ValvePin[physicalLeft ? 0 : 1];
+    // A mounted gun with no handles on its model (TOW): the hand rests where it took hold.
+    if (valve.valid && valve.gun && valve.gunHandle < 0)
+        return false;
     if (valve.valid && bmvr::PhysicalValvesOrLevers() && bmvr::g_LadderHandWrap)
     {
         point = valve.rim;
-        axis = valve.tangent;
+        // Door: the handle as drawn this frame (client prediction, HeldDoorNow).
+        Vector leverOut = valve.leverOut, leverBar = valve.leverBar;
+        Vector line = valve.tangent;
+        if (valve.door || valve.tram || valve.gun || valve.leverDraw)
+        {
+            const int h = physicalLeft ? 0 : 1;
+            HeldDoorPose door;
+            if (HeldDoorForDraw(h, door))
+            {
+                point = door.grip;
+                leverOut = door.out;
+                leverBar = door.bar;
+                if (valve.leverDraw)
+                    line = door.line;
+            }
+        }
+        axis = line;
         if (curl)
             *curl = bmvr::g_LadderGripCurl;
         if (eitherWay)
             *eitherWay = true;
         if (wheelAxis)
-            *wheelAxis = valve.wheelAxis;
+        {
+            // Door handle: the glove's pose at the grab is kept in the handle's
+            // frame (bar + face normal) for the whole hold, as on a wheel's rim
+            // (user 2026-12-21: tilting the controller past square turned the
+            // hand 180 degrees on the handle). It turns with handle and door.
+            *wheelAxis = valve.door ? leverOut : valve.wheelAxis;
+        }
+        if ((valve.tram || valve.gun) && eitherWay)
+            *eitherWay = false;   // one way round only: the bar runs toward the thumb
         // Lever (user 2026-12-07: fine at the bottom, the fist went into the
         // big power switch handle halfway and at the top): the fist's centre
         // moved in the player's view frame at the handle, turned / tilted,
@@ -21003,20 +21999,27 @@ bool VR::LadderRungGrip(bool physicalLeft, Vector& point, Vector& axis, float* c
             // turning frame they pushed the fist into the handle halfway
             // through the throw and out of it at the end.
             // Bar line in the handle's frame (turns with the throw).
-            Vector across = CrossProduct(valve.leverBar, valve.leverOut);
+            Vector across = CrossProduct(leverBar, leverOut);
             VectorNormalize(across);
-            point += valve.leverBar * (g.along * u) + valve.leverOut * (g.barOut * u) + across * (g.barAcross * u);
+            // Door handles: the face on the other side has the same bar (toward
+            // the hinge) but the opposite face normal, so cross(bar, out)
+            // points the other way there: one tuning put the fist above the
+            // handle on one face and below it on the other (user 2026-12-18).
+            // Across = the way the handle presses down on both faces.
+            if ((valve.door && valve.doorSide == 1) || ((valve.tram || valve.gun) && !physicalLeft))
+                across *= -1.f;
+            point += leverBar * (g.along * u) + leverOut * (g.barOut * u) + across * (g.barAcross * u);
             // Bar line direction (user 2026-12-08: the breaker handle's bar
             // is not parallel to the pivot): turned across the handle, then
             // tipped toward its end, in the handle's frame. Stick levers: the
             // line runs along the stick, so it tips toward the pivot axis.
             // Base line = the handle prop's bar (vr_valves: from its own axes),
             // so the rows below turn it in the same frame as the offsets.
-            if (!valve.stick && valve.leverBar.LengthSqr() > 0.25f)
-                axis = valve.leverBar;
+            if (!valve.stick && leverBar.LengthSqr() > 0.25f)
+                axis = leverBar;
             if (g.barTilt != 0.f || g.barTurn != 0.f)
             {
-                const Vector tipTo = valve.stick ? valve.leverBar : valve.leverOut;
+                const Vector tipTo = valve.stick ? leverBar : leverOut;
                 const float tu = g.barTurn * 0.0174533f, ti = g.barTilt * 0.0174533f;
                 Vector a = axis * cosf(tu) + across * sinf(tu);
                 a = a * cosf(ti) + tipTo * sinf(ti);
@@ -21161,11 +22164,21 @@ namespace ammo_hud
             { "shotgun", { 3.25f, 1.f, 1.25f, -5.f, -5.f, 0.f, 2.f, 1.f, 0.f } },
             { "snark", { 0.f, -1.25f, 1.25f, 0.f, 60.f, 0.f, 2.f, 0.f, 0.f } },
         };
-        // Blue Shift has no Compact table yet: both layouts use its Standard one
-        // (the Compact tuning file still applies).
-        // TODO: tune Compact in Blue Shift, then add kRowsBlueShiftCompact.
+        // Blue Shift Compact: starting point for the headset tuning (2026-12-22) = the
+        // Standard spots above at the Compact sizes; the glock's spot is the user's.
+        static const Row kRowsBlueShiftCompact[] = {
+            { "357", { 2.25f, 0.25f, 0.5f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
+            { "crossbow", { 0.f, 1.75f, 1.f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
+            { "glock", { -0.25f, -0.25f, 2.5f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
+            { "grenade", { -0.75f, 0.f, -0.5f, 0.f, 20.f, 10.f, 1.f, 0.f, 0.f } },
+            { "mp5", { 0.25f, 0.f, 2.f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
+            { "rpg", { 4.f, 0.75f, -0.5f, 20.f, 90.f, 0.f, 1.25f, 0.f, 0.f } },
+            { "satchel", { -1.75f, 1.f, -0.75f, 0.f, 30.f, 0.f, 1.f, 0.f, 0.f } },
+            { "shotgun", { 3.25f, 1.f, 1.25f, -5.f, -5.f, 0.f, 1.f, 1.f, 0.f } },
+            { "snark", { 0.f, -1.25f, 1.25f, 0.f, 60.f, 0.f, 1.f, 0.f, 0.f } },
+        };
         if (bmvr::IsBlueShift())
-            for (const Row& r : kRowsBlueShift)
+            for (const Row& r : Compact() ? kRowsBlueShiftCompact : kRowsBlueShift)
                 if (key == r.key)
                     return r.p;
         if (Compact())
@@ -22309,6 +23322,17 @@ void VR::NoteEngineScopeFov(float engineFov)
     }
     if (m_EngineZoomOutRamp && (falling || atRest))
         m_EngineZoomOutRamp = false;
+    // The game zooms the crossbow only while alt-fire is held (button or
+    // ScopeRaiseToZoom). Any other FOV fall is the map's: the Lambda Core
+    // portal swings it to ~142 and back (2026-12-18, VR zoom switched on
+    // three times with m_bZooming 0, then stuck through the load to Xen).
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (HeldButtons() & IN_ATTACK2)
+            m_EngineZoomAltFireMs = now;
+        if (m_EngineZoomAltFireMs == 0 || now - m_EngineZoomAltFireMs > 300)
+            return;
+    }
     if (m_EngineZoomOutRamp || !(engineFov > 1.f))
         return;
     if (engineFov < 45.f || (restKnown && falling && engineFov < m_EngineRestFov - 0.1f))
@@ -22454,6 +23478,66 @@ bool VR::EyeRenderAspect(int stereoEye, float& aspect) const
 {
     float fov = 0.f, frac[4];
     return EyeOffCenterView(stereoEye, fov, aspect, frac);
+}
+
+bool VR::MakeEyeProjection(int stereoEye, UINT w, UINT h, const Vector& eyeOrig, const Vector& fwd,
+    const Vector& right, const Vector& up, EyeProjection& out) const
+{
+    out = EyeProjection{};
+    out.eye = eyeOrig;
+    out.fwd = fwd;
+    out.right = right;
+    out.up = up;
+    out.w = static_cast<float>(w);
+    out.h = static_cast<float>(h);
+    // OffCenterEyes: project into the union frustum (WorldRenderFov, m_OffCenterAspect), then remap to this eye's
+    // sub-rectangle. gbmatch paints an HMD frustum into 16:9 pixels: use the HMD aspect so overlays match the
+    // anamorphic scene that squash-blits to the eye.
+    out.aspect = m_OffCenterActive ? m_OffCenterAspect
+        : (bmvr::UseGbMatchViewLock() && m_Aspect > 0.1f) ? m_Aspect
+        : (h > 0) ? out.w / out.h : m_Aspect;
+    out.fov = m_OffCenterActive ? WorldRenderFov() : HorizontalFovForAspect(out.aspect);
+    out.tanHalf = tanf(out.fov * 0.5f * 3.14159265f / 180.f);
+    if (!(out.tanHalf > 0.01f))
+        return false;
+    OffCenterNdc(stereoEye, out.sx, out.ox, out.sy, out.oy);
+    return true;
+}
+
+void VR::SetLinearClampSampler(IDirect3DDevice9* device)
+{
+    device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+}
+
+void VR::BindOverlayTexture(IDirect3DDevice9* device, IDirect3DTexture9* tex)
+{
+    device->SetTexture(0, tex);
+    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+}
+
+float VR::OverlaySeconds() const
+{
+    static uint32_t s_tick = ~0u;
+    static float s_t = 0.f;
+    if (m_PresentTick != s_tick)
+    {
+        s_tick = m_PresentTick;
+        LARGE_INTEGER f{}, c{};
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&c);
+        s_t = f.QuadPart ? static_cast<float>(std::fmod(static_cast<double>(c.QuadPart) / f.QuadPart, 600.0)) : 0.f;
+    }
+    return s_t;
 }
 
 bool VR::OffCenterNdc(int stereoEye, float& sx, float& ox, float& sy, float& oy) const
@@ -23184,6 +24268,379 @@ void VR::McCompositeEyesToRing(uint32_t band, const L4D2VROpenXrPoseDesc* pose, 
     }
 }
 
+// Scope picture spike (ScopePip): a third RenderView from the gun, recorded
+// before the left eye with the left eye's targets bound, then scaled into its
+// own texture. The left eye's bind clears those targets again.
+// Once per stereo pair, before the eye views are set up: is the crossbow's lens
+// where an eye can see it (m_ScopePipOn), and is it close enough that the eyes
+// need a nearer near plane (m_ScopeNearClip).
+void VR::UpdateScopePip(const Vector& setupOrigin)
+{
+    const Vector moved = setupOrigin - m_ScopePipBody;
+    m_ScopePipBody = setupOrigin;
+    const bool was = m_ScopePipOn, wasNear = m_ScopeNearClip;
+    float dist = 1e9f;
+    bool seen = false;
+    const unsigned ms = MagReload::g_ScopeBoneMs.load(std::memory_order_acquire);
+    if (bmvr::g_ScopePip >= 0.5f && McPipelineEnabled() && !m_ScopeZoomActive && ViewmodelIsCrossbow()
+        && ms != 0 && GetTickCount() - ms <= 250)
+    {
+        // The lens as drawn in the previous frame, carried along with the player.
+        const auto& b = MagReload::g_ScopeBone;
+        Vector lens(b[3].load(std::memory_order_relaxed), b[7].load(std::memory_order_relaxed), b[11].load(std::memory_order_relaxed));
+        if (moved.LengthSqr() < 64.f * 64.f)
+            lens = lens + moved;
+        Vector lensFwd(b[0].load(std::memory_order_relaxed), b[4].load(std::memory_order_relaxed), b[8].load(std::memory_order_relaxed));
+        Vector fwd, right, up;
+        GetViewBasis(&fwd, &right, &up);
+        if (VectorNormalize(lensFwd) > 0.01f)
+        {
+            const Vector eyes[2] = { GetViewOriginLeft(setupOrigin), GetViewOriginRight(setupOrigin) };
+            for (const Vector& eye : eyes)
+            {
+                const Vector d = lens - eye;
+                const float len = d.Length();
+                dist = (std::min)(dist, len);
+                // Behind the lens and not far outside the view; loose, the
+                // lens position is a frame old.
+                seen = seen || (d.Dot(lensFwd) > -3.f && (len < 10.f || d.Dot(fwd) > 0.25f * len));
+            }
+        }
+    }
+    // Mode 1: from the glass at the start distance from the nearest eye to the
+    // full picture one fade length closer, at the latest 5 cm from the eye.
+    const float distCm = dist / m_VRScale * 100.f;
+    const float fadeCm = std::clamp(bmvr::g_ScopePipFadeCm, 1.f, (std::max)(1.f, bmvr::g_ScopePipStartCm - 5.f));
+    const float t = std::clamp((bmvr::g_ScopePipStartCm - distCm) / fadeCm, 0.f, 1.f);
+    m_ScopePipBlend = bmvr::g_ScopePip >= 1.5f ? 1.f : t * t * (3.f - 2.f * t);
+    // Near plane down to 1 unit only when the fade is almost done (80 %
+    // through it, off again below 70 %), in every mode: switched at a fixed
+    // ~40 cm, before the fade even started, the far world shimmered (depth
+    // precision) with the gun still held out (user 2026-12-17). The back of
+    // the gun may be cut a little before that. Also when the lens itself
+    // comes within 3 units of the normal near plane.
+    m_ScopeNearClip = dist < 1e8f && (t >= (wasNear ? 0.7f : 0.8f) || dist < bmvr::g_VrNearZ + 3.f);
+    m_ScopePipOn = seen && m_ScopePipBlend > 0.004f;
+    if (m_ScopePipOn && !was)
+        m_ScopePipFrame = 0;   // first frame always gets a new picture
+    static int s_log;
+    if ((m_ScopePipOn != was || m_ScopeNearClip != wasNear) && s_log < 200)
+    {
+        ++s_log;
+        Game::logMsg("Scope picture %s, near clip %s (mode %.0f, lens %.1f units = %.0f cm from the eye, fade %.2f)",
+            m_ScopePipOn ? "on" : "off", m_ScopeNearClip ? "1" : "normal", bmvr::g_ScopePip, dist < 1e8f ? dist : -1.f,
+            dist < 1e8f ? distCm : -1.f, t);
+    }
+}
+
+bool VR::ScopePipWanted()
+{
+    // In a menu the lens keeps its last picture.
+    if (!m_ScopePipOn || IsMenuUp() || WantPauseWorldOverlay())
+        return false;
+    const uint32_t every = static_cast<uint32_t>((std::max)(1.f, bmvr::g_ScopePipEvery + 0.5f));
+    return (m_ScopePipFrame++ % every) == 0;
+}
+
+bool VR::AimDotBehindScopeLens(const Vector& eye, const Vector& dot, float halfAngle) const
+{
+    const unsigned ms = MagReload::g_ScopeBoneMs.load(std::memory_order_acquire);
+    if (!ViewmodelIsCrossbow() || ms == 0 || GetTickCount() - ms > 250)
+        return false;
+    // bone_scope as drawn last (a frame old), the lens as in DrawScopeLens; a margin for the frame.
+    const auto& b = MagReload::g_ScopeBone;
+    const Vector f(b[0].load(std::memory_order_relaxed), b[4].load(std::memory_order_relaxed), b[8].load(std::memory_order_relaxed));
+    const Vector centre = Vector(b[3].load(std::memory_order_relaxed), b[7].load(std::memory_order_relaxed), b[11].load(std::memory_order_relaxed)) + f * 0.13f;
+    Vector dir = dot - eye;
+    const float dist = VectorNormalize(dir);
+    const float along = (centre - eye).Dot(dir);
+    if (along <= 0.f || along >= dist)
+        return false;
+    const float radius = 0.87f * f.Length() * 1.2f + halfAngle * along;
+    return (eye + dir * along - centre).LengthSqr() < radius * radius;
+}
+
+bool VR::ScopePipView(const Vector& setupOrigin, Vector& origin, QAngle& angles) const
+{
+    angles = GetAimAngles();
+    Vector f, r, u;
+    QAngle::AngleVectors(angles, &f, &r, &u);
+    // On the shot's own line: the middle of the picture is where the aim ray
+    // goes, near or far.
+    if (!TryGetVrShootOrigin(origin))
+        origin = GetRightControllerAbsPos(setupOrigin) + f * 12.f;
+    // Rolled with the gun like the lens it is drawn on (two-handed aim has no
+    // roll of its own), so the picture stays level when the gun is tilted.
+    Vector go{}, gf{}, gr{}, gu{};
+    if (GunFrameNow(go, gf, gr, gu))
+    {
+        gu = gu - f * gu.Dot(f);
+        if (VectorNormalize(gu) > 0.01f)
+        {
+            QAngle rolled{};
+            QAngle::VectorAngles(f, gu, rolled);
+            if (std::isfinite(rolled.x) && std::isfinite(rolled.y) && std::isfinite(rolled.z))
+                angles = rolled;
+        }
+    }
+    return std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z);
+}
+
+void VR::DrawScopeLens(IDirect3DDevice9* device, int stereoEye, const float bone[12], const Vector eyes[3], const Vector& fwd,
+    const Vector& right, const Vector& up, const float ndc[6], float zNear, float zFar, float blend, UINT w, UINT h)
+{
+    // v_crossbow's own lens (mesh "xbow_scope") on bone_scope: a dome toward
+    // the eye, x 0.154 in the middle to 0.31 at the rim (0.154 + 0.213 r^2),
+    // axis (0, 0.01), radius 0.86. The same dome just on the eye's side of it,
+    // so it covers the glass and the tube round it still covers the picture.
+    constexpr float kLensX = 0.13f, kLensZ = 0.01f, kLensR = 0.87f, kLensDome = 0.213f * kLensR * kLensR;
+    Vector f(bone[0], bone[4], bone[8]);
+    Vector u(bone[1], bone[5], bone[9]);
+    const Vector bz(bone[2], bone[6], bone[10]);
+    const float scale = f.Length();
+    if (!(scale > 0.01f) || !(u.Length() > 0.01f))
+        return;
+    const Vector centre = Vector(bone[3], bone[7], bone[11]) + f * kLensX + bz * kLensZ;
+    f = f * (1.f / scale);
+    u = u * (1.f / u.Length());
+    const Vector r(f.y * u.z - f.z * u.y, f.z * u.x - f.x * u.z, f.x * u.y - f.y * u.x);
+    const float radius = kLensR * scale;
+    const Vector& eyeOrig = eyes[stereoEye];
+    const Vector toEye = eyeOrig - centre;
+    if (toEye.Dot(f) >= 0.f)
+        return;   // seen from the front: the model's own glass
+    // Eye off the axis, in lens radii: the bright disc is seen moved by as much.
+    // Both eyes use the eye nearest the axis: a picture in one eye and a black
+    // lens in the other would fight each other (user 2026-12-17). The eyes are
+    // ~4 radii apart, so the lens is dark where the nearest one changes.
+    float offX = 0.f, offY = 0.f, best = -1.f;
+    for (int e = 1; e <= 2; ++e)
+    {
+        const Vector d = eyes[e] - centre;
+        const float x = d.Dot(r) / radius, y = d.Dot(u) / radius;
+        if (best < 0.f || x * x + y * y < best)
+        {
+            best = x * x + y * y;
+            offX = x * bmvr::g_ScopePipEyebox;
+            offY = y * bmvr::g_ScopePipEyebox;
+        }
+    }
+    static DWORD s_nextLog[2];
+    const DWORD nowMs = GetTickCount();
+    if (static_cast<int>(nowMs - s_nextLog[stereoEye - 1]) >= 0)
+    {
+        s_nextLog[stereoEye - 1] = nowMs + 2000;
+        Game::logMsg("Scope lens eye=%d off=%.2f,%.2f radii, distance %.1f radius %.2f", stereoEye,
+            toEye.Dot(r) / radius, toEye.Dot(u) / radius, -toEye.Dot(f), radius);
+    }
+    const float n = zNear > 0.01f ? zNear : 4.f;
+    const float zf = zFar > n + 1.f ? zFar : 30000.f;
+
+    const int alpha = static_cast<int>(std::clamp(blend, 0.f, 1.f) * 255.f + 0.5f);
+    struct V { float x, y, z, rhw; D3DCOLOR c; float tu, tv; };
+    constexpr int kRings = 12, kSegs = 48;
+    static thread_local V grid[kRings + 1][kSegs + 1];
+    static thread_local V tris[kRings * kSegs * 6];
+    for (int i = 0; i <= kRings; ++i)
+    {
+        for (int j = 0; j <= kSegs; ++j)
+        {
+            const float rad = static_cast<float>(i) / kRings;
+            const float a = static_cast<float>(j % kSegs) / kSegs * 6.2831853f;
+            const float px = rad * std::cos(a), py = rad * std::sin(a);
+            const Vector d = centre + f * (kLensDome * scale * rad * rad) + r * (px * radius) + u * (py * radius) - eyeOrig;
+            const float z = d.Dot(fwd);
+            V& v = grid[i][j];
+            v.rhw = 0.f;
+            if (z <= n)
+                continue;   // its triangles are left out below
+            v.x = ((d.Dot(right) / z * ndc[0] + ndc[1]) * 0.5f + 0.5f) * static_cast<float>(w) - 0.5f;
+            v.y = (0.5f - (d.Dot(up) / z * ndc[2] + ndc[3]) * 0.5f) * static_cast<float>(h) - 0.5f;
+            v.z = zf / (zf - n) * (1.f - n / z);
+            v.rhw = 1.f / z;
+            const float ex = px - offX, ey = py - offY;
+            const float edge = std::clamp((1.f - std::sqrt(ex * ex + ey * ey)) / 0.15f, 0.f, 1.f);
+            const int g = static_cast<int>(edge * edge * (3.f - 2.f * edge) * 255.f);
+            v.c = D3DCOLOR_ARGB(alpha, g, g, g);
+            const float e2 = (std::min)(ex * ex + ey * ey, 1.f);
+            const float bend = 0.5f * (1.f + bmvr::g_ScopePipBulge * e2 * e2) / (1.f + bmvr::g_ScopePipBulge);
+            v.tu = std::clamp(0.5f + bend * ex, 0.f, 1.f);
+            v.tv = std::clamp(0.5f - bend * ey, 0.f, 1.f);
+        }
+    }
+    int k = 0;
+    auto tri = [&](const V& a, const V& b, const V& c) {
+        if (a.rhw <= 0.f || b.rhw <= 0.f || c.rhw <= 0.f)
+            return;
+        tris[k++] = a;
+        tris[k++] = b;
+        tris[k++] = c;
+    };
+    for (int i = 0; i < kRings; ++i)
+        for (int j = 0; j < kSegs; ++j)
+        {
+            tri(grid[i][j], grid[i + 1][j], grid[i + 1][j + 1]);
+            tri(grid[i][j], grid[i + 1][j + 1], grid[i][j + 1]);
+        }
+    if (k == 0)
+        return;
+    device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    // Mode 1 fades over the model's own glass.
+    device->SetRenderState(D3DRS_ALPHABLENDENABLE, alpha < 255 ? TRUE : FALSE);
+    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    device->SetTexture(0, m_D9ScopeTexture);
+    device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, k / 3, tris, sizeof(V));
+    device->SetTexture(0, nullptr);
+    if (!bmvr::g_ScopePipReticle)
+        return;
+
+    // Crosshair in the middle of the picture, on the lens itself so both eyes
+    // agree on it: black arms, red with a thin black outline round the open
+    // centre. No light outline on the arms: it looked like a blending fault
+    // (user 2026-12-17).
+    struct C { float x, y, z, rhw; D3DCOLOR c; };
+    const float centreZ = (centre - eyeOrig).Dot(fwd);
+    if (!(centreZ > n))
+        return;
+    const float lensPx = radius / centreZ * ndc[0] * 0.5f * static_cast<float>(w);
+    if (!(lensPx > 4.f))
+        return;
+    const Vector plane = centre - f * (0.02f * scale);   // just in front of the picture
+    auto quad = [&](float x0, float y0, float x1, float y1, int red, int green, int blue) {
+        const float mx = (x0 + x1) * 0.5f, my = (y0 + y1) * 0.5f;
+        const float lx = mx + offX, ly = my + offY;
+        // Inside the glass, and as dark as the picture there.
+        const float fade = std::clamp((1.f - std::sqrt(mx * mx + my * my)) / 0.15f, 0.f, 1.f);
+        if (lx * lx + ly * ly > 0.94f || fade <= 0.f)
+            return;
+        const D3DCOLOR col = D3DCOLOR_ARGB(alpha, static_cast<int>(red * fade), static_cast<int>(green * fade), static_cast<int>(blue * fade));
+        const float xs[4] = { x0, x1, x0, x1 }, ys[4] = { y0, y0, y1, y1 };
+        C v[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            const float qx = xs[i] + offX, qy = ys[i] + offY;
+            const Vector d = plane + f * (kLensDome * scale * (qx * qx + qy * qy)) + r * (qx * radius) + u * (qy * radius) - eyeOrig;
+            const float z = d.Dot(fwd);
+            if (z <= n)
+                return;
+            v[i].x = ((d.Dot(right) / z * ndc[0] + ndc[1]) * 0.5f + 0.5f) * static_cast<float>(w) - 0.5f;
+            v[i].y = (0.5f - (d.Dot(up) / z * ndc[2] + ndc[3]) * 0.5f) * static_cast<float>(h) - 0.5f;
+            v[i].z = zf / (zf - n) * (1.f - n / z);
+            v[i].rhw = 1.f / z;
+            v[i].c = col;
+        }
+        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(C));
+    };
+    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    const float px = 1.f / lensPx;                       // one eye pixel in lens radii
+    const float half = (std::max)(0.010f, 0.75f * px);   // half an arm's width
+    const float rim = (std::max)(0.006f, 0.75f * px);    // outline
+    const float gap = (std::max)(0.06f, 4.f * px);
+    constexpr int kParts = 10;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const float g = pass == 0 ? rim : 0.f;
+        for (int i = 0; i < kParts; ++i)
+        {
+            // The outline first; the inner two parts are the red ones.
+            const float a0 = gap + (0.97f - gap) * static_cast<float>(i) / kParts - (i == 0 ? g : 0.f);
+            const float a1 = gap + (0.97f - gap) * static_cast<float>(i + 1) / kParts;
+            const bool redPart = i < 2;
+            if (pass == 0 && !redPart)
+                break;
+            const bool red = pass == 1 && redPart;
+            const int cr = red ? 255 : 0, cg = red ? 30 : 0, cb = red ? 20 : 0;
+            const float t = half + g;
+            quad(a0, -t, a1, t, cr, cg, cb);
+            quad(-a1, -t, -a0, t, cr, cg, cb);
+            quad(-t, a0, t, a1, cr, cg, cb);
+            quad(-t, -a1, t, -a0, cr, cg, cb);
+        }
+        const float dot = half + g;
+        quad(-dot, -dot, dot, dot, pass == 0 ? 0 : 255, pass == 0 ? 0 : 30, pass == 0 ? 0 : 20);
+    }
+}
+
+bool VR::QueueScopePipBind()
+{
+    auto* functor = new (std::nothrow) McMatFunctor(this, McMatFunctor::Kind::ScopeBind, 1, 0, false);
+    if (!functor)
+        return false;
+    functor->AddRef();
+    return QueueMcMatFunctor(functor, "QueueScopePipBind");
+}
+
+bool VR::QueueScopePipCopy()
+{
+    auto* functor = new (std::nothrow) McMatFunctor(this, McMatFunctor::Kind::ScopeCopy, 1, 0, false);
+    if (!functor)
+        return false;
+    functor->AddRef();
+    return QueueMcMatFunctor(functor, "QueueScopePipCopy");
+}
+
+void VR::McBindScopePip()
+{
+    g_McPlayScope = true;
+    g_McPlayEye = 1;
+    BeginStereoEyeBlit(m_D9LeftEyeSurface);
+    ClearStereoEyeSurfaces();
+}
+
+void VR::McCopyScopePip()
+{
+    EndStereoEyeBlit();
+    IDirect3DDevice9* device = nullptr;
+    if (g_D3DVR9 && m_D9LeftEyeSurface && SUCCEEDED(g_D3DVR9->GetD3DDevice(&device)) && device)
+    {
+        constexpr UINT kSize = 1024;
+        if (!m_D9ScopeSurface)
+        {
+            HRESULT hr = m_D9ScopeTexture ? D3D_OK : device->CreateTexture(kSize, kSize, 1, D3DUSAGE_RENDERTARGET,
+                D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &m_D9ScopeTexture, nullptr);
+            if (SUCCEEDED(hr) && m_D9ScopeTexture)
+                hr = m_D9ScopeTexture->GetSurfaceLevel(0, &m_D9ScopeSurface);
+            Game::logMsg("Scope picture: %ux%u target hr=0x%08X", kSize, kSize, static_cast<unsigned>(hr));
+        }
+        if (m_D9ScopeSurface)
+        {
+            if (UseVrMsaa())
+                bmvr::MsaaEyeRetire(device, m_D9LeftEyeSurface, m_D9LeftEyeDepthSurface);
+            const bool prevReentry = m_CaptureReentry;
+            m_CaptureReentry = true;
+            const HRESULT hr = device->StretchRect(m_D9LeftEyeSurface, nullptr, m_D9ScopeSurface, nullptr, D3DTEXF_LINEAR);
+            m_CaptureReentry = prevReentry;
+            static int s_log;
+            if (s_log < 3)
+            {
+                Game::logMsg("Scope picture: copy hr=0x%08X", static_cast<unsigned>(hr));
+                ++s_log;
+            }
+        }
+        device->Release();
+    }
+    g_McPlayScope = false;
+    g_McPlayEye = 0;
+}
+
 bool VR::QueueMcEyeBind(int stereoEye, bool flushGpu)
 {
     BMVR_PROF("vr QueueMcEyeBind");
@@ -23866,7 +25323,8 @@ bool VR::PublishMcRingBand(const OpenXrPendingPublish& pend)
     const L4D2VROpenXrSharedTextureDesc right = eyeDesc(L4D2VR_OPENXR_EYE_RIGHT);
     L4D2VR_PublishOpenXrSharedTexturePair(left, right);
     const uint32_t frameId = m_OpenXrSubmitFrameId.fetch_add(1, std::memory_order_acq_rel);
-    L4D2VR_PublishOpenXrHelperReadWait(static_cast<uint32_t>(bmvr::g_HelperReadWaitMs * 1000.f + 0.5f));
+    L4D2VR_PublishOpenXrHelperReadWait(static_cast<uint32_t>(bmvr::g_HelperReadWaitMs * 1000.f + 0.5f),
+        bmvr::g_HelperWaitStopsEarly, static_cast<uint32_t>(bmvr::g_HelperPhaseMode + 0.5f));
     L4D2VR_PublishOpenXrSharedTextureFrame(frameId);
     m_OpenXrLastPublishedSharedTextureFrameId.store(frameId, std::memory_order_release);
     ++m_OpenXrPublishes;
@@ -24222,6 +25680,8 @@ void VR::ReleaseVRRenderTargetsForDeviceReset()
     g_CachedBackBuffer = nullptr;
     g_CachedBackBufferValid = false;
     ReleaseT(m_HandEngineStateBlock);
+    ReleaseT(m_D9ScopeSurface);
+    ReleaseT(m_D9ScopeTexture);
     ReleaseT(m_D9LeftEyeSurface);
     ReleaseT(m_D9RightEyeSurface);
     ReleaseT(m_D9LeftEyeSubmitSurface);
@@ -24959,31 +26419,15 @@ void VR::DrawToastOnEyeSurface(IDirect3DSurface9* eyeSurf, int stereoEye)
     IDirect3DDevice9* device = nullptr;
     if (FAILED(g_D3DVR9->GetD3DDevice(&device)) || !device)
         return;
-    IDirect3DStateBlock9* saved = nullptr;
-    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved)
+    SavedTargetState saved(device);
+    if (!saved.ok())
     {
         device->Release();
         return;
     }
-    IDirect3DSurface9* prevRt = nullptr;
-    IDirect3DSurface9* prevDs = nullptr;
-    device->GetRenderTarget(0, &prevRt);
-    device->GetDepthStencilSurface(&prevDs);
     if (SUCCEEDED(device->SetRenderTarget(0, eyeSurf)))
     {
-        device->SetDepthStencilSurface(nullptr);
-        D3DVIEWPORT9 vp{ 0, 0, desc.Width, desc.Height, 0.f, 1.f };
-        device->SetViewport(&vp);
-        device->SetVertexShader(nullptr);
-        device->SetPixelShader(nullptr);
-        device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-        device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-        device->SetRenderState(D3DRS_FOGENABLE, FALSE);
-        device->SetRenderState(D3DRS_LIGHTING, FALSE);
-        device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        SetFlatDrawState(device, desc.Width, desc.Height);
         device->SetRenderState(D3DRS_COLORWRITEENABLE,
             D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
         device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
@@ -24996,16 +26440,7 @@ void VR::DrawToastOnEyeSurface(IDirect3DSurface9* eyeSurf, int stereoEye)
             : (stereoEye == 2) ? GetViewOriginRight(body) : GetViewOrigin(body);
         DrawToast(device, stereoEye, desc.Width, desc.Height, eyeOrig, fwd, right, up);
     }
-    saved->Apply();
-    saved->Release();
-    if (prevRt)
-    {
-        device->SetRenderTarget(0, prevRt);
-        prevRt->Release();
-    }
-    device->SetDepthStencilSurface(prevDs);
-    if (prevDs)
-        prevDs->Release();
+    saved.Restore();
     device->Release();
 }
 
@@ -25206,31 +26641,20 @@ void VR::UnbindPauseHudAfterExtraPaint()
     m_PauseHudRtSaved = false;
 }
 
-void VR::PreparePauseHudForVgui(IMatRenderContext* ctx)
+// No OverrideAlphaWriteEnable here (HL2VR does it): the slot we called for it, 181,
+// is SetPIXMarker(color, name) in Black Mesa. It never set alpha writes and faulted
+// on the queued context (name = 1, caught; 2026-12-22). The layer's alpha is fixed
+// up afterwards (below).
+void VR::PreparePauseHudForVgui()
 {
     if (m_PauseHudSkipVgui.load(std::memory_order_acquire))
     {
         if (m_D9HUDPublishSurface && !m_VKHUD.m_VRTexture.handle)
             FillSharedTexture(m_D9HUDPublishSurface, m_VKHUD);
-        m_PauseHudAlphaOverridden = false;
         return;
     }
-    // HL2VR RenderHUD / DrawMainMenu: OverrideAlphaWriteEnable so VGUI
-    // writes destination alpha. Empty pixels stay the D3D clear (0,0,0,0).
     if (m_D9HUDPublishSurface && !m_VKHUD.m_VRTexture.handle)
         FillSharedTexture(m_D9HUDPublishSurface, m_VKHUD);
-    SehOverrideAlphaWrite(ctx, true, true);
-    m_PauseHudAlphaOverridden = (ctx != nullptr);
-}
-
-void VR::FinishPauseHudExtraPaint(IMatRenderContext* ctx)
-{
-    // viewrender.cpp / vrviewrender.cpp restore this after HUD. Leaving it
-    // on made every later stereo pass write alpha (50fps areas dropped to 35).
-    if (!m_PauseHudAlphaOverridden && (!ctx || m_PauseHudSkipVgui.load(std::memory_order_acquire)))
-        return;
-    SehOverrideAlphaWrite(ctx, false, true);
-    m_PauseHudAlphaOverridden = false;
 }
 
 // VGUI paints the pause layer with SRCALPHA/INVSRCALPHA on all four
@@ -25460,31 +26884,15 @@ static void PauseLayerColourFromBackbuffer(IDirect3DDevice9* device, IDirect3DSu
             Game::logMsg("Pause layer: backbuffer copy failed (bb %ux%u, layer %ux%u)", bbDesc.Width, bbDesc.Height, desc.Width, desc.Height);
         return;
     }
-    IDirect3DStateBlock9* saved = nullptr;
-    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved)
+    SavedTargetState saved(device);
+    if (!saved.ok())
     {
         copySurf->Release();
         return;
     }
-    IDirect3DSurface9* prevRt = nullptr;
-    IDirect3DSurface9* prevDs = nullptr;
-    device->GetRenderTarget(0, &prevRt);
-    device->GetDepthStencilSurface(&prevDs);
     if (SUCCEEDED(device->SetRenderTarget(0, surf)))
     {
-        device->SetDepthStencilSurface(nullptr);
-        D3DVIEWPORT9 vp{ 0, 0, desc.Width, desc.Height, 0.f, 1.f };
-        device->SetViewport(&vp);
-        device->SetVertexShader(nullptr);
-        device->SetPixelShader(nullptr);
-        device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-        device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-        device->SetRenderState(D3DRS_FOGENABLE, FALSE);
-        device->SetRenderState(D3DRS_LIGHTING, FALSE);
-        device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        SetFlatDrawState(device, desc.Width, desc.Height);
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
         device->SetRenderState(D3DRS_COLORWRITEENABLE,
             D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
@@ -25503,16 +26911,7 @@ static void PauseLayerColourFromBackbuffer(IDirect3DDevice9* device, IDirect3DSu
         device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
         DrawFullTargetQuad(device, desc.Width, desc.Height);
     }
-    saved->Apply();
-    saved->Release();
-    if (prevRt)
-    {
-        device->SetRenderTarget(0, prevRt);
-        prevRt->Release();
-    }
-    device->SetDepthStencilSurface(prevDs);
-    if (prevDs)
-        prevDs->Release();
+    saved.Restore();
     copySurf->Release();
     static int s_ok;
     if (s_ok++ < 2)
@@ -25534,29 +26933,17 @@ static void FixPauseLayerAlpha(IDirect3DDevice9* device, IDirect3DSurface9* surf
         copySurf->Release();
         copySurf = nullptr;
     }
-    IDirect3DStateBlock9* saved = nullptr;
-    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved)
+    SavedTargetState saved(device);
+    if (!saved.ok())
+    {
+        if (copySurf)
+            copySurf->Release();
         return;
-    IDirect3DSurface9* prevRt = nullptr;
-    IDirect3DSurface9* prevDs = nullptr;
-    device->GetRenderTarget(0, &prevRt);
-    device->GetDepthStencilSurface(&prevDs);
+    }
     if (SUCCEEDED(device->SetRenderTarget(0, surf)))
     {
-        device->SetDepthStencilSurface(nullptr);
-        D3DVIEWPORT9 vp{ 0, 0, desc.Width, desc.Height, 0.f, 1.f };
-        device->SetViewport(&vp);
-        device->SetVertexShader(nullptr);
-        device->SetPixelShader(nullptr);
+        SetFlatDrawState(device, desc.Width, desc.Height);
         device->SetTexture(0, nullptr);
-        device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-        device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-        device->SetRenderState(D3DRS_FOGENABLE, FALSE);
-        device->SetRenderState(D3DRS_LIGHTING, FALSE);
-        device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
         device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
         device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
@@ -25597,16 +26984,7 @@ static void FixPauseLayerAlpha(IDirect3DDevice9* device, IDirect3DSurface9* surf
     }
     else if (copySurf)
         copySurf->Release();
-    saved->Apply();
-    saved->Release();
-    if (prevRt)
-    {
-        device->SetRenderTarget(0, prevRt);
-        prevRt->Release();
-    }
-    device->SetDepthStencilSurface(prevDs);
-    if (prevDs)
-        prevDs->Release();
+    saved.Restore();
 }
 
 // One full-target quad with the bound pixel shader (state saved by the caller).
@@ -25742,17 +27120,13 @@ static void TitleLayerPremultiplied(IDirect3DDevice9* device, IDirect3DSurface9*
     const BootHudRects& capRects = g_BootHudRects[g_BootHudRectsSlot.load(std::memory_order_acquire)];
     const float noRect[4] = { 2.f, 2.f, -1.f, -1.f };
     const float* capMask = capRects.capMask ? capRects.capRect : noRect;
-    IDirect3DStateBlock9* saved = nullptr;
-    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved)
+    SavedTargetState saved(device);
+    if (!saved.ok())
     {
         if (b0) b0->Release();
         if (b1) b1->Release();
         return;
     }
-    IDirect3DSurface9* prevRt = nullptr;
-    IDirect3DSurface9* prevDs = nullptr;
-    device->GetRenderTarget(0, &prevRt);
-    device->GetDepthStencilSurface(&prevDs);
     device->SetDepthStencilSurface(nullptr);
     device->SetVertexShader(nullptr);
     device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
@@ -25798,18 +27172,9 @@ static void TitleLayerPremultiplied(IDirect3DDevice9* device, IDirect3DSurface9*
     TitleLayerSampler(device, 0, copy, false);
     TitleLayerSampler(device, 1, doGlow ? static_cast<IDirect3DBaseTexture9*>(bloom0) : copy, true);
     TitleLayerQuad(device, surf, desc.Width, desc.Height);
-    saved->Apply();
-    saved->Release();
+    saved.Restore();
     if (b0) b0->Release();
     if (b1) b1->Release();
-    if (prevRt)
-    {
-        device->SetRenderTarget(0, prevRt);
-        prevRt->Release();
-    }
-    device->SetDepthStencilSurface(prevDs);
-    if (prevDs)
-        prevDs->Release();
     static int s_log;
     static int s_lastMode = -1;
     const int mode = doGlow ? 1 : 0;
@@ -25954,23 +27319,12 @@ void VR::McPauseHudBeginOnMatThread()
         g_McPauseHudBound.store(false, std::memory_order_release);
         return;
     }
-    IMatRenderContext* ctx = nullptr;
-    if (m_Game && m_Game->m_MaterialSystem)
-        ctx = bmvr::SehGetRenderContext(m_Game->m_MaterialSystem);
-    PreparePauseHudForVgui(ctx);
-    if (ctx)
-        bmvr::SehReleaseMatContext(ctx);
+    PreparePauseHudForVgui();
     g_McPauseHudBound.store(true, std::memory_order_release);
 }
 
 void VR::McPauseHudEndOnMatThread()
 {
-    IMatRenderContext* ctx = nullptr;
-    if (m_Game && m_Game->m_MaterialSystem)
-        ctx = bmvr::SehGetRenderContext(m_Game->m_MaterialSystem);
-    FinishPauseHudExtraPaint(ctx);
-    if (ctx)
-        bmvr::SehReleaseMatContext(ctx);
     // Colour/alpha fix + pointer on the material thread, in order with the
     // paint. Done at Present instead (other thread) it raced the next
     // frame's clear and repaint: flicker (2026-10-27).
@@ -26265,7 +27619,7 @@ void VR::ClearStereoEyeSurfaces()
 
     m_RefractEyeDone = nullptr;   // RefractOncePerEye: new eye frame
     // Eye MSAA: back to the multisampled surfaces for this eye's scene.
-    if (UseVrMsaa())
+    if (UseVrMsaa() && !(g_McPlayScope && !bmvr::g_ScopePipMsaa))
     {
         GpuTimerScope scope(device, "msaa begin");
         bmvr::MsaaEyeBegin(device, color, depth);
@@ -26804,6 +28158,26 @@ void VR::SubmitVRTextures()
                 LogOpenXrPublishRate();
                 return;
             }
+            // Warmup done, first stereo pair not drawn yet: this Present would
+            // send the window, i.e. the desktop mirror (left | right eye side
+            // by side), as a flat panel for a frame after every load of
+            // another map. Keep the loading panel; at most 1 s, in case
+            // stereo never starts.
+            if (inGame && m_GameplayEligible && !Want2dMenuPanel() && !m_DirectEyeSubmit)
+            {
+                if (m_FirstPairWaitTick == 0)
+                {
+                    m_FirstPairWaitTick = (std::max<DWORD>)(GetTickCount(), 1u);
+                    Game::logMsg("OpenXR publish held until the first stereo pair (keep last compositor frame)");
+                }
+                if (GetTickCount() - m_FirstPairWaitTick < 1000u)
+                {
+                    LogOpenXrPublishRate();
+                    return;
+                }
+            }
+            else
+                m_FirstPairWaitTick = 0;
         }
         // Skip Present copy only when the mat-thread functor actually queued
         // (or already copied). Returning here with no copy froze the HMD on
@@ -26877,7 +28251,7 @@ void VR::SubmitVRTextures()
         }
         else if (McPipelineEnabled() && !m_McPairSinceLoad.load(std::memory_order_acquire) && m_DirectEyeSubmit
             && !Want2dMenuPanel()
-            && (m_McAfterLoadTick == 0 ? (m_McAfterLoadTick = GetTickCount() | 1u, true)
+            && (m_McAfterLoadTick == 0 ? (m_McAfterLoadTick = (std::max<DWORD>)(GetTickCount(), 1u), true)
                                        : GetTickCount() - m_McAfterLoadTick < 1000u))
         {
             static int s_heldAfterLoad;
@@ -27000,6 +28374,13 @@ void VR::SubmitVRTextures()
                 }
                 m_CaptureReentry = false;
                 copyDev->Release();
+                // The eyes now hold a flat picture. Until a stereo pair is
+                // drawn over it the Present fallback must not send them as
+                // one: the same picture at the same pixels of two off-centre
+                // eyes = a different direction per eye. (Loading alone does
+                // not arm this: a map change leaves the multicore path off.)
+                m_McPairSinceLoad.store(false, std::memory_order_release);
+                m_McAfterLoadTick = 0;
                 static int s_monoCopyLog;
                 if (s_monoCopyLog < 4)
                 {
@@ -27174,6 +28555,7 @@ void VR::UpdateTracking()
                 m_WalkTurnRefYawDeg = m_HmdAngAbs.y;
                 m_WalkTurnRefPending = false;
             }
+            Game::logMsg("Walk direction reference (Turn only): head yaw %.1f, head now %.1f", m_WalkTurnRefYawDeg, m_HmdAngAbs.y);
             m_HmdOriginLatched = true;
             m_PrevAppliedHmdYaw = m_HmdAngAbs.y;
             m_PrevAppliedHmdPitch = m_HmdAngAbs.x;
@@ -27474,6 +28856,8 @@ std::atomic<float> MagReload::g_XenWrist[12]{};
 std::atomic<unsigned> MagReload::g_XenWristMs{ 0 };
 std::atomic<unsigned> MagReload::g_SatchelBagMs{ 0 };
 std::atomic<float> MagReload::g_GunWrist[2][12]{};
+std::atomic<float> MagReload::g_ScopeBone[12]{};
+std::atomic<unsigned> MagReload::g_ScopeBoneMs{ 0 };
 std::atomic<float> MagReload::g_GunArmBones[2][5][12]{};
 std::atomic<bool> MagReload::g_GunArmsForeign{ false };
 std::atomic<unsigned> MagReload::g_GunArmMask[2]{};
@@ -27738,7 +29122,7 @@ const MagReload::WeaponDef& MagReload::Def(int weapon)
         { "crossbow", "clip_export_bone", "handle", 5, 12.25f, false,
           "weapons/crossbow/empty.wav", "weapons/crossbow/draw_string.wav",
           { 0.01f, -0.33f, 0.20f }, { 1.30f, -3.40f, 0.05f }, false, nullptr, { 0, 0, 0 }, "body_export_bone",
-          0.f, 6.21f, 0.f, nullptr, nullptr, nullptr, nullptr, -1, false, nullptr, {}, 0.f, 2.f, -1, 0.85f, 40.f, 3.f },
+          0.f, 6.21f, 0.f, nullptr, nullptr, nullptr, nullptr, -1, false, nullptr, {}, 0.f, 2.f, -1, 0.85f, 40.f, 3.f, 12.f },
         // .357: speed loader into the swung-out cylinder (Chamber); the
         // cylinder scrubs the stock gun_reload1 clip.
         { "357", "speed_loader", nullptr, 6, 0.f, false,
@@ -28095,6 +29479,13 @@ void VR::UpdateMagReload(uint32_t& buttons)
         int seatShow = -1;
         int seatFrom = -1;
         DWORD seatMs = 0;
+        // The game's weapon entity while this gun is the active one (client
+        // handle), 0 once it was put away and its hidden refill given back.
+        uint32_t handle = 0;
+        // Rounds of the game's count that are really in the gun while it waits
+        // for a magazine; the rest is the game's own hidden refill, which the
+        // hands have not loaded yet. -1 = no hidden refill (magazine seated).
+        int RoundsKept() const { return mag == kLoaded ? -1 : dryRefill ? 0 : outBase; }
     };
     static WeaponState s_w[kWeaponCount];
     // Map change: the hands' state from the previous map, taken over per gun
@@ -28186,6 +29577,28 @@ void VR::UpdateMagReload(uint32_t& buttons)
         s_pulseReload = false;
         s_handsDoneWeapon = kWeaponNone;
         g_BoltGrab.store(false);
+    }
+    // Glock and MP5 share their rounds. One put away without a new magazine gives
+    // the game's hidden refill back to the reserve, else those rounds are missing
+    // for the other gun (user 2026-12-15: both empty, 30 rounds picked up, glock
+    // showed 30, MP5 13). By the game's active weapon: empty hands keep the gun.
+    const uint32_t activeHandle = m_Game ? m_Game->ActiveWeaponHandle() : 0;
+    for (const int k : { static_cast<int>(kWeaponMp5), static_cast<int>(kWeaponGlock) })
+    {
+        WeaponState& o = s_w[k];
+        if (!o.handle || !activeHandle || activeHandle == o.handle)
+            continue;
+        const uint32_t handle = o.handle;
+        o.handle = 0;
+        const int keep = o.RoundsKept();
+        int reserveNow = -1;
+        const int moved = keep >= 0 ? m_Game->ReturnClipToReserve(handle, keep, Def(k).maxClip, reserveNow) : 0;
+        if (moved <= 0)
+            continue;
+        o.lastClip = keep;
+        o.lastReserve = reserveNow;
+        Game::logMsg("Mag reload: %s put away without a magazine, %d rounds back to the reserve (%d stays, reserve %d)",
+            Def(k).name, moved, keep, reserveNow);
     }
     const int weapon = MagReloadWeaponNow();
     MagReload::g_HolsteredWeapon.store(weapon == kWeaponNone ? MagReloadWeaponNow(true) : kWeaponNone);
@@ -28331,10 +29744,12 @@ void VR::UpdateMagReload(uint32_t& buttons)
                 def.name, c.lastClip, clip, c.lastReserve, reserve);
     }
     w.lastReserve = reserve;
+    w.handle = activeHandle;
     // MP5 / glock: a round left in the chamber with the magazine out fires
-    // once (below).
+    // once (below). Black Mesa crossbow: the bolt on the drawn string, the
+    // same (user 2026-12-18: it went with the magazine).
     const bool chamberWithoutMag = def.boltBone && !def.tube && !def.singleShot
-        && weapon != kWeaponCrossbow && weapon != kWeaponRpg && weapon != kWeapon357;
+        && weapon != kWeaponRpg && weapon != kWeapon357;
     // The seated magazine can be taken hold of and pulled out by hand (MP5,
     // Black Mesa crossbow: WeaponDef::tipSnapCm, the draw code's pull).
     const bool magPullable = def.tipSnapCm > 0.f && !def.singleShot;
@@ -28432,16 +29847,16 @@ void VR::UpdateMagReload(uint32_t& buttons)
             unpark("no reload came");
     }
     // Magazine pulled out by hand and dropped: its rounds go with it (as an
-    // eject; an MP5's chambered round stays, the crossbow's bolt goes with
-    // it, as its eject) and the game reloads. Also when it
+    // eject; a round in the MP5 / glock chamber or a bolt on the drawn
+    // crossbow string stays) and the game reloads. Also when it
     // left the hand by a weapon switch or a map change, which only set the
     // state to empty (the next magazine then seated with the old count and no
     // reload, and the dropped rounds were never lost).
     auto dropPulledMag = [&](const char* how) {
         w.magPulled = false;
-        // An MP5 / glock round in the chamber stays; the crossbow's bolt goes
-        // with its magazine.
-        discardMagRounds((weapon != kWeaponCrossbow && w.chambered) ? 1 : 0, "magazine pulled out");
+        // A round in the MP5 / glock chamber stays, and the crossbow's bolt on
+        // its drawn string.
+        discardMagRounds((chamberWithoutMag && w.chambered) ? 1 : 0, "magazine pulled out");
         w.outBase = clip;
         startGameReload(chamberWithoutMag && w.chambered && clip > 0);
         if (reserve != 0)
@@ -28643,6 +30058,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
             g_RpgInsert.store(-1.f);
             g_NearWell.store(false);
             s_wasEngaged = false;
+            g_SqueezeSpent.store(true); // not a two-hand grab too (magazine above)
             Buzz(bmvr::haptics::Ev::AmmoFromHip, OffHandRole());
             Game::logMsg("Mag reload: rpg rocket taken from the hip (%d rockets)", rounds);
         }
@@ -28782,6 +30198,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
         else if (!boltGrab && gripEdge && w.mag != kInHand && w.shells < tubeCap && atLeftHip())
         {
             w.mag = kInHand;
+            g_SqueezeSpent.store(true); // not a two-hand grab too (magazine above)
             Buzz(bmvr::haptics::Ev::AmmoFromHip, OffHandRole());
             Game::logMsg("Mag reload: shotgun shell taken from the hip (%d in the tube)", w.shells);
         }
@@ -29076,6 +30493,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
         else if (w.mag == kEmpty && s_phase == 2 && gripEdge && atLeftHip())
         {
             w.mag = kInHand;
+            g_SqueezeSpent.store(true); // not a two-hand grab too (magazine above)
             Buzz(bmvr::haptics::Ev::AmmoFromHip, OffHandRole());
             Game::logMsg("Mag reload: 357 speed loader taken from the hip");
         }
@@ -29228,7 +30646,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
         // count from the reserve; those rounds are the next magazine (user
         // 2026-11-19: every magazine cost double).
         if (w.mag == kLoaded)
-            discardMagRounds((weapon != kWeaponCrossbow && w.chambered) ? 1 : 0, "magazine ejected");
+            discardMagRounds((chamberWithoutMag && w.chambered) ? 1 : 0, "magazine ejected");
         w.mag = kEmpty;
         w.outBase = clip;
         w.magPulled = false;
@@ -29301,6 +30719,10 @@ void VR::UpdateMagReload(uint32_t& buttons)
     {
         w.mag = kInHand;
         g_MagSlide.store(-1.f);
+        // The squeeze that took it is spent: a fast reload seats the
+        // magazine inside the two-hand grip's 0.4 s grace and the same
+        // held squeeze took the gun (user 2026-12-18, Glock).
+        g_SqueezeSpent.store(true);
         Buzz(bmvr::haptics::Ev::AmmoFromHip, OffHandRole());
         Game::logMsg("Mag reload: %s magazine taken from the hip", def.name);
         // The reload held back for a chambered round (no-op once it ran).
@@ -29602,13 +31024,28 @@ void VR::UpdateMagReload(uint32_t& buttons)
         //   chambers; held open with a loaded magazine, a short tug does it.
         static bool s_slideArmed = false;
         const float pull = g_BoltPull.load();
+        // Black Mesa crossbow: the string's draw sounds as the pull starts,
+        // its catch at full back (user 2026-12-18: silent until fully back).
+        const bool xbowHandle = StringDrawn(def) && !def.singleShot;
+        static bool s_xbowDrawPlayed = false;
         if (s_boltFull && pull <= 0.1f)
             s_boltFull = false;
         if (!s_boltFull && pull >= 0.2f)
+        {
+            if (xbowHandle && !s_slideArmed && !w.chambered)
+            {
+                const char* draw = bmvr::soundcuts::Sample(bmvr::soundcuts::kCrossbowDraw, nullptr);
+                sound(draw);
+                s_xbowDrawPlayed = draw != nullptr;
+            }
             s_slideArmed = true;
+        }
         auto chamberSound = [&]() {
             if (def.slideLocksBack)
                 sound(bmvr::soundcuts::Sample(bmvr::soundcuts::kGlockSlideForward, def.boltSound));
+            // Its draw already sounded: only the catch (else the whole sound).
+            else if (xbowHandle && s_xbowDrawPlayed)
+                sound(bmvr::soundcuts::Sample(bmvr::soundcuts::kCrossbowCatch, nullptr));
             // MP5: Black Mesa's own charging handle (HL2's smg1 switch was
             // louder on the left).
             else if (weapon == kWeaponMp5)
@@ -29744,16 +31181,18 @@ void VR::UpdateMagReload(uint32_t& buttons)
         : ((roundWithoutMag && w.chambered) || w.parked) ? 1 : 0);
     if (w.mag != kDry)
         g_DryClicks.store(0);
+    // The bolt on the string: drawn with a magazine in (also as the hand
+    // draws it), or kept there with the magazine out (roundWithoutMag).
     if (StringDrawn(def))
-        g_XbowDart.store(w.mag == kLoaded && clip > 0 && (w.chambered || (boltGrab && g_BoltPull.load() > 0.85f)));
+        g_XbowDart.store(clip > 0
+            && ((w.mag == kLoaded && (w.chambered || (boltGrab && g_BoltPull.load() > 0.85f))) || (roundWithoutMag && w.chambered)));
     // After a dry fire the game's own reload already moved a magazine from
     // the reserve into its count; until the new magazine is seated the HUD
     // shows those rounds in the reserve (user 2026-11-19: the reserve dropped
     // the moment the gun ran dry).
+    const int kept = w.RoundsKept();
     g_DisplayReserveExtra.store(w.mag == kLoaded ? -seatAhead
-        : clip <= 0 ? 0
-        : w.dryRefill ? clip
-        : w.outBase >= 0 ? (std::max)(0, clip - w.outBase) : 0);
+        : kept >= 0 ? (std::max)(0, clip - kept) : 0);
     g_State.store(w.mag);
     if (clip > w.lastClip && w.lastClip >= 0)
         Game::logMsg("Mag reload: %s clip %d -> %d (mag %d, reserve %d)", def.name, w.lastClip, clip, w.mag, reserve);

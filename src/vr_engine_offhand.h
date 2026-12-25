@@ -62,7 +62,9 @@ namespace EngineOffHand
     // goes with the gun of this draw; against the controller it lagged the
     // gun a frame: the hand wiggled on the held crossbow magazine, user
     // 2026-12-04).
-    enum Anchor { kController = 0, kXbowKnob = 1, kGunWrist = 2, kGunMag = 3 };
+    // kDoorHandle: a door handle the hand holds (VR::HeldDoorHandFrame): against the
+    // controller the wrap lagged a frame and a fast hand went through the handle (2026-12-22).
+    enum Anchor { kController = 0, kXbowKnob = 1, kGunWrist = 2, kGunMag = 3, kDoorHandle = 4 };
     // The glove pass's hand spot for the pose it publishes (set by VR before
     // DrawForEye, same thread): on a rung / valve or not, and the tracking
     // shift to that spot from the controller (VR::PinnedHandDrawPos). The
@@ -91,6 +93,40 @@ namespace EngineOffHand
         std::memcpy(rel, s.rel[side], sizeof(s.rel[side]));
         if (anchor)
             *anchor = s.anchor[side];
+        return true;
+    }
+    // One box around the drawn hand (its 16 joints + 0.75 for the skin): middle in the
+    // controller's frame (forward, right, up) and half size. False (and a 3-unit box a little
+    // in front of the controller) without a fresh pose taken against the controller.
+    inline bool HandBox(int side, float centre[3], float& half)
+    {
+        centre[0] = 1.5f;
+        centre[1] = 0.f;
+        centre[2] = -0.5f;
+        half = 3.f;
+        float rel[kJoints][12];
+        int anchor = -1;
+        if (!Read(side, rel, 250, &anchor) || anchor != kController)
+            return false;
+        float mid[3], most = 0.f, len = 0.f;
+        for (int k = 0; k < 3; ++k)
+        {
+            float lo = 1e9f, hi = -1e9f;
+            for (int j = 0; j < kJoints; ++j)
+            {
+                const float v = rel[j][k * 4 + 3];
+                lo = v < lo ? v : lo;
+                hi = v > hi ? v : hi;
+            }
+            most = hi - lo > most ? hi - lo : most;
+            mid[k] = 0.5f * (lo + hi);
+            len += (lo + hi) * (lo + hi);
+        }
+        if (!(most > 0.5f && most < 20.f && len < 30.f * 30.f))
+            return false;
+        std::memcpy(centre, mid, sizeof(mid));
+        const float m = most * 0.5f + 0.75f;
+        half = m < 1.5f ? 1.5f : m > 5.f ? 5.f : m;
         return true;
     }
     // The pin state of the last published pose (see t_GlovePin).

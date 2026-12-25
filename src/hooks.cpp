@@ -3,6 +3,7 @@
 #include "vr_wet_blood.h"
 #include "vr_engine_offhand.h"
 #include "vr_grab_zones.h"
+#include "vr_body_radius.h"
 #include "vr_xbow_cock_bshift.h"
 #include "vr_xbow_cock_bm.h"
 #include "vr_gluon_grip.h"
@@ -15,8 +16,11 @@
 #include "bmvr_seh.h"
 #include "vr_xen_fog.h"
 #include "vr_shotgun_bolt_patch.h"
+#include "vr_console_meter_patch.h"
+#include "vr_arm_clip.h"
 #include "vr.h"
 #include "offsets.h"
+#include "vr_tram.h"
 
 // Diagnostic: DXVK logs every draw while this is set (BM deferred-light pass in a pass trace).
 extern "C" volatile int g_BmvrD3dDrawTrace = 0;
@@ -32,6 +36,20 @@ extern "C" volatile int g_BmvrFlashlightMatrixFix = 1;
 #include <atomic>
 #include <mutex>
 #include <set>
+#include <fstream>
+#include <iterator>
+
+// Hooks fn (already checked by the caller) and turns the hook on. A failure is logged and counted for
+// the out-of-date toast, and leaves *orig null.
+template <typename Fn>
+static bool HookOrNote(void* fn, void* detour, Fn* orig, const char* what, bool debugOnly = false)
+{
+    if (fn && MH_CreateHook(fn, detour, reinterpret_cast<LPVOID*>(orig)) == MH_OK && MH_EnableHook(fn) == MH_OK)
+        return true;
+    *orig = nullptr;
+    Game::noteMissingOffset(what, debugOnly);
+    return false;
+}
 
 // The areaportal setup's call into ComputeViewMatrices (E8 rel32 just before
 // kAreaPortalComputeViewReturnRva) must target `fn`; otherwise this is another
@@ -68,6 +86,8 @@ static ClientCurrentViewIdFn g_ClientCurrentViewId = nullptr;
 static int __cdecl PixelVisCurrentViewId()
 {
     const int id = g_ClientCurrentViewId();
+    if (Hooks::m_VR && Hooks::m_VR->m_ScopePipPass && id >= 0 && id < 0x100)
+        return id + 0x200;
     if (bmvr::g_PixelVisPerEye && Hooks::m_VR && Hooks::m_VR->m_StereoEye == 2 && id >= 0 && id < 0x100)
         return id + 0x100;
     return id;
@@ -195,7 +215,8 @@ static void __fastcall SaveShotWriter(void* ecx, void* edx, const char* name, in
     using GetContextFn = void*(__thiscall*)(void*);
     using ReleaseFn = int(__thiscall*)(void*);
     void* ctx = (*reinterpret_cast<GetContextFn**>(materials))[Offsets::kIMaterialSystem_GetRenderContext / 4](materials);
-    void** slot = ctx ? *reinterpret_cast<void***>(ctx) + Offsets::kIMatRenderContext_ReadPixels / 4 : nullptr;
+    void** slot = ctx && BMVR_OFFSET_OK(kIMatRenderContext_ReadPixels)
+        ? *reinterpret_cast<void***>(ctx) + Offsets::kIMatRenderContext_ReadPixels / 4 : nullptr;
     void* real = slot ? *slot : nullptr;
     g_RealSaveShotReadPixels = reinterpret_cast<SaveShotReadPixelsFn>(real);
     g_SaveShotThread = GetCurrentThreadId();
@@ -369,7 +390,10 @@ static float __fastcall PixelVisFractionStats(void* ecx, void* edx, const void* 
     t_GlowTraceHaveRaw = false;
     float f = g_OrigPixelVisFraction(ecx, params, handle);
     const int eye = Hooks::m_VR ? Hooks::m_VR->m_StereoEye : 0;
-    if (smooth && (eye == 1 || eye == 2) && std::isfinite(f) && g_ClientCurrentViewId)
+    // Not for the scope picture: it runs as eye 1 and would blend its own
+    // visibility into the eyes' glows.
+    const bool scopePass = Hooks::m_VR && Hooks::m_VR->m_ScopePipPass;
+    if (smooth && !scopePass && (eye == 1 || eye == 2) && std::isfinite(f) && g_ClientCurrentViewId)
         f = GlowStereoSmooth(handle, g_ClientCurrentViewId(), eye, f);
     if (!g_PixelVisStatsOn && !bmvr::glowtrace::Active())
         return f;
@@ -684,6 +708,12 @@ static float g_FlareAxisShiftY = 0.f;
 static bool g_FlareElementOnLight = true;
 static float g_FlareAngleFade = 1.f;
 static float g_FlareRoll = 0.f;
+// Sun flares (GodRayDiscWorld): the quads are sized in eye pixels, so off the
+// view axis they look oval. Affine in NDC (x' = a x + b y + tx, ...) about the
+// light that draws them as if they lay on a plane facing it. Set per element.
+struct FlareWarp { bool on = false; float a = 1.f, b = 0.f, c = 0.f, d = 1.f, tx = 0.f, ty = 0.f; };
+static FlareWarp g_FlareWarp;
+static bool g_FlareIsSun = false;
 // client CurrentViewOrigin() global: the view of the pass being drawn.
 static const float* g_ClientViewOrigin = nullptr;
 
@@ -760,11 +790,57 @@ static float FlareLevelRoll(const float* world, const float* view)
     return a * level;
 }
 
+// The warp for a light at `world`, and the roll that puts the quad's horizontal
+// on the world horizon there. False = light behind the eye or odd matrices.
+static bool FlareSunWarp(const float* world, const float* view, const float* proj, FlareWarp& w, float& roll)
+{
+    float v[3];
+    for (int r = 0; r < 3; ++r)
+        v[r] = view[r * 4] * world[0] + view[r * 4 + 1] * world[1] + view[r * 4 + 2] * world[2] + view[r * 4 + 3];
+    const float depth = -v[2];
+    if (!(depth > 1.f) || !(proj[0] > 0.01f) || !(proj[5] > 0.01f))
+        return false;
+    const float tx = v[0] / depth, ty = v[1] / depth;
+    const float t2 = tx * tx + ty * ty;
+    if (!(t2 < 25.f))
+        return false;
+    // Tangent space: 1/cos across, 1/cos^2 along the direction from the view axis.
+    const float k = std::sqrt(1.f + t2);   // 1 / cos
+    const float s = t2 > 1e-8f ? k * (k - 1.f) / t2 : 0.f;
+    const float axx = k + s * tx * tx, axy = s * tx * ty, ayy = k + s * ty * ty;
+    w.a = axx;
+    w.b = axy * proj[0] / proj[5];
+    w.c = axy * proj[5] / proj[0];
+    w.d = ayy;
+    const float lx = proj[0] * tx - proj[2], ly = proj[5] * ty - proj[6];
+    w.tx = lx - w.a * lx - w.b * ly;
+    w.ty = ly - w.c * lx - w.d * ly;
+    w.on = true;
+    // World horizontal at the light (world up x direction) in camera space,
+    // turned back with the plane onto the view axis.
+    const float n[3] = { tx / k, ty / k, -1.f / k };
+    const float up[3] = { view[2], view[6], view[10] };
+    float h[3] = { n[1] * up[2] - n[2] * up[1], n[2] * up[0] - n[0] * up[2], n[0] * up[1] - n[1] * up[0] };
+    const float hLen = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+    roll = 0.f;
+    if (hLen > 1e-3f)
+    {
+        const float f = h[2] / (1.f + 1.f / k);   // (h . (axis + n)) / (1 + axis . n), h . n = 0
+        roll = std::atan2(h[1] + f * n[1], h[0] + f * n[0]);
+        const float pi = 3.14159265f;   // a streak looks the same turned half way round
+        while (roll > pi * 0.5f) roll -= pi;
+        while (roll <= -pi * 0.5f) roll += pi;
+        roll *= (std::min)(1.f, hLen / 0.2f);
+    }
+    return true;
+}
+
 static void __cdecl FlareWorldToScreenHook(const float* world, const float* size, float* out)
 {
     g_OrigFlareWorldToScreen(world, size, out);
     g_FlareAxisShiftX = 0.f;
     g_FlareAxisShiftY = 0.f;
+    g_FlareWarp = FlareWarp();
     if (!g_FlareMaterials || !*g_FlareMaterials)
         return;
     void* materials = *g_FlareMaterials;
@@ -792,7 +868,7 @@ static void __cdecl FlareWorldToScreenHook(const float* world, const float* size
         // the axis decides how the rays turn, and near the axis it differs a
         // lot per eye. Each eye then gets that layout at its own view of the light.
         const int eye = Hooks::m_VR ? Hooks::m_VR->m_StereoEye : 0;
-        if (bmvr::g_FlareSharedLayout && (eye == 1 || eye == 2))
+        if (bmvr::g_FlareSharedLayout && (eye == 1 || eye == 2) && !Hooks::m_VR->m_ScopePipPass)
         {
             const float depth = -(view[8] * world[0] + view[9] * world[1] + view[10] * world[2] + view[11]);
             if (depth > 1.f)
@@ -810,6 +886,12 @@ static void __cdecl FlareWorldToScreenHook(const float* world, const float* size
     g_FlareRoll = 0.f;
     if (bmvr::g_FlareLevel && Hooks::m_VR && Hooks::m_VR->m_StereoEye != 0)
         g_FlareRoll = FlareLevelRoll(world, view);
+    if (bmvr::g_GodRayDiscWorld && g_FlareIsSun && g_FlareElementOnLight && Hooks::m_VR && Hooks::m_VR->m_StereoEye != 0)
+    {
+        float roll = 0.f;
+        if (FlareSunWarp(world, view, proj, g_FlareWarp, roll) && bmvr::g_FlareLevel)
+            g_FlareRoll = roll;
+    }
     // Fade by the angle off the view axis, seen from between the eyes.
     g_FlareAngleFade = 1.f;
     if (bmvr::g_FlareFadeAngle > 0.f && proj[0] > 0.01f && proj[5] > 0.01f && size[0] > 0.f && size[1] > 0.f)
@@ -832,8 +914,11 @@ static void __fastcall FlareElementHook(void* ecx, void* edx, float scale, float
     const int type = *reinterpret_cast<const int*>(element);
     const float along = *reinterpret_cast<const float*>(element + 0x30);
     g_FlareElementOnLight = !(type == 1 || type == 4) || std::abs(along) < 0.01f;
+    g_FlareIsSun = ecx && *reinterpret_cast<const int*>(static_cast<const char*>(ecx) + Offsets::kLensflareType) == 1;
     g_OrigFlareElement(ecx, scale, x, y, z, element, size);
     g_FlareElementOnLight = true;
+    g_FlareIsSun = false;
+    g_FlareWarp = FlareWarp();
 }
 
 static void __fastcall FlareDrawQuadHook(void* ecx, void* edx, void* material, int x, int y, int w, int h, void* color, float angle)
@@ -903,9 +988,24 @@ static void __fastcall FlareDrawQuadHook(void* ecx, void* edx, void* material, i
     // The quad draw uses the client's render context; identity model around it (ScreenModel above).
     static ScreenModel::SiteStats s_flareModel{ "flare quad" };
     ScreenModel::ClientCtx cc;
-    const bool wrap = ScreenModel::Check(s_flareModel, cc.ctx, "lensflare");
+    const bool warp = g_FlareWarp.on && cc.ctx;
+    const bool wrap = ScreenModel::Check(s_flareModel, cc.ctx, "lensflare") || warp;
     if (wrap)
         ScreenModel::Begin(cc.ctx);
+    if (warp)
+    {
+        const FlareWarp& f = g_FlareWarp;
+        const float model[16] = { f.a, f.b, 0.f, f.tx, f.c, f.d, 0.f, f.ty, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f };
+        using MatFn = void(__thiscall*)(void*, const float*);
+        reinterpret_cast<MatFn>(ScreenModel::Vt(cc.ctx)[0x60 / 4])(cc.ctx, model);
+        static int s_log;
+        if (s_log < 4)
+        {
+            ++s_log;
+            Game::logMsg("round sun flare: eye %d scale %.2f %.2f / %.2f %.2f roll %.1f deg", Hooks::m_VR ? Hooks::m_VR->m_StereoEye : 0,
+                f.a, f.b, f.c, f.d, g_FlareRoll * 57.2958f);
+        }
+    }
     g_OrigFlareDrawQuad(ecx, material, x, y, drawW, drawH, color, angle);
     if (wrap)
         ScreenModel::End(cc.ctx);
@@ -985,17 +1085,14 @@ static void InstallFlareHooks(uintptr_t client)
         return;
     }
     g_FlareMaterials = reinterpret_cast<void* const*>(client + Offsets::kClientMaterialsPtrRva);
-    if (MH_CreateHook(quad, reinterpret_cast<LPVOID>(&FlareDrawQuadHook),
-            reinterpret_cast<LPVOID*>(&g_OrigFlareDrawQuad)) != MH_OK
-        || MH_EnableHook(quad) != MH_OK)
+    if (!HookOrNote(quad, reinterpret_cast<void*>(&FlareDrawQuadHook), &g_OrigFlareDrawQuad,
+            "Lens flare quad draw (per-eye flare layout)"))
     {
-        g_OrigFlareDrawQuad = nullptr;
         Game::logMsg("Lens flare eye axis: quad hook failed (off)");
         return;
     }
-    if (MH_CreateHook(pos, reinterpret_cast<LPVOID>(&FlareWorldToScreenHook),
-            reinterpret_cast<LPVOID*>(&g_OrigFlareWorldToScreen)) != MH_OK
-        || MH_EnableHook(pos) != MH_OK)
+    if (!HookOrNote(pos, reinterpret_cast<void*>(&FlareWorldToScreenHook), &g_OrigFlareWorldToScreen,
+            "Lens flare position (per-eye flare layout)"))
     {
         Game::logMsg("Lens flare eye axis: position hook failed (off)");
         return;
@@ -1003,9 +1100,8 @@ static void InstallFlareHooks(uintptr_t client)
     static const unsigned char kElementPrologue[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x2C, 0x56, 0x57 };
     auto* element = reinterpret_cast<unsigned char*>(client + Offsets::kLensflareElementRva);
     if (std::memcmp(element, kElementPrologue, sizeof(kElementPrologue)) != 0
-        || MH_CreateHook(element, reinterpret_cast<LPVOID>(&FlareElementHook),
-            reinterpret_cast<LPVOID*>(&g_OrigFlareElement)) != MH_OK
-        || MH_EnableHook(element) != MH_OK)
+        || !HookOrNote(element, reinterpret_cast<void*>(&FlareElementHook), &g_OrigFlareElement,
+            "Lens flare element (flare layers)"))
         Game::logMsg("Lens flare layers: element hook failed, all layers stay on");
     Game::logMsg("Lens flare eye axis hooks on (FlareEyeAxis=%d)", bmvr::g_FlareEyeAxis ? 1 : 0);
 
@@ -1018,9 +1114,8 @@ static void InstallFlareHooks(uintptr_t client)
     auto* frac = reinterpret_cast<unsigned char*>(client + Offsets::kLensflareFractionRva);
     if (std::memcmp(frac, kFractionPrologue, sizeof(kFractionPrologue)) != 0)
         Game::logMsg("flare log: fraction client+0x%X MISMATCH (off)", Offsets::kLensflareFractionRva);
-    else if (MH_CreateHook(frac, reinterpret_cast<LPVOID>(&FlareFractionLog),
-            reinterpret_cast<LPVOID*>(&g_OrigFlareFraction)) == MH_OK)
-        MH_EnableHook(frac);
+    else
+        HookOrNote(frac, reinterpret_cast<void*>(&FlareFractionLog), &g_OrigFlareFraction, "Lens flare fraction log", true);
 }
 
 // Performance log (PerfLog=true in VR/config.txt, or env BMVR_WORLDBATCH_STATS=1):
@@ -1154,9 +1249,8 @@ static void InstallEngineWorldBatchStats()
         Game::logMsg("worldbatch stats: prologue MISMATCH (not hooked)");
         return;
     }
-    if (MH_CreateHook(fn, reinterpret_cast<LPVOID>(&EngineWorldBatchStats),
-            reinterpret_cast<LPVOID*>(&g_OrigEngineWorldBatch)) == MH_OK
-        && MH_EnableHook(fn) == MH_OK)
+    if (HookOrNote(fn, reinterpret_cast<void*>(&EngineWorldBatchStats), &g_OrigEngineWorldBatch,
+            "world batch counters", true))
         Game::logMsg("Perf log: world batch counters on (%s), GPU pass timing %s",
             env ? "BMVR_WORLDBATCH_STATS" : "PerfLog", (bmvr::g_GpuPassTiming || bmvr::g_PerfLog) ? "on" : "off");
 }
@@ -1228,6 +1322,7 @@ namespace
     }
 
     void SnapCarriedProp(bool frameStart);
+    void SnapHeldDoor(bool frameStart);
 
     // Frame start (OnRenderStart, client+0xF3530) calls ParticleMgr()->Simulate
     // once, after the interpolation and before the threaded bone setup: a
@@ -1256,6 +1351,9 @@ namespace
             Hooks::m_VR->WaitPosesForStereoFrame();
         }
         SnapCarriedProp(true);
+        SnapHeldDoor(true);
+        if (Hooks::m_VR && Hooks::m_VR->m_IsVREnabled && Hooks::m_VR->IsGameplayEligible())
+            Hooks::m_VR->TramLeverFrame(false);
         BMVR_PROF("client ParticleMgr()->Simulate");
         g_OrigParticleMgrSimulate(ecx, dt);
     }
@@ -1275,12 +1373,39 @@ static void InstallParticleMgrSimulateHook(uintptr_t client)
         Game::noteMissingOffset("ParticleMgr::Simulate (carried prop at the hand before bone setup)");
         return;
     }
-    const bool ok = MH_CreateHook(fn, reinterpret_cast<void*>(&ParticleMgrSimulateHook),
-                        reinterpret_cast<void**>(&g_OrigParticleMgrSimulate)) == MH_OK
-        && MH_EnableHook(fn) == MH_OK;
-    if (!ok)
-        g_OrigParticleMgrSimulate = nullptr;
+    const bool ok = HookOrNote(fn, reinterpret_cast<void*>(&ParticleMgrSimulateHook), &g_OrigParticleMgrSimulate,
+            "ParticleMgr::Simulate (carried prop at the hand before bone setup)");
     Game::logMsg("ParticleMgr::Simulate hook %s (carried prop snapped before bone setup)", ok ? "on" : "FAILED");
+}
+
+// The rail tram's lever: the game poses it from the tram's speed (whenever it
+// updates the tram); the hand-held one goes over that (vr_tram.cpp).
+namespace
+{
+    using TramPoseFn = void(__thiscall*)(void* self);
+    TramPoseFn g_OrigTramPose = nullptr;
+    void __fastcall TramPoseHook(void* ecx, void* edx)
+    {
+        (void)edx;
+        g_OrigTramPose(ecx);
+        TramLever::AfterGamePose(ecx);
+    }
+}
+static void InstallTramPoseHook(uintptr_t client)
+{
+    if (g_OrigTramPose)
+        return;
+    static const unsigned char kBytes[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0x8B, 0x96, 0x84, 0x01, 0x00, 0x00 };
+    auto* fn = reinterpret_cast<unsigned char*>(client + Offsets::kClientTramPoseRva);
+    if (std::memcmp(fn, kBytes, sizeof(kBytes)) != 0)
+    {
+        Game::logMsg("Tram lever: client+0x%X prologue MISMATCH (the lever follows the tram's speed while held)", Offsets::kClientTramPoseRva);
+        Game::noteMissingOffset("client rail tram pose (tram lever)");
+        return;
+    }
+    const bool ok = HookOrNote(fn, reinterpret_cast<void*>(&TramPoseHook), &g_OrigTramPose,
+            "client rail tram pose (tram lever)");
+    Game::logMsg("Tram lever: pose hook %s", ok ? "on" : "FAILED");
 }
 
 static void InstallBoneParticleProf(uintptr_t client)
@@ -1306,7 +1431,7 @@ static void InstallBoneParticleProf(uintptr_t client)
             Game::logMsg("Perf log: %s prologue MISMATCH (not hooked)", h.name);
             continue;
         }
-        const bool ok = MH_CreateHook(fn, h.detour, h.orig) == MH_OK && MH_EnableHook(fn) == MH_OK;
+        const bool ok = HookOrNote(fn, h.detour, h.orig, h.name, true);
         Game::logMsg("Perf log: %s hook %s", h.name, ok ? "on" : "FAILED");
     }
 }
@@ -1500,12 +1625,59 @@ namespace
 {
     using PcfCameraFacingFn = void(__thiscall*)(void* self, void* particles, void* context, void* ctx, void* material);
     PcfCameraFacingFn g_OrigPcfCameraFacing = nullptr;
+    bool g_PcfParticlePosOk = false;
+
+    // The moon (oar_nightsky_moon: one particle/moon sprite) gets a quad square
+    // to the line of sight with world up, not to the view axis: parallel to the
+    // eye image it is oval off-centre and tilts as the head turns. turn: rows =
+    // right, up, back of a camera at the eye facing the moon, in camera space.
+    bool PcfMoonTurn(const void* particles, void* material, const float* view, float turn[9])
+    {
+        if (!bmvr::g_GodRayDiscWorld || !g_PcfParticlePosOk || !particles || !material)
+            return false;
+        const char* base = static_cast<const char*>(particles);
+        if (*reinterpret_cast<const int*>(base + Offsets::kParticleCollectionCount) != 1)
+            return false;
+        const char* name = reinterpret_cast<IMaterial*>(material)->GetName();
+        if (!name || (_stricmp(name, "particle/moon") != 0 && _stricmp(name, "particle\\moon") != 0))
+            return false;
+        const float* xyz = *reinterpret_cast<const float* const*>(base + Offsets::kParticleCollectionXyz);
+        if (!xyz)
+            return false;
+        float back[3];   // from the moon to the eye
+        float len = 0.f;
+        for (int r = 0; r < 3; ++r)
+        {
+            back[r] = -(view[r * 4] * xyz[0] + view[r * 4 + 1] * xyz[4] + view[r * 4 + 2] * xyz[8] + view[r * 4 + 3]);
+            len += back[r] * back[r];
+        }
+        len = std::sqrt(len);
+        if (!(len > 1.f) || !std::isfinite(len))
+            return false;
+        for (float& b : back)
+            b /= len;
+        const float up[3] = { view[2], view[6], view[10] };
+        float right[3] = { up[1] * back[2] - up[2] * back[1], up[2] * back[0] - up[0] * back[2], up[0] * back[1] - up[1] * back[0] };
+        const float rl = std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+        if (!(rl > 0.1f))   // straight overhead: no level there
+            return false;
+        for (float& r : right)
+            r /= rl;
+        for (int k = 0; k < 3; ++k)
+        {
+            turn[k] = right[k];
+            turn[3 + k] = back[(k + 1) % 3] * right[(k + 2) % 3] - back[(k + 2) % 3] * right[(k + 1) % 3];
+            turn[6 + k] = back[k];
+        }
+        return true;
+    }
 
     void __fastcall PcfCameraFacingLevel(void* self, void* edx, void* particles, void* context, void* ctx, void* material)
     {
         (void)edx;
         BMVR_PROF("hook PcfCameraFacing");
-        if (!bmvr::g_ParticleLevel || !ctx || !Hooks::m_VR || !Hooks::m_VR->m_IsVREnabled || Hooks::m_VR->m_StereoEye == 0)
+        if ((!bmvr::g_ParticleLevel && !bmvr::g_GodRayDiscWorld) || !ctx || !Hooks::m_VR || !Hooks::m_VR->m_IsVREnabled
+            || Hooks::m_VR->m_StereoEye == 0)
         {
             g_OrigPcfCameraFacing(self, particles, context, ctx, material);
             return;
@@ -1517,26 +1689,25 @@ namespace
         float view[16] = {}, proj[16] = {};
         reinterpret_cast<GetMatrixFn>(vt[0x78 / 4])(ctx, 0 /* MATERIAL_VIEW */, view);
         reinterpret_cast<GetMatrixFn>(vt[0x78 / 4])(ctx, 1 /* MATERIAL_PROJECTION */, proj);
-        const float phi = ParticleLevelAngle(view);
-        if (std::fabs(phi) < 1e-4f)
+        const float phi = bmvr::g_ParticleLevel ? ParticleLevelAngle(view) : 0.f;
+        const float c = std::cos(phi), s = std::sin(phi);
+        float turn[9] = { c, s, 0.f, -s, c, 0.f, 0.f, 0.f, 1.f };
+        const bool moon = PcfMoonTurn(particles, material, view, turn);
+        if (!moon && std::fabs(phi) < 1e-4f)
         {
             g_OrigPcfCameraFacing(self, particles, context, ctx, material);
             return;
         }
-        const float c = std::cos(phi), s = std::sin(phi);
+        // Built in turn * view, drawn with projection * turn^-1: same centres.
         float level[16], turned[16];
         std::memcpy(level, view, sizeof(level));
         std::memcpy(turned, proj, sizeof(turned));
-        for (int k = 0; k < 4; ++k)
-        {
-            level[k] = c * view[k] + s * view[4 + k];
-            level[4 + k] = -s * view[k] + c * view[4 + k];
-        }
+        for (int r = 0; r < 3; ++r)
+            for (int k = 0; k < 4; ++k)
+                level[r * 4 + k] = turn[r * 3] * view[k] + turn[r * 3 + 1] * view[4 + k] + turn[r * 3 + 2] * view[8 + k];
         for (int r = 0; r < 4; ++r)
-        {
-            turned[r * 4 + 0] = c * proj[r * 4 + 0] + s * proj[r * 4 + 1];
-            turned[r * 4 + 1] = -s * proj[r * 4 + 0] + c * proj[r * 4 + 1];
-        }
+            for (int k = 0; k < 3; ++k)
+                turned[r * 4 + k] = turn[k * 3] * proj[r * 4] + turn[k * 3 + 1] * proj[r * 4 + 1] + turn[k * 3 + 2] * proj[r * 4 + 2];
         ScreenModel::Probe probe(ctx);
         reinterpret_cast<IntFn>(vt[0x50 / 4])(ctx, 1);
         reinterpret_cast<MatFn>(vt[0x60 / 4])(ctx, turned);
@@ -1554,6 +1725,13 @@ namespace
             ++s_log;
             Game::logMsg("particle level: pcf camera-facing sprites turned %.1f deg (eye %d)", phi * 57.2958f,
                 Hooks::m_VR->m_StereoEye);
+        }
+        static int s_moonLog;
+        if (moon && s_moonLog < 4)
+        {
+            ++s_moonLog;
+            Game::logMsg("round moon: sprite faces the eye, %.1f deg off the view axis (eye %d)",
+                std::acos((std::min)(1.f, (std::max)(-1.f, turn[8]))) * 57.2958f, Hooks::m_VR->m_StereoEye);
         }
     }
 }
@@ -1610,6 +1788,279 @@ namespace
         return particle;
     }
 
+    bool NestedRenderView();   // below (RenderView nesting)
+
+    // Red dot as a world glow sprite (bmvr_aim_dot_world): drawn at the end of each world view's
+    // translucent pass (main 0, water reflection 3, refraction 4; not the 3D sky, monitors or
+    // shadow depth) the way C_EnvLaserDot::Draw draws the RPG dot (client 0x218490, build 26768221:
+    // GetRenderContext, BeginRender, Bind(sprites/redglow1, proxy), SpriteQuad(origin, w, w,
+    // white with alpha), EndRender, Release). The material is looked up each time (a dictionary
+    // lookup; nothing held across map loads); Bind precaches it at first use. Water reflections,
+    // refraction and bloom get it as they get the RPG dot.
+    // Material: the RPG dot's (sprites/redglow1: UnlitGeneric, $additive) without its $ignorez, as a
+    // loose file of ours. With $ignorez the dot showed through dead enemies (shots and the aim trace
+    // pass them) and twice in water: refracted in the refraction view, and straight through the
+    // surface in the main view (user 2026-12-21). Found through FindMaterial (group "ClientEffect
+    // textures", as client 0x2188C9) only while its slot holds the traced function.
+    constexpr const char* kRedDotMaterial = "bmvr/red_dot";
+    bool WriteMaterialFile(const char* file, const std::string& data)   // relative to the game folder
+    {
+        {
+            std::ifstream in(file, std::ios::binary);
+            if (in && std::string(std::istreambuf_iterator<char>(in), {}) == data)
+                return true;
+        }
+        CreateDirectoryA("bms/materials", nullptr);
+        CreateDirectoryA("bms/materials/bmvr", nullptr);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << data;
+        out.close();
+        return !out.fail();
+    }
+
+    bool WriteRedDotMaterial()
+    {
+        return WriteMaterialFile("bms/materials/bmvr/red_dot.vmt", "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"sprites/redglow1\"\n\t\"$additive\" 1\n"
+            "\t\"$vertexcolor\" 1\n\t\"$vertexalpha\" 1\n\t\"$nofog\" 1\n}\n");
+    }
+
+    // A 64 px round texture of ours (BGR888 VTF with mips): colour(distance from the middle, 1 = the edge; rgb 0..1).
+    template <typename Colour>
+    std::string RoundVtf(Colour colour)
+    {
+        auto put = [](std::string& s, size_t at, const void* p, size_t n) { s.replace(at, n, static_cast<const char*>(p), n); };
+        constexpr int kSize = 64;
+        std::string vtf(64, '\0');
+        const unsigned version[2] = { 7, 1 }, header = 64, flags = 0x4 | 0x8, noLowRes = 0xFFFFFFFFu, bgr888 = 3;
+        const unsigned short size[2] = { kSize, kSize }, frames = 1;
+        const float bump = 1.f, refl[3] = { 1.f, 1.f, 1.f };
+        put(vtf, 0, "VTF", 3);
+        put(vtf, 4, version, 8);
+        put(vtf, 12, &header, 4);
+        put(vtf, 16, size, 4);
+        put(vtf, 20, &flags, 4);
+        put(vtf, 24, &frames, 2);
+        put(vtf, 32, refl, 12);
+        put(vtf, 48, &bump, 4);
+        put(vtf, 52, &bgr888, 4);
+        vtf[56] = 7;   // mips 1..64
+        put(vtf, 57, &noLowRes, 4);
+        for (int m = 1; m <= kSize; m *= 2)   // smallest first; each texel the average of the full size's
+            for (int y = 0; y < m; ++y)
+                for (int x = 0; x < m; ++x)
+                {
+                    const int box = kSize / m;
+                    float sum[3] = {};
+                    for (int v = 0; v < box; ++v)
+                        for (int u = 0; u < box; ++u)
+                        {
+                            const float dx = x * box + u + 0.5f - kSize / 2, dy = y * box + v + 0.5f - kSize / 2;
+                            float rgb[3] = {};
+                            colour(sqrtf(dx * dx + dy * dy) / (kSize / 2), rgb);
+                            for (int c = 0; c < 3; ++c)
+                                sum[c] += rgb[c];
+                        }
+                    for (int c = 2; c >= 0; --c)
+                        vtf += static_cast<char>(static_cast<unsigned char>(255.f * (std::min)(1.f, sum[c] / (box * box)) + 0.5f));
+                }
+        return vtf;
+    }
+
+    // Daylight contrast: a multiply sprite drawn under the glow, of the glow's own shape, that takes green and blue
+    // out of the background and keeps its red. White + glow is then red, not clipped pink; dark surfaces do not change.
+    // Our own generated texture, one per strength (a multiply has no alpha to dim it by).
+    constexpr int kRedFilterSteps = 4, kRedCoreFilter = 5, kRedCore = 6;
+    bool WriteRedFilterMaterial(int step)   // 1..kRedFilterSteps, kRedCoreFilter, kRedCore
+    {
+        // The solid disc: the overlay dot's (VR::DrawAimDot), its radius 1 / 2.5 of the quad, a soft edge.
+        auto disc = [](float r) { return (std::min)((std::max)((0.43f - r) / 0.06f, 0.f), 1.f); };
+        std::string vtf;
+        if (step == kRedCore)
+            vtf = RoundVtf([&](float r, float* rgb) {
+                const float a = disc(r), t = (std::min)(r / 0.4f, 1.f);
+                rgb[0] = a * (255.f - 25.f * t) / 255.f;
+                rgb[1] = a * (90.f - 70.f * t) / 255.f;
+                rgb[2] = a * (70.f - 60.f * t) / 255.f;
+            });
+        else
+            vtf = RoundVtf([&](float r, float* rgb) {
+                // Red of sprites/redglow1 (128 px) every 6 px from the middle.
+                static const float kGlow[] = { 255, 155, 116, 83, 59, 41, 27, 18, 11, 5, 3, 0 };
+                float take = 0.f;
+                const float at = r * 64.f / 6.f;
+                const int k = static_cast<int>(at);
+                if (step == kRedCoreFilter)
+                    take = disc(r);
+                else if (k < 11)
+                    take = (std::min)(1.f, 1.3f * (kGlow[k] + (kGlow[k + 1] - kGlow[k]) * (at - k)) / 255.f) * step / kRedFilterSteps;
+                rgb[0] = 1.f;
+                rgb[1] = rgb[2] = 1.f - take;
+            });
+        const std::string name = step == kRedCore ? "red_core" : "red_filter" + std::to_string(step);
+        return WriteMaterialFile(("bms/materials/bmvr/" + name + ".vtf").c_str(), vtf)
+            && WriteMaterialFile(("bms/materials/bmvr/" + name + ".vmt").c_str(),
+                (step == kRedCore ? "\"UnlitGeneric\"\n{\n\t\"$additive\" 1\n\t\"$vertexcolor\" 1\n\t\"$vertexalpha\" 1\n" : std::string("\"Modulate\"\n{\n"))
+                    + "\t\"$basetexture\" \"bmvr/" + name + "\"\n\t\"$nofog\" 1\n}\n");
+    }
+
+    // filterStep 0: the glow, 1..kRedFilterSteps: the filter under it, then the solid disc's filter and the disc.
+    void* RedGlowMaterial(int filterStep = 0)
+    {
+        static int s_filters = 0;   // 0 not written yet, 1 ok, -1 off
+        static int s_state = 0;   // 0 unchecked, 1 ok, -1 off
+        void* materials = (g_FlareMaterials && *g_FlareMaterials) ? *g_FlareMaterials : nullptr;
+        if (!materials || s_state < 0)
+            return nullptr;
+        void* findSlot = nullptr;
+        BMVR_TRY { findSlot = (*reinterpret_cast<void***>(materials))[Offsets::kIMaterialSystem_FindMaterialVt]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { findSlot = nullptr; }
+        const uintptr_t ms = reinterpret_cast<uintptr_t>(GetModuleHandleA("materialsystem.dll"));
+        const bool slotOk = findSlot && ms && reinterpret_cast<uintptr_t>(findSlot) == ms + Offsets::kMaterialSystemFindMaterialRva;
+        if (s_state == 0 || !slotOk)
+        {
+            const bool fileOk = slotOk && WriteRedDotMaterial();
+            s_state = fileOk ? 1 : -1;
+            Game::logMsg("Red dot as world glow: %s", fileOk ? "ready"
+                : slotOk ? "could not write bms/materials/bmvr/red_dot.vmt; the overlay dot stays"
+                : "FindMaterial slot is not the traced function (game update?); the overlay dot stays");
+            if (!slotOk)
+            {
+                Game::noteMissingOffset("material system FindMaterial (red dot as world glow)");
+                return nullptr;
+            }
+            if (!fileOk)
+                return nullptr;
+        }
+        if (filterStep > 0 && s_filters == 0)
+        {
+            s_filters = 1;
+            for (int k = 1; k <= kRedCore; ++k)
+                if (!WriteRedFilterMaterial(k))
+                    s_filters = -1;
+            Game::logMsg("Red dot daylight contrast: %s", s_filters > 0 ? "ready" : "could not write bms/materials/bmvr/red_filter*; off");
+        }
+        if (filterStep > 0 && s_filters < 0)
+            return nullptr;
+        static const char* const kFilterNames[] = { kRedDotMaterial, "bmvr/red_filter1", "bmvr/red_filter2", "bmvr/red_filter3", "bmvr/red_filter4", "bmvr/red_filter5", "bmvr/red_core" };
+        using FindMaterialFn = void*(__thiscall*)(void*, const char*, const char*, bool, const char*);
+        void* material = nullptr;
+        BMVR_TRY
+        {
+            material = reinterpret_cast<FindMaterialFn>(findSlot)(materials, kFilterNames[filterStep], "ClientEffect textures", false, nullptr);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { material = nullptr; }
+        return material;
+    }
+
+    void DrawWorldAimDot(int viewId)
+    {
+        VR* vr = Hooks::m_VR;
+        if (!vr || !bmvr::g_VrAimDotWorld || !g_ClientViewOrigin || !Hooks::hkSpriteQuad.fOriginal)
+            return;
+        if ((viewId != 0 && viewId != 3 && viewId != 4) || NestedRenderView())
+            return;
+        // Not in the scope's magnified picture: its reticle marks the hit (user 2026-12-21).
+        if (vr->m_ScopePipPass)
+            return;
+        const Vector viewOrigin(g_ClientViewOrigin[0], g_ClientViewOrigin[1], g_ClientViewOrigin[2]);
+        Vector dot{};
+        float half = 0.f;
+        if (!vr->AimDotWorldSprite(viewOrigin, dot, half))
+            return;
+        if (viewId == 0)
+        {
+            // Nor through the scope's lens: the world is drawn before the gun, and the lens picture is partly
+            // see-through, so the dot showed there at its unmagnified place. Stamped as drawn: the overlay dot stays off.
+            const float d = (std::max)(1.f, (dot - viewOrigin).Length());
+            const float halo = bmvr::g_VrAimDotWorldGlow > 0.01f
+                ? (std::min)((std::max)(bmvr::g_VrAimDotWorldGlowSize, 0.05f), 1.f) * (8.f + 8.f * (std::min)(d, 256.f) / 256.f) : half;
+            if (vr->AimDotBehindScopeLens(viewOrigin, dot, 0.6f * halo / d))
+            {
+                if (vr->m_StereoEye >= 0 && vr->m_StereoEye < 3)
+                    vr->m_AimDotWorldDisc[vr->m_StereoEye].store(false, std::memory_order_relaxed);
+                vr->m_AimDotWorldDrawnMs.store(GetTickCount() | 1u, std::memory_order_relaxed);
+                return;
+            }
+        }
+        void* material = RedGlowMaterial();
+        if (!material)
+            return;
+        ScreenModel::ClientCtx cc;
+        if (!cc.ctx)
+            return;
+        using BindFn = void(__thiscall*)(void*, void*, void*);
+        auto bind = [&](void* mat) { reinterpret_cast<BindFn>(ScreenModel::Vt(cc.ctx)[Offsets::kIMatRenderContext_Bind / 4])(cc.ctx, mat, nullptr); };
+        const float dist = (dot - viewOrigin).Length();
+        // Depth-tested: all layers come toward this view by one distance and shrink by the same share, so they
+        // cover the same pixels. Three halo half sizes: with each layer's own half size, a floor or ceiling met
+        // at less than 45 degrees cut the near side off the halo, and the disc sat low in the glow looking down
+        // and high looking up (user 2026-12-21). Capped: more would show through thin things in front.
+        float pull = 0.f;   // set below, once the halo size is known
+        auto quad = [&](float h, unsigned color) {
+            const float share = dist > 1.f ? (std::min)(pull / dist, 0.5f) : 0.f;
+            const Vector p = dot + (viewOrigin - dot) * share;
+            float origin[3] = { p.x, p.y, p.z };
+            Hooks::hkSpriteQuad.fOriginal(origin, h * (1.f - share), h * (1.f - share), color);
+        };
+        // Halo: a share (size row) of the RPG dot's own size (client 0x218780: RemapValClamped(distance,
+        // 0, 256, 8, 16)), dimmed by the strength row through the vertex colour ($vertexcolor, additive).
+        const float glow = (std::min)((std::max)(bmvr::g_VrAimDotWorldGlow, 0.f), 2.f);
+        const float haloHalf = (std::min)((std::max)(bmvr::g_VrAimDotWorldGlowSize, 0.05f), 1.f) * (8.f + 8.f * (std::min)(dist, 256.f) / 256.f);
+        const float contrast = (std::min)((std::max)(bmvr::g_VrAimDotWorldContrast, 0.f), 1.f);
+        pull = (std::max)(1.5f + 0.01f * dist, (std::min)(3.f * (std::max)(half, glow > 0.01f ? haloHalf : 0.f), 12.f));
+        auto filter = [&](float h, float strength) {
+            const int step = static_cast<int>(strength * kRedFilterSteps + 0.5f);
+            if (void* mat = step > 0 ? RedGlowMaterial(step) : nullptr)
+            {
+                bind(mat);
+                quad(h, 0xFFFFFFFFu);
+            }
+        };
+        filter(haloHalf, contrast * (std::min)(glow, 1.f));
+        filter(half, contrast);
+        bind(material);
+        if (glow > 0.01f)
+        {
+            const unsigned c = static_cast<unsigned>((std::min)(glow, 1.f) * 255.f + 0.5f);
+            quad(haloHalf, 0xFF000000u | (c << 16) | (c << 8) | c);
+            if (glow > 1.f)   // above 1: a second, dimmer pass (vertex colour tops out at 1)
+            {
+                const unsigned c2 = static_cast<unsigned>((glow - 1.f) * 255.f + 0.5f);
+                quad(haloHalf, 0xFF000000u | (c2 << 16) | (c2 << 8) | c2);
+            }
+        }
+        quad(half, 0xFFFFFFFFu);
+        // Solid centre: the overlay dot's disc, opaque (filter + disc), last. In the main view the overlay
+        // draws its own disc over this one (m_AimDotWorldDisc); reflections and refraction only have this.
+        if (bmvr::g_VrAimDotWorldSolid)
+        {
+            if (void* mat = RedGlowMaterial(kRedCoreFilter))
+            {
+                bind(mat);
+                quad(half, 0xFFFFFFFFu);
+            }
+            if (void* mat = RedGlowMaterial(kRedCore))
+            {
+                bind(mat);
+                quad(half, 0xFFFFFFFFu);
+            }
+        }
+        vr->m_AimDotWorldDrawnMs.store(GetTickCount() | 1u, std::memory_order_relaxed);
+        const int eye = vr->m_StereoEye;
+        if (viewId == 0 && eye >= 0 && eye < 3)
+        {
+            vr->m_AimDotWorldLast[eye] = dot;
+            vr->m_AimDotWorldDisc[eye].store(bmvr::g_VrAimDotWorldSolid, std::memory_order_relaxed);
+        }
+        static int s_log;
+        if (s_log < 12)
+        {
+            ++s_log;
+            Game::logMsg("Red dot as world glow: view %d eye %d at (%.1f %.1f %.1f) core half %.2f u, glow %.1f, %.0f u from the view",
+                viewId, eye, dot.x, dot.y, dot.z, half, glow, dist);
+        }
+    }
+
     void TranslucentPassEnter()
     {
         if (g_TranslucentDepth++ != 0)
@@ -1640,6 +2091,8 @@ namespace
         }
         if (g_TranslucentMainView && bmvr::g_RefractOncePerEye && Hooks::m_VR && Hooks::m_VR->m_IsVREnabled)
             Hooks::m_VR->NoteWorldTranslucentsDone();
+        if (bmvr::g_VrAimDotWorld && g_ClientCurrentViewId)
+            DrawWorldAimDot(g_ClientCurrentViewId());
     }
 }
 
@@ -1685,7 +2138,8 @@ namespace
         if (s_tex)
             return s_tex;
         Game* game = Hooks::m_Game;
-        if (!game || !game->m_MaterialSystem)
+        if (!game || !game->m_MaterialSystem || !BMVR_OFFSET_OK(kIMaterialSystem_FindTextureVt)
+            || !BMVR_OFFSET_OK(kIMatRenderContext_CopyRenderTargetToTexture))
             return nullptr;
         using FindFn = ITexture*(__thiscall*)(void*, const char*, const char*, bool, int);
         BMVR_TRY
@@ -1826,8 +2280,9 @@ static void __fastcall RenderLightShadowHook(void* ecx, void* edx, void* light, 
     int copyStatic, int arg5, int arg6)
 {
     VR* vr = Hooks::m_VR;
-    const int eye = vr ? vr->m_StereoEye : 0;
-    if (!light || (eye != 1 && eye != 2) || !vr->m_IsVREnabled)
+    // The scope picture (3) runs first: the eyes reuse its shadow maps.
+    const int eye = !vr ? 0 : vr->m_ScopePipPass ? 3 : vr->m_StereoEye;
+    if (!light || eye < 1 || eye > 3 || !vr->m_IsVREnabled)
     {
         g_OrigRenderLightShadow(ecx, edx, light, isStatic, arg3, copyStatic, arg5, arg6);
         return;
@@ -1903,9 +2358,8 @@ static void InstallRenderLightShadowHook(uintptr_t client)
         Game::logMsg("light shadows once per frame: MISMATCH (not hooked; shadows render per eye)");
         return;
     }
-    const bool ok = MH_CreateHook(fn, reinterpret_cast<LPVOID>(&RenderLightShadowHook),
-                        reinterpret_cast<LPVOID*>(&g_OrigRenderLightShadow)) == MH_OK
-        && MH_EnableHook(fn) == MH_OK;
+    const bool ok = HookOrNote(fn, reinterpret_cast<void*>(&RenderLightShadowHook), &g_OrigRenderLightShadow,
+            "light shadows once per frame");
     Game::logMsg("light shadows once per frame: hook %s", ok ? "on" : "FAILED");
 }
 
@@ -1922,12 +2376,12 @@ static void InstallTranslucentPassHooks(uintptr_t client)
         Game::logMsg("translucent pass: MISMATCH (not hooked; MSAA skips particles has no effect)");
         return;
     }
-    const bool ok = MH_CreateHook(r, reinterpret_cast<LPVOID>(&DrawTranslucentRenderableHook), reinterpret_cast<LPVOID*>(&g_OrigDrawTranslucentRenderable)) == MH_OK
-        && MH_EnableHook(r) == MH_OK
-        && MH_CreateHook(a, reinterpret_cast<LPVOID>(&DrawTranslucentAHook), reinterpret_cast<LPVOID*>(&g_OrigDrawTranslucentA)) == MH_OK
-        && MH_EnableHook(a) == MH_OK
-        && MH_CreateHook(b, reinterpret_cast<LPVOID>(&DrawTranslucentBHook), reinterpret_cast<LPVOID*>(&g_OrigDrawTranslucentB)) == MH_OK
-        && MH_EnableHook(b) == MH_OK;
+    const bool ok = HookOrNote(r, reinterpret_cast<void*>(&DrawTranslucentRenderableHook), &g_OrigDrawTranslucentRenderable,
+            "translucent pass (renderable)")
+        && HookOrNote(a, reinterpret_cast<void*>(&DrawTranslucentAHook), &g_OrigDrawTranslucentA,
+            "translucent pass (A)")
+        && HookOrNote(b, reinterpret_cast<void*>(&DrawTranslucentBHook), &g_OrigDrawTranslucentB,
+            "translucent pass (B)");
     Game::logMsg("translucent pass: hooks %s", ok ? "on" : "FAILED");
 }
 
@@ -2000,9 +2454,8 @@ static void InstallSoundListenerHmd()
         Game::noteMissingOffset("SetAudioState (sound listener follows the head)");
         return;
     }
-    const bool ok = MH_CreateHook(fn, reinterpret_cast<LPVOID>(&SetAudioStateHmd),
-                        reinterpret_cast<LPVOID*>(&g_OrigSetAudioState)) == MH_OK
-        && MH_EnableHook(fn) == MH_OK;
+    const bool ok = HookOrNote(fn, reinterpret_cast<void*>(&SetAudioStateHmd), &g_OrigSetAudioState,
+            "SetAudioState (sound listener follows the head)");
     Game::logMsg("Sound listener: SetAudioState hook %s", ok ? "on" : "FAILED");
 }
 
@@ -2044,6 +2497,188 @@ namespace
         }
     }
 
+    // Mods' viewmodel arms cut behind the cuff (src/vr_arm_clip.h) while the
+    // GPU mesh is built; the cached .vvd / .vtx get their bytes back after.
+    // Models cut this way, by checksum: their forearm keeps its bind pose
+    // behind the hand (ArmsClipped), no squash and no separate caps.
+    constexpr int kMaxClippedModels = 128;
+    std::atomic<uint32_t> g_ClippedModels[kMaxClippedModels]{};
+
+    void NoteClippedModel(uint32_t checksum, bool clipped)
+    {
+        int freeAt = -1;
+        for (int i = 0; i < kMaxClippedModels; ++i)
+        {
+            const uint32_t v = g_ClippedModels[i].load(std::memory_order_relaxed);
+            if (v == checksum)
+            {
+                if (!clipped)
+                    g_ClippedModels[i].store(0, std::memory_order_relaxed);
+                return;
+            }
+            if (!v && freeAt < 0)
+                freeAt = i;
+        }
+        if (clipped && freeAt >= 0)
+            g_ClippedModels[freeAt].store(checksum, std::memory_order_relaxed);
+    }
+
+    uint8_t* SehCacheVertexData(void* studioHdr)
+    {
+        static void* s_cache = nullptr;
+        static int s_state = 0;   // 0 unchecked, 1 ok, -1 unusable
+        using Fn = void*(__thiscall*)(void*, void*);
+        BMVR_TRY
+        {
+            if (s_state == 0)
+            {
+                s_state = -1;
+                const HMODULE dc = GetModuleHandleA("datacache.dll");
+                using tCreateInterface = void*(__cdecl*)(const char*, int*);
+                const auto create = dc ? reinterpret_cast<tCreateInterface>(GetProcAddress(dc, "CreateInterface")) : nullptr;
+                int rc = 0;
+                s_cache = create ? create("VStudioDataCache005", &rc) : nullptr;
+                if (s_cache && reinterpret_cast<uintptr_t>((*reinterpret_cast<void***>(s_cache))[Offsets::kIStudioDataCache_CacheVertexData / 4])
+                        == reinterpret_cast<uintptr_t>(dc) + Offsets::kStudioCacheVertexDataRva)
+                    s_state = 1;
+                else
+                    Game::logMsg("WARNING: VStudioDataCache005 CacheVertexData not where expected (game update?); mod sleeves are "
+                        "squashed instead of cut and the lab cabinet meters flicker. Please report this.");
+            }
+            if (s_state != 1)
+                return nullptr;
+            void** vt = *reinterpret_cast<void***>(s_cache);
+            return static_cast<uint8_t*>(reinterpret_cast<Fn>(vt[Offsets::kIStudioDataCache_CacheVertexData / 4])(s_cache, studioHdr));
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return nullptr;
+        }
+    }
+
+    // Name and checksum of a "weapons/v_*" model, else false.
+    bool SehViewmodelName(const void* studioHdr, char (&name)[65], uint32_t& checksum)
+    {
+        BMVR_TRY
+        {
+            const auto* h = static_cast<const uint8_t*>(studioHdr);
+            std::memcpy(name, h + 12, 64);
+            name[64] = 0;
+            std::memcpy(&checksum, h + 8, 4);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+        const char* leaf = name;
+        for (const char* p = name; *p; ++p)
+            if (*p == '/' || *p == '\\')
+                leaf = p + 1;
+        return _strnicmp(leaf, "v_", 2) == 0 && checksum != 0;
+    }
+
+    void ClipArmsInPlace(const uint8_t* hdr, uint8_t* vvd, uint8_t* vtx, bmvr::ArmClipUndo* undo, bmvr::ArmClipResult* out)
+    {
+        *out = bmvr::ClipViewmodelArms(hdr, vvd, vtx, bmvr::g_ArmClipCuff, *undo, &BmHands::DarkTexel);
+    }
+
+    bool SehClipArms(const uint8_t* hdr, uint8_t* vvd, uint8_t* vtx, bmvr::ArmClipUndo* undo, bmvr::ArmClipResult* out)
+    {
+        BMVR_TRY
+        {
+            ClipArmsInPlace(hdr, vvd, vtx, undo, out);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool LoadModelWithClippedArms(void* ecx, void* studioHdr, void* vtx, void* hwData, bool& result)
+    {
+        char name[65]{};
+        uint32_t checksum = 0;
+        if (!bmvr::ModArmRig() || !SehViewmodelName(studioHdr, name, checksum))
+            return false;
+        NoteClippedModel(checksum, false);
+        uint8_t* vvd = bmvr::g_ArmClip ? SehCacheVertexData(studioHdr) : nullptr;
+        if (!vvd)
+            return false;
+        bmvr::ArmClipUndo undo;
+        bmvr::ArmClipResult r;
+        const bool ran = SehClipArms(static_cast<const uint8_t*>(studioHdr), vvd, static_cast<uint8_t*>(vtx), &undo, &r);
+        if (!ran || r.arms == 0)
+        {
+            undo.Restore();
+            Game::logMsg("Arm cut: %s left as it is (%s)", name, ran ? (r.why ? r.why : "nothing to cut") : "fault reading it");
+            return false;
+        }
+        result = g_OrigStudioLoadModel(ecx, studioHdr, vtx, hwData);
+        // The block can only have moved if the cache dropped it (then nothing is left to put back).
+        if (SehCacheVertexData(studioHdr) == vvd)
+            undo.Restore();
+        if (result)
+            NoteClippedModel(checksum, true);
+        Game::logMsg("Arm cut: %s: %d arm ends, %d triangles gone, %d cut, %d open ends [%s]", name, r.arms, r.dropped,
+            r.split, r.uncapped, r.info.c_str());
+        return true;
+    }
+
+    // Lab cabinets' top meters off the panel (src/vr_console_meter_patch.h).
+    bool SehIsLabConsole(const void* studioHdr)
+    {
+        BMVR_TRY { return bmvr::IsStockLabConsole(static_cast<const uint8_t*>(studioHdr)); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
+    // Moves the meters, or puts them back (old = their stock x). False = fault.
+    bool SehMoveMeters(uint8_t* (&x)[bmvr::kConsoleMeterVerts], float (&old)[bmvr::kConsoleMeterVerts], bool restore)
+    {
+        BMVR_TRY
+        {
+            const float moved = bmvr::ConsoleMeterX();
+            for (int i = 0; i < bmvr::kConsoleMeterVerts; ++i)
+            {
+                if (!restore)
+                    std::memcpy(&old[i], x[i], sizeof(float));
+                std::memcpy(x[i], restore ? &old[i] : &moved, sizeof(float));
+            }
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
+    bool SehLocateMeters(const void* studioHdr, uint8_t* vvd, uint8_t* (&x)[bmvr::kConsoleMeterVerts], const char** why)
+    {
+        BMVR_TRY { return bmvr::LocateConsoleMeters(static_cast<const uint8_t*>(studioHdr), vvd, x, why); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { *why = "fault reading it"; return false; }
+    }
+
+    // The GPU mesh is built with the meters moved; the cached .vvd gets its
+    // stock bytes back after.
+    bool LoadLabConsole(void* ecx, void* studioHdr, void* vtx, void* hwData, bool& result)
+    {
+        if (!SehIsLabConsole(studioHdr))
+            return false;
+        uint8_t* vvd = SehCacheVertexData(studioHdr);
+        uint8_t* x[bmvr::kConsoleMeterVerts]{};
+        float old[bmvr::kConsoleMeterVerts]{};
+        const char* why = "no vertex data";
+        if (!vvd || !SehLocateMeters(studioHdr, vvd, x, &why))
+        {
+            Game::logMsg("WARNING: lab cabinet meters left as they are (%s); they flicker from a distance. Please report this.", why);
+            return false;
+        }
+        const bool moved = SehMoveMeters(x, old, false);
+        result = g_OrigStudioLoadModel(ecx, studioHdr, vtx, hwData);
+        if (moved && SehCacheVertexData(studioHdr) == vvd)
+            SehMoveMeters(x, old, true);
+        Game::logMsg("Lab cabinet meters: %s (%.24s)", moved ? "moved off the panel" : "NOT moved (vertex data not writable)",
+            static_cast<const char*>(studioHdr) + 12);
+        return true;
+    }
+
     bool __fastcall StudioLoadModelHook(void* ecx, void* edx, void* studioHdr, void* vtx, void* hwData)
     {
         (void)edx;
@@ -2062,7 +2697,26 @@ namespace
                     r == -1 ? (why ? why : "layout") : r == -2 ? "vtx data not writable" : "fault reading it");
             }
         }
+        bool loaded = false;
+        if (studioHdr && vtx && hwData && LoadModelWithClippedArms(ecx, studioHdr, vtx, hwData, loaded))
+            return loaded;
+        if (studioHdr && vtx && hwData && LoadLabConsole(ecx, studioHdr, vtx, hwData, loaded))
+            return loaded;
         return g_OrigStudioLoadModel(ecx, studioHdr, vtx, hwData);
+    }
+
+    // This model's arms were cut at load (its forearm bones keep their size).
+    bool ArmsClipped(const unsigned char* hdr)
+    {
+        uint32_t checksum = 0;
+        if (!hdr || !bmvr::ModArmRig())
+            return false;
+        BMVR_TRY { std::memcpy(&checksum, hdr + 8, 4); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        for (const auto& v : g_ClippedModels)
+            if (checksum && v.load(std::memory_order_relaxed) == checksum)
+                return true;
+        return false;
     }
 }
 
@@ -2093,9 +2747,8 @@ static void InstallShotgunBoltPatch()
         Game::noteMissingOffset("studiorender LoadModel (shotgun handle moves with the pump)");
         return;
     }
-    const bool ok = MH_CreateHook(fn, reinterpret_cast<LPVOID>(&StudioLoadModelHook),
-                        reinterpret_cast<LPVOID*>(&g_OrigStudioLoadModel)) == MH_OK
-        && MH_EnableHook(fn) == MH_OK;
+    const bool ok = HookOrNote(fn, reinterpret_cast<void*>(&StudioLoadModelHook), &g_OrigStudioLoadModel,
+            "studiorender LoadModel (shotgun handle moves with the pump)");
     Game::logMsg("Shotgun bolt: studiorender LoadModel hook %s", ok ? "on" : "FAILED");
 }
 
@@ -2145,9 +2798,8 @@ static void InstallParticleLevel(uintptr_t client)
         }
         else
         {
-            const bool eok = MH_CreateHook(efn, reinterpret_cast<LPVOID>(&ParticleEyeVectorsHead),
-                                 reinterpret_cast<LPVOID*>(&g_OrigParticleEyeVectors)) == MH_OK
-                && MH_EnableHook(efn) == MH_OK;
+            const bool eok = HookOrNote(efn, reinterpret_cast<void*>(&ParticleEyeVectorsHead), &g_OrigParticleEyeVectors,
+            "particle query eye vectors");
             Game::logMsg("particle eye vectors follow the headset: hook %s", eok ? "on" : "FAILED");
         }
     }
@@ -2158,10 +2810,17 @@ static void InstallParticleLevel(uintptr_t client)
             Game::logMsg("particle level: pcf camera-facing renderer MISMATCH (not hooked)");
         else
         {
-            const bool cok = MH_CreateHook(cfn, reinterpret_cast<LPVOID>(&PcfCameraFacingLevel),
-                                 reinterpret_cast<LPVOID*>(&g_OrigPcfCameraFacing)) == MH_OK
-                && MH_EnableHook(cfn) == MH_OK;
+            const bool cok = HookOrNote(cfn, reinterpret_cast<void*>(&PcfCameraFacingLevel), &g_OrigPcfCameraFacing,
+            "particle level (camera-facing)");
             Game::logMsg("particle level: pcf camera-facing renderer hook %s", cok ? "on" : "FAILED");
+            static const unsigned char kXyz[] = { 0x8B, 0x81, 0xC4, 0x17, 0x00, 0x00 };
+            g_PcfParticlePosOk = std::memcmp(reinterpret_cast<unsigned char*>(client + Offsets::kClientPcfCameraFacingRva)
+                + Offsets::kPcfCameraFacingXyzRead, kXyz, sizeof(kXyz)) == 0;
+            if (!g_PcfParticlePosOk)
+            {
+                Game::logMsg("round moon: particle position layout MISMATCH (moon stays stock)");
+                Game::noteMissingOffset("round moon (particle positions)");
+            }
         }
     }
     {
@@ -2171,9 +2830,8 @@ static void InstallParticleLevel(uintptr_t client)
             Game::logMsg("particle level: precipitation render MISMATCH (not hooked)");
         else
         {
-            const bool pok = MH_CreateHook(pfn, reinterpret_cast<LPVOID>(&PrecipRenderLevel),
-                                 reinterpret_cast<LPVOID*>(&g_OrigPrecipRender)) == MH_OK
-                && MH_EnableHook(pfn) == MH_OK;
+            const bool pok = HookOrNote(pfn, reinterpret_cast<void*>(&PrecipRenderLevel), &g_OrigPrecipRender,
+            "particle level (precipitation)");
             Game::logMsg("particle level: precipitation render hook %s", pok ? "on" : "FAILED");
         }
     }
@@ -2184,9 +2842,8 @@ static void InstallParticleLevel(uintptr_t client)
         Game::logMsg("particle level: RenderStart MISMATCH (not hooked)");
         return;
     }
-    const bool ok = MH_CreateHook(fn, reinterpret_cast<LPVOID>(&ParticleRenderStartLevel),
-                        reinterpret_cast<LPVOID*>(&g_OrigParticleRenderStart)) == MH_OK
-        && MH_EnableHook(fn) == MH_OK;
+    const bool ok = HookOrNote(fn, reinterpret_cast<void*>(&ParticleRenderStartLevel), &g_OrigParticleRenderStart,
+            "particle level (RenderStart)");
     Game::logMsg("particle level: RenderStart hook %s", ok ? "on" : "FAILED");
 }
 
@@ -2220,18 +2877,16 @@ static void InstallPixelVisStats(uintptr_t client)
     char v[8] = {};
     g_PixelVisStatsOn = (GetEnvironmentVariableA("BMVR_PIXELVIS_STATS", v, sizeof(v)) && v[0] == '1') || bmvr::g_PerfLog;
     auto* fn = reinterpret_cast<LPVOID>(client + Offsets::kPixelVisGetFractionRva);
-    if (MH_CreateHook(fn, reinterpret_cast<LPVOID>(&PixelVisFractionStats),
-            reinterpret_cast<LPVOID*>(&g_OrigPixelVisFraction)) == MH_OK
-        && MH_EnableHook(fn) == MH_OK)
+    if (BMVR_OFFSET_OK(kPixelVisGetFractionRva) && HookOrNote(fn, reinterpret_cast<void*>(&PixelVisFractionStats), &g_OrigPixelVisFraction,
+            "Pixel visibility fraction (glow smoothing)"))
         Game::logMsg("pixelvis hook on (glow trace%s; GlowSmooth %.2f s, GlowHideMs %.0f)", g_PixelVisStatsOn ? " + stats" : "", bmvr::g_GlowSmooth, bmvr::g_GlowHideMs);
     else
         return;
-    if (!g_PixelVisStatsOn)
+    if (!g_PixelVisStatsOn || !BMVR_OFFSET_OK(kPixelVisQueryForViewRva))
         return;
     auto* qfn = reinterpret_cast<LPVOID>(client + Offsets::kPixelVisQueryForViewRva);
-    if (MH_CreateHook(qfn, reinterpret_cast<LPVOID>(&PixelVisQueryForViewStats),
-            reinterpret_cast<LPVOID*>(&g_OrigPixelVisQueryForView)) == MH_OK)
-        MH_EnableHook(qfn);
+    HookOrNote(qfn, reinterpret_cast<void*>(&PixelVisQueryForViewStats), &g_OrigPixelVisQueryForView,
+        "Pixel visibility query stats", true);
 }
 
 static void InstallPixelVisPerEye()
@@ -2284,6 +2939,7 @@ static void InstallPixelVisPerEye()
     InstallEngineWorldBatchStats();
     InstallBoneParticleProf(client);
     InstallParticleMgrSimulateHook(client);
+    InstallTramPoseHook(client);
     InstallFlareHooks(client);
     // Headless A/B aid: BMVR_PIXELVIS_NOGRACE=1 keeps the stock 1-frame age.
     char noGrace[8] = {};
@@ -2312,9 +2968,8 @@ static void InstallPixelVisPerEye()
     auto* qf = reinterpret_cast<unsigned char*>(client + Offsets::kPixelVisQueryFractionRva);
     static const unsigned char kQfPrologue[] = { 0x55, 0x8B, 0xEC, 0x51, 0x57, 0x8B, 0xF9, 0x83, 0x7F, 0x18, 0x00 };
     if (std::memcmp(qf, kQfPrologue, sizeof(kQfPrologue)) == 0
-        && MH_CreateHook(qf, reinterpret_cast<LPVOID>(&PixelVisQueryFractionHold),
-            reinterpret_cast<LPVOID*>(&g_OrigPixelVisQueryFraction)) == MH_OK
-        && MH_EnableHook(qf) == MH_OK)
+        && HookOrNote(qf, reinterpret_cast<void*>(&PixelVisQueryFractionHold), &g_OrigPixelVisQueryFraction,
+            "Pixel visibility query fraction (glow hold)"))
         Game::logMsg("Glow hold hook on (GlowHold %.2f s, cvar bmvr_glow_hold)", bmvr::g_GlowHold);
     else
         Game::noteMissingOffset("Pixel visibility query fraction (glow hold)");
@@ -2524,7 +3179,10 @@ Hooks::Hooks(Game* game)
             if (hk.enableHook() == 0)
                 Game::logMsg("Hook enabled: %s", name);
             else
+            {
                 Game::logMsg("Hook enable failed: %s", name);
+                Game::noteMissingOffset(name);
+            }
         }
         else
             Game::logMsg("Hook skipped: %s", name);
@@ -2584,24 +3242,31 @@ Hooks::~Hooks()
 int Hooks::initSourceHooks()
 {
     auto& o = *m_Game->m_Offsets;
+    // Creates the hook (the Hooks constructor enables it). A signature that did not resolve was
+    // already logged and counted by its Offset{}; a hook that cannot be created is counted here.
+    auto create = [](auto& hook, const Offset& at, auto detour, const char* what) {
+        if (!at.valid || hook.pTarget)
+            return hook.pTarget != nullptr;
+        if (hook.createHook((LPVOID)at.address, detour) == 0)
+            return true;
+        Game::noteMissingOffset(what);
+        return false;
+    };
+    auto createSlot = [](auto& hook, void* fn, auto detour, const char* what) {
+        if (!fn || hook.createHook(fn, detour) != 0)
+            Game::noteMissingOffset(what);
+    };
 
-    if (o.GetRenderTarget.valid)
-        hkGetRenderTarget.createHook((LPVOID)o.GetRenderTarget.address, &dGetRenderTarget);
-    if (o.RenderView.valid)
-        hkRenderView.createHook((LPVOID)o.RenderView.address, &dRenderView);
+    create(hkGetRenderTarget, o.GetRenderTarget, &dGetRenderTarget, "GetRenderTarget");
+    create(hkRenderView, o.RenderView, &dRenderView, "RenderView");
     // Portal 2 VR: CreateMove writes viewangles. Camera stays HMD on the
     // RenderView copies. Only mutate cmds on gameplay maps — a previous
     // trampoline on background01 coincided with a 17s crash after the first
     // menu Submit.
-    if (o.CreateMove.valid)
-        hkCreateMove.createHook((LPVOID)o.CreateMove.address, &dCreateMove);
-    if (o.CalcViewModelView.valid)
-        hkCalcViewModelView.createHook((LPVOID)o.CalcViewModelView.address, &dCalcViewModelView);
-    if (o.GetViewModelFOV.valid)
-        hkGetViewModelFOV.createHook((LPVOID)o.GetViewModelFOV.address, &dGetViewModelFOV);
-    if (o.DrawViewModelList.valid)
-        hkDrawViewModelList.createHook((LPVOID)o.DrawViewModelList.address, &dDrawViewModelList);
-    else
+    create(hkCreateMove, o.CreateMove, &dCreateMove, "CreateMove");
+    create(hkCalcViewModelView, o.CalcViewModelView, &dCalcViewModelView, "CalcViewModelView");
+    create(hkGetViewModelFOV, o.GetViewModelFOV, &dGetViewModelFOV, "GetViewModelFOV");
+    if (!create(hkDrawViewModelList, o.DrawViewModelList, &dDrawViewModelList, "DrawViewModelList"))
         Game::logMsg("WARNING: viewmodel list draw (client.dll) not found (game update?): with no weapon the hands "
             "are the mod's gloves. Please report this.");
     // VGUI reads the menu cursor back with GetCursorPos (vgui::Button fires on
@@ -2618,50 +3283,36 @@ int Hooks::initSourceHooks()
         // when another app has focus: hovering the window traps the cursor.
         hkSetCursorPos.createHook((LPVOID)GetProcAddress(user32, "SetCursorPos"), &dSetCursorPos);
     }
-    if (o.AdjustEngineViewport.valid)
-        hkAdjustEngineViewport.createHook((LPVOID)o.AdjustEngineViewport.address, &dAdjustEngineViewport);
-    if (o.Viewport.valid)
-        hkViewport.createHook((LPVOID)o.Viewport.address, &dViewport);
-    if (o.GetViewport.valid)
-        hkGetViewport.createHook((LPVOID)o.GetViewport.address, &dGetViewport);
-    if (o.GetViewportQueued.valid)
-        hkGetViewportQueued.createHook((LPVOID)o.GetViewportQueued.address, &dGetViewport);
-    if (o.GetRenderTargetDimensions.valid)
-        hkGetRenderTargetDimensions.createHook((LPVOID)o.GetRenderTargetDimensions.address, &dGetRenderTargetDimensions);
-    if (o.GetRenderTargetDimensionsBase.valid)
-        hkGetRenderTargetDimensionsBase.createHook((LPVOID)o.GetRenderTargetDimensionsBase.address, &dGetRenderTargetDimensions);
-    if (o.GetRenderTargetDimensionsQueued.valid)
-        hkGetRenderTargetDimensionsQueued.createHook((LPVOID)o.GetRenderTargetDimensionsQueued.address, &dGetRenderTargetDimensions);
-    if (o.PushRenderTargetAndViewport.valid)
-        hkPushRenderTargetAndViewport.createHook((LPVOID)o.PushRenderTargetAndViewport.address, &dPushRenderTargetAndViewport);
-    if (o.PopRenderTargetAndViewport.valid)
-        hkPopRenderTargetAndViewport.createHook((LPVOID)o.PopRenderTargetAndViewport.address, &dPopRenderTargetAndViewport);
-    if (o.DrawScreenSpaceRectangle.valid)
-        hkDrawScreenSpaceRectangle.createHook((LPVOID)o.DrawScreenSpaceRectangle.address, &dDrawScreenSpaceRectangle);
-    if (o.CopyRenderTargetToTextureEx.valid)
-        hkCopyRenderTargetToTextureEx.createHook((LPVOID)o.CopyRenderTargetToTextureEx.address, &dCopyRenderTargetToTextureEx);
-    if (o.GetBackBufferDimensions.valid && !hkGetBackBufferDimensions.pTarget)
-        hkGetBackBufferDimensions.createHook((LPVOID)o.GetBackBufferDimensions.address, &dGetBackBufferDimensions);
-    if (o.GetScreenSize.valid && !hkGetScreenSize.pTarget)
-        hkGetScreenSize.createHook((LPVOID)o.GetScreenSize.address, &dGetScreenSize);
-    if (o.GetScreenAspectRatio.valid && !hkGetScreenAspectRatio.pTarget)
-        hkGetScreenAspectRatio.createHook((LPVOID)o.GetScreenAspectRatio.address, &dGetScreenAspectRatio);
+    create(hkAdjustEngineViewport, o.AdjustEngineViewport, &dAdjustEngineViewport, "AdjustEngineViewport");
+    create(hkViewport, o.Viewport, &dViewport, "Viewport");
+    create(hkGetViewport, o.GetViewport, &dGetViewport, "GetViewport");
+    create(hkGetViewportQueued, o.GetViewportQueued, &dGetViewport, "GetViewportQueued");
+    create(hkGetRenderTargetDimensions, o.GetRenderTargetDimensions, &dGetRenderTargetDimensions, "GetRenderTargetDimensions");
+    create(hkGetRenderTargetDimensionsBase, o.GetRenderTargetDimensionsBase, &dGetRenderTargetDimensions, "GetRenderTargetDimensionsBase");
+    if (o.GetRenderTargetDimensionsQueued.address != o.GetRenderTargetDimensionsBase.address)   // one function: hooked above
+        create(hkGetRenderTargetDimensionsQueued, o.GetRenderTargetDimensionsQueued, &dGetRenderTargetDimensions, "GetRenderTargetDimensionsQueued");
+    create(hkPushRenderTargetAndViewport, o.PushRenderTargetAndViewport, &dPushRenderTargetAndViewport, "PushRenderTargetAndViewport");
+    create(hkPopRenderTargetAndViewport, o.PopRenderTargetAndViewport, &dPopRenderTargetAndViewport, "PopRenderTargetAndViewport");
+    create(hkDrawScreenSpaceRectangle, o.DrawScreenSpaceRectangle, &dDrawScreenSpaceRectangle, "DrawScreenSpaceRectangle");
+    create(hkCopyRenderTargetToTextureEx, o.CopyRenderTargetToTextureEx, &dCopyRenderTargetToTextureEx, "CopyRenderTargetToTextureEx");
+    create(hkGetBackBufferDimensions, o.GetBackBufferDimensions, &dGetBackBufferDimensions, "GetBackBufferDimensions");
+    create(hkGetScreenSize, o.GetScreenSize, &dGetScreenSize, "GetScreenSize");
+    create(hkGetScreenAspectRatio, o.GetScreenAspectRatio, &dGetScreenAspectRatio, "GetScreenAspectRatio");
     // Off-centre eyes only (OffCenterEyes, LeftEyeCullPad): the areaportal
     // pass must see the centred union view.
     if ((bmvr::g_OffCenterEyes || bmvr::g_LeftEyeCullPad > 0.f) && o.ComputeViewMatrices.valid && !hkComputeViewMatrices.pTarget
         && AreaPortalComputeViewCallSiteOk(o.ComputeViewMatrices.address))
-        hkComputeViewMatrices.createHook((LPVOID)o.ComputeViewMatrices.address, &dComputeViewMatrices);
-    if (o.NewRendererUpdatePerCamera.valid && !hkNewRendererUpdatePerCamera.pTarget)
-        hkNewRendererUpdatePerCamera.createHook((LPVOID)o.NewRendererUpdatePerCamera.address, &dNewRendererUpdatePerCamera);
+        create(hkComputeViewMatrices, o.ComputeViewMatrices, &dComputeViewMatrices, "ComputeViewMatrices");
+    create(hkNewRendererUpdatePerCamera, o.NewRendererUpdatePerCamera, &dNewRendererUpdatePerCamera, "NewRendererUpdatePerCamera");
     if (o.ClientUpdatePvsNotifiers.valid && o.ClientPvsNotifierCheck.valid && !hkClientPvsNotifierCheck.pTarget)
     {
-        hkClientUpdatePvsNotifiers.createHook((LPVOID)o.ClientUpdatePvsNotifiers.address, &dClientUpdatePvsNotifiers);
-        hkClientPvsNotifierCheck.createHook((LPVOID)o.ClientPvsNotifierCheck.address, &dClientPvsNotifierCheck);
+        create(hkClientUpdatePvsNotifiers, o.ClientUpdatePvsNotifiers, &dClientUpdatePvsNotifiers, "ClientUpdatePvsNotifiers");
+        create(hkClientPvsNotifierCheck, o.ClientPvsNotifierCheck, &dClientPvsNotifierCheck, "ClientPvsNotifierCheck");
     }
     else if (!o.ClientUpdatePvsNotifiers.valid || !o.ClientPvsNotifierCheck.valid)
         Game::noteMissingOffset("Client PVS notifier check (MulticoreMode shadow flicker fix)");
     if (bmvr::g_OcclusionTrackerPerEye && o.OcclusionTrackerBeginView.valid && !hkOcclusionBeginView.pTarget)
-        hkOcclusionBeginView.createHook((LPVOID)o.OcclusionTrackerBeginView.address, &dOcclusionBeginView);
+        create(hkOcclusionBeginView, o.OcclusionTrackerBeginView, &dOcclusionBeginView, "OcclusionTrackerBeginView");
     else if (bmvr::g_OcclusionTrackerPerEye && !o.OcclusionTrackerBeginView.valid)
         Game::noteMissingOffset("Occlusion tracker BeginView (per-eye occlusion culling)");
     InstallShotgunBoltPatch();
@@ -2673,9 +3324,8 @@ int Hooks::initSourceHooks()
         const uintptr_t flag = client + Offsets::kSaveShotNowRva;
         if (fn[0] == 0x55 && fn[1] == 0x8B && fn[2] == 0xEC && fn[0x13] == 0x80 && fn[0x14] == 0x3D
             && *reinterpret_cast<const uint32_t*>(fn + 0x15) == static_cast<uint32_t>(flag)
-            && MH_CreateHook(const_cast<unsigned char*>(fn), reinterpret_cast<LPVOID>(&SaveShotWriter),
-                reinterpret_cast<LPVOID*>(&g_OrigSaveShotWriter)) == MH_OK
-            && MH_EnableHook(const_cast<unsigned char*>(fn)) == MH_OK)
+            && HookOrNote(const_cast<unsigned char*>(fn), reinterpret_cast<void*>(&SaveShotWriter), &g_OrigSaveShotWriter,
+            "Save thumbnail writer (save pictures)"))
         {
             g_SaveShotNow = reinterpret_cast<volatile unsigned char*>(flag);
             Game::logMsg("Save thumbnail hook on (saves get the left eye)");
@@ -2684,22 +3334,16 @@ int Hooks::initSourceHooks()
             Game::noteMissingOffset("Save thumbnail writer (save pictures)");
     }
     if ((bmvr::g_OccluderViewPerEye || bmvr::g_OffCenterEyes) && o.OccluderSetView.valid && !hkOccluderSetView.pTarget)
-        hkOccluderSetView.createHook((LPVOID)o.OccluderSetView.address, &dOccluderSetView);
+        create(hkOccluderSetView, o.OccluderSetView, &dOccluderSetView, "OccluderSetView");
     else if ((bmvr::g_OccluderViewPerEye || bmvr::g_OffCenterEyes) && !o.OccluderSetView.valid)
         Game::noteMissingOffset("Occluder SetView (per-eye occluder culling)");
-    if (o.DrawWorldLists.valid && !hkDrawWorldLists.pTarget)
-        hkDrawWorldLists.createHook((LPVOID)o.DrawWorldLists.address, &dDrawWorldLists);
-    else if (!o.DrawWorldLists.valid)
+    create(hkDrawWorldLists, o.DrawWorldLists, &dDrawWorldLists, "DrawWorldLists");
+    if (!o.DrawWorldLists.valid)
         Game::noteMissingOffset("DrawWorldLists (underwater world in the eyes)");
-    if (o.OccluderIsOccluded.valid && !hkOccluderIsOccluded.pTarget)
-        hkOccluderIsOccluded.createHook((LPVOID)o.OccluderIsOccluded.address, &dOccluderIsOccluded);
-    if (o.CreateNamedRTEx.valid)
-        hkCreateNamedRTEx.createHook((LPVOID)o.CreateNamedRTEx.address, &dCreateNamedRTEx);
-    if (o.EndRTAlloc.valid)
-        hkEndRTAlloc.createHook((LPVOID)o.EndRTAlloc.address, &dEndRTAlloc);
-    // vguimatsurface.dll VGUI_Surface030: CMatSystemSurface vtable slot 15
-    // DrawFilledRect / 37 DrawTexturedRect (both ret 0x10). File offsets
-    // 0x3D880 / 0x40D20 in the Steam BM module.
+    create(hkOccluderIsOccluded, o.OccluderIsOccluded, &dOccluderIsOccluded, "OccluderIsOccluded");
+    create(hkCreateNamedRTEx, o.CreateNamedRTEx, &dCreateNamedRTEx, "CreateNamedRTEx");
+    create(hkEndRTAlloc, o.EndRTAlloc, &dEndRTAlloc, "EndRTAlloc");
+    // vguimatsurface.dll VGUI_Surface030: CMatSystemSurface DrawFilledRect / DrawTexturedRect (offsets.h).
     if (m_Game)
     {
         void* surf = m_Game->GetInterface("vguimatsurface.dll", "VGUI_Surface030");
@@ -2718,16 +3362,18 @@ int Hooks::initSourceHooks()
             }
             if (vt)
             {
-                if (hkDrawFilledRect.createHook(vt[15], &dDrawFilledRect) != 0)
-                    Game::logMsg("DrawFilledRect createHook failed");
-                if (hkDrawTexturedRect.createHook(vt[37], &dDrawTexturedRect) != 0)
-                    Game::logMsg("DrawTexturedRect createHook failed");
+                // A failed slot check is already counted; the pause dimmer then stays.
+                if (BMVR_OFFSET_OK(kISurface_DrawFilledRectVt))
+                    createSlot(hkDrawFilledRect, vt[Offsets::kISurface_DrawFilledRectVt], &dDrawFilledRect, "DrawFilledRect");
+                if (BMVR_OFFSET_OK(kISurface_DrawTexturedRectVt))
+                    createSlot(hkDrawTexturedRect, vt[Offsets::kISurface_DrawTexturedRectVt], &dDrawTexturedRect, "DrawTexturedRect");
             }
         }
         else
+        {
             Game::logMsg("VGUI_Surface030/031 missing; pause dimmer skip unavailable");
-        // vgui2.dll VGUI_Panel009 slot 4 SetSize (same table as the panel
-        // calls in vr.cpp: 3 GetPos, 5 GetSize).
+            Game::noteMissingOffset("VGUI_Surface030 (pause dimmer)");
+        }
         void* ipanel = m_Game->GetInterface("vgui2.dll", "VGUI_Panel009");
         void** pvt = nullptr;
         BMVR_TRY
@@ -2740,11 +3386,11 @@ int Hooks::initSourceHooks()
         }
         if (!pvt)
             Game::noteMissingOffset("VGUI_Panel009 (client UI root at window size)");
-        else if (hkPanelSetSize.createHook(pvt[4], &dPanelSetSize) != 0)
-            Game::logMsg("Panel SetSize createHook failed");
+        else if (BMVR_OFFSET_OK(kIPanel_SetSizeVt))
+            createSlot(hkPanelSetSize, pvt[Offsets::kIPanel_SetSizeVt], &dPanelSetSize, "VGUI panel SetSize");
     }
     if (o.VGui_Paint.valid && bmvr::TryVguiPaint())
-        hkVgui_Paint.createHook((LPVOID)o.VGui_Paint.address, &dVGui_Paint);
+        create(hkVgui_Paint, o.VGui_Paint, &dVGui_Paint, "VGui_Paint");
     else if (o.VGui_Paint.valid)
         Game::logMsg("VGui_Paint createHook skipped (sticky vgui_paint)");
     // Real CModelRender::DrawModelExecute is engine.dll 0x113E80 (vtable +0x4C),
@@ -2755,7 +3401,7 @@ int Hooks::initSourceHooks()
         // the first gameplay DME, so a later crash (ff_hmdfit) false-banned
         // yFix / scale / HideViewmodelArms.
         bmvr::BeginRisky(L"dme");
-        if (hkDrawModelExecute.createHook((LPVOID)o.DrawModelExecute.address, &dDrawModelExecute) != 0)
+        if (!create(hkDrawModelExecute, o.DrawModelExecute, &dDrawModelExecute, "DrawModelExecute"))
         {
             bmvr::EndRisky(L"dme");
             Game::logMsg("DrawModelExecute createHook failed");
@@ -2774,13 +3420,16 @@ int Hooks::initSourceHooks()
         {
             InitializeCriticalSection(&g_LcLock);
             g_LcLockReady = true;
-            if (hkLightcacheFindNearest.createHook((LPVOID)o.LightcacheFindNearest.address, &dLightcacheFindNearest) != 0)
+            if (!create(hkLightcacheFindNearest, o.LightcacheFindNearest, &dLightcacheFindNearest, "LightcacheFindNearest"))
                 Game::logMsg("LightcacheFindNearest createHook failed");
             else
                 Game::logMsg("LightcacheFindNearest createHook rva=0x%X (LRU cycle guard)", o.LightcacheFindNearest.offset);
         }
         else
+        {
             Game::logMsg("LightcacheFindNearest skipped (could not parse LRU head/base)");
+            Game::noteMissingOffset("LightcacheFindNearest");
+        }
     }
     // LevelInit stays unhooked: MinHook on it crashed inside the original on
     // background01 (bring-up, 2026-08). Map names come from GetLevelNameShort.
@@ -2788,7 +3437,7 @@ int Hooks::initSourceHooks()
     {
         void** vt = SehMaterialSystemVTable(m_Game->m_MaterialSystem);
         if (vt && vt[37])
-            hkEndFrame.createHook(vt[37], &dEndFrame);
+            createSlot(hkEndFrame, vt[37], &dEndFrame, "EndFrame");
         else
             Game::logMsg("EndFrame hook skipped (no vtbl[37])");
     }
@@ -3186,6 +3835,7 @@ namespace
     {
         long long leftTicks = 0;
         long long rightTicks = 0;
+        long long scopeTicks = 0;
         long long blitTicks = 0;
         long long handsTicks = 0;
         long long dmeOrigTicks = 0;
@@ -3263,8 +3913,8 @@ namespace
                 charName = n;
         }
         Game::logMsg(
-            "Stereo cost pair=%.1fms L=%.1f R=%.1f blit=%.1f hands=%.1f dme=%d (L=%d R=%d) orig=%.1fms hook=%.1fms ents=%d uniq=%d bones32+=%d shadowDme=%d shadowPush=%d vm=%d gbDepth=%d gbLight=%d lsMask=%d char=%s",
-            pairMs, leftMs, rightMs, blitMs, handsMs,
+            "Stereo cost pair=%.1fms L=%.2f R=%.2f scope=%.2f blit=%.1f hands=%.1f dme=%d (L=%d R=%d) orig=%.1fms hook=%.1fms ents=%d uniq=%d bones32+=%d shadowDme=%d shadowPush=%d vm=%d gbDepth=%d gbLight=%d lsMask=%d char=%s",
+            pairMs, leftMs, rightMs, QpcMs(g_Cost.scopeTicks), blitMs, handsMs,
             g_Cost.dme, g_Cost.dmeL, g_Cost.dmeR, origMs, hookMs,
             g_Cost.dmeEnt, g_Cost.uniqEnt, g_Cost.dmeBones32,
             g_Cost.dmeShadow, g_ShadowPush, g_Cost.dmeVm,
@@ -3956,14 +4606,8 @@ namespace
         if (!hdr || !model || !model[0])
             return false;
         char name[65]{};
-        BMVR_TRY
-        {
-            std::memcpy(name, hdr + 12, 64);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
+        if (!bmvr::seh::CopyGuarded(name, hdr + 12, 64))
             return false;
-        }
         // The header spells the path with backslashes, entity models with '/'.
         auto norm = [](char c) {
             return c == '\\' ? '/' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
@@ -4200,8 +4844,13 @@ namespace
             // its sequence never switches (switching blended the crossbow
             // back for a moment after every reload, user 2026-12-01).
             const bool xbowDrawnByMod = crossbowHdr && MagReload::Def(MagReload::kWeaponCrossbow).singleShot;
+            // A string the hand drew stays drawn with the magazine out (user
+            // 2026-12-18: ejecting a part-full magazine let the drawn handle
+            // go forward), and its bolt on it (g_XbowDart).
+            // g_NeedRack: the crossbow's string is loose (UpdateMagReload).
             const bool crossbowUnloaded = crossbowHdr && !xbowDrawnByMod
-                && MagReload::g_State.load(std::memory_order_relaxed) != MagReload::kLoaded;
+                && MagReload::g_State.load(std::memory_order_relaxed) != MagReload::kLoaded
+                && MagReload::g_NeedRack.load(std::memory_order_relaxed);
             const bool idleClip = std::strncmp(lb, "idle", 4) == 0 && std::strcmp(lb, "idle_unloaded") != 0;
             if (crossbowUnloaded && (idleClip || std::strstr(lb, "reload")))
             {
@@ -4524,13 +5173,10 @@ namespace
 
     const char* StudioRelString(const unsigned char* base, int rel);
 
-    int FindStudioBoneIndex(unsigned char* hdr, const char* name)
+    // Count and offset of a model's bone table; false when the header makes no sense.
+    bool StudioBoneTable(unsigned char* hdr, int& numbones, int& boneindex)
     {
-        if (!hdr || !name || !name[0])
-            return -1;
         int length = 0;
-        int numbones = 0;
-        int boneindex = 0;
         BMVR_TRY
         {
             length = *reinterpret_cast<int*>(hdr + kStudioHdrLength);
@@ -4539,13 +5185,24 @@ namespace
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            return -1;
+            return false;
         }
         if (length < 256 || length > 4 * 1024 * 1024)
-            return -1;
+            return false;
         if (numbones <= 0 || numbones > kMaxStudioBones)
-            return -1;
+            return false;
         if (boneindex < 0 || boneindex + numbones * kStudioBoneSize > length)
+            return false;
+        return true;
+    }
+
+    int FindStudioBoneIndex(unsigned char* hdr, const char* name)
+    {
+        if (!hdr || !name || !name[0])
+            return -1;
+        int numbones = 0;
+        int boneindex = 0;
+        if (!StudioBoneTable(hdr, numbones, boneindex))
             return -1;
         for (int i = 0; i < numbones; ++i)
         {
@@ -5145,7 +5802,8 @@ namespace
         // Black Mesa's own gun in Blue Shift: the caps (cut from Blue Shift's
         // sleeves) do not fit its arms (user 2026-12-02: Blue Shift wrist bits
         // round the snark's hands).
-        MagReload::g_GunArmsForeign.store(FindForeignArms(hdr).index >= 0, std::memory_order_relaxed);
+        // Arms cut at load bring their own closed end (ArmsClipped).
+        MagReload::g_GunArmsForeign.store(FindForeignArms(hdr).index >= 0 || ArmsClipped(hdr), std::memory_order_relaxed);
         for (int sd = 0; sd < 2; ++sd)
         {
             // Arm caps (BmHands::GunArmCaps): before the wrist's release store.
@@ -5265,6 +5923,26 @@ namespace
         static int s_log;
         if (s_log++ < 3)
             Game::logMsg("Detonator thumb pressed with the trigger (clip seq %d cycle %.2f)", seq, cycle);
+    }
+
+    // rot = turn about the unit axis (ca, sa = cos, sin of the angle) * rot.
+    void RotateBasis(float (&rot)[3][3], const Vector& axis, float ca, float sa)
+    {
+        const float K[3] = { axis.x, axis.y, axis.z };
+        float Rm[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+            {
+                const float cross = (i == 0 ? (j == 1 ? -K[2] : j == 2 ? K[1] : 0.f)
+                    : i == 1 ? (j == 0 ? K[2] : j == 2 ? -K[0] : 0.f)
+                             : (j == 0 ? -K[1] : j == 1 ? K[0] : 0.f));
+                Rm[i][j] = (i == j ? ca : 0.f) + sa * cross + (1.f - ca) * K[i] * K[j];
+            }
+        float nr[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                nr[i][j] = Rm[i][0] * rot[0][j] + Rm[i][1] * rot[1][j] + Rm[i][2] * rot[2][j];
+        std::memcpy(rot, nr, sizeof(nr));
     }
 
     void SatchelBagToLeftHand(VR* vr, unsigned char* hdr, float* bones, int nBones)
@@ -5411,21 +6089,7 @@ namespace
                     const float s = CrossProduct(e, knuckle).Dot(up);
                     const float ang = std::atan2(s, c);
                     const float ca = std::cos(ang), sa = std::sin(ang);
-                    const float K[3] = { up.x, up.y, up.z };
-                    float Rm[3][3];
-                    for (int i = 0; i < 3; ++i)
-                        for (int j = 0; j < 3; ++j)
-                        {
-                            const float cross = (i == 0 ? (j == 1 ? -K[2] : j == 2 ? K[1] : 0.f)
-                                : i == 1 ? (j == 0 ? K[2] : j == 2 ? -K[0] : 0.f)
-                                         : (j == 0 ? -K[1] : j == 1 ? K[0] : 0.f));
-                            Rm[i][j] = (i == j ? ca : 0.f) + sa * cross + (1.f - ca) * K[i] * K[j];
-                        }
-                    float nr[3][3];
-                    for (int i = 0; i < 3; ++i)
-                        for (int j = 0; j < 3; ++j)
-                            nr[i][j] = Rm[i][0] * rot[0][j] + Rm[i][1] * rot[1][j] + Rm[i][2] * rot[2][j];
-                    std::memcpy(rot, nr, sizeof(rot));
+                    RotateBasis(rot, up, ca, sa);
                 }
                 // The top is ~5 units thick at the viewmodel scale, more than a
                 // fist closes round (user 2026-11-19: still hung below the
@@ -5455,21 +6119,7 @@ namespace
                     return;
                 const float a = deg * (3.14159265f / 180.f);
                 const float ca = std::cos(a), sa = std::sin(a);
-                const float K[3] = { axis.x, axis.y, axis.z };
-                float Rm[3][3];
-                for (int i = 0; i < 3; ++i)
-                    for (int j = 0; j < 3; ++j)
-                    {
-                        const float cross = (i == 0 ? (j == 1 ? -K[2] : j == 2 ? K[1] : 0.f)
-                            : i == 1 ? (j == 0 ? K[2] : j == 2 ? -K[0] : 0.f)
-                                     : (j == 0 ? -K[1] : j == 1 ? K[0] : 0.f));
-                        Rm[i][j] = (i == j ? ca : 0.f) + sa * cross + (1.f - ca) * K[i] * K[j];
-                    }
-                float nr[3][3];
-                for (int i = 0; i < 3; ++i)
-                    for (int j = 0; j < 3; ++j)
-                        nr[i][j] = Rm[i][0] * rot[0][j] + Rm[i][1] * rot[1][j] + Rm[i][2] * rot[2][j];
-                std::memcpy(rot, nr, sizeof(rot));
+                RotateBasis(rot, axis, ca, sa);
             };
             // The turns go round the bag's own centre (user 2026-12-14: round
             // the top edge it hangs from, every turn swung the whole bag away
@@ -5612,7 +6262,7 @@ namespace
     {
         static unsigned char* s_hdr = nullptr;
         static int s_b[4] = { -1, -1, -1, -1 };
-        static int s_wrist = -1, s_knuckle = -1;
+        static int s_joint[EngineOffHand::kJoints];
         if (!vr || !hdr || !bones)
             return;
         if (s_hdr != hdr)
@@ -5621,8 +6271,8 @@ namespace
             const char* kCentre[4] = { "R_Wrist", "R_Middle1", "R_Middle2", "R_Middle3" };
             for (int i = 0; i < 4; ++i)
                 s_b[i] = FindStudioBoneIndex(hdr, kCentre[i]);
-            s_wrist = s_b[0];
-            s_knuckle = s_b[1];
+            for (int i = 0; i < EngineOffHand::kJoints; ++i)
+                s_joint[i] = FindStudioBoneIndex(hdr, EngineOffHand::kBoneNames[1][i]);
         }
         Vector c(0.f, 0.f, 0.f);
         for (int b : s_b)
@@ -5641,7 +6291,14 @@ namespace
             const Vector p = Vector(m[3], m[7], m[11]) - ctrl;
             return Vector(p.Dot(f), p.Dot(r), p.Dot(u));
         };
-        vr->NoteDrawnPalm(local, loc(s_wrist), loc(s_knuckle));
+        Vector joints[EngineOffHand::kJoints];
+        for (int i = 0; i < EngineOffHand::kJoints; ++i)
+        {
+            if (s_joint[i] < 0 || s_joint[i] >= nBones)
+                return;
+            joints[i] = loc(s_joint[i]);
+        }
+        vr->NoteDrawnPalm(local, joints);
         static unsigned char* s_logHdr = nullptr;
         if (s_logHdr != hdr)
         {
@@ -5702,6 +6359,16 @@ namespace
         vr->NoteDrawnCrowbarBar(Vector(ds.Dot(f), ds.Dot(r), ds.Dot(u)), Vector(dt.Dot(f), dt.Dot(r), dt.Dot(u)),
             Vector(db.Dot(f), db.Dot(r), db.Dot(u)), Vector(hb.Dot(f), hb.Dot(r), hb.Dot(u)),
             Vector(ht.Dot(f), ht.Dot(r), ht.Dot(u)));
+        // The whole bone, for the collision parts that follow the mesh.
+        Vector bone[4];
+        for (int c = 0; c < 4; ++c)
+        {
+            Vector w(m[c], m[4 + c], m[8 + c]);
+            if (c == 3)
+                w = w - ctrl;
+            bone[c] = Vector(w.Dot(f), w.Dot(r), w.Dot(u));
+        }
+        vr->NoteDrawnCrowbarBone(bone);
         static int s_log = 0;
         if (s_log < 3 && ++s_log)
             Game::logMsg("Crowbar hit bar: start %.1f/%.1f/%.1f tip %.1f/%.1f/%.1f butt %.1f/%.1f/%.1f (controller fwd/right/up, units)",
@@ -5790,6 +6457,31 @@ namespace
     // The off hand drawn by the game this draw (vr_engine_offhand.h).
     thread_local bool t_EngineOffHand = false;
     thread_local float t_EngineOffRel[EngineOffHand::kJoints][12];
+    // Hand h (0 left, 1 right) on a held handle (anchor kDoorHandle): the handle's frame in this
+    // draw; just let go (none this draw): the last one, which the pose in flight was taken against.
+    bool HeldHandleFrame(VR* vr, int h, Vector& o, Vector& f, Vector& r, Vector& u)
+    {
+        static thread_local Vector s_last[2][4];
+        static thread_local DWORD s_lastMs[2] = {};
+        Vector &s_o = s_last[h][0], &s_f = s_last[h][1], &s_r = s_last[h][2], &s_u = s_last[h][3];
+        DWORD& s_ms = s_lastMs[h];
+        if (vr && vr->HeldDoorHandFrame(h, o, f, r, u))
+        {
+            s_o = o; s_f = f; s_r = r; s_u = u;
+            s_ms = GetTickCount();
+            static bool s_logged = false;
+            if (!s_logged)
+            {
+                s_logged = true;
+                Game::logMsg("Game-drawn hand anchored to the held handle");
+            }
+            return true;
+        }
+        if (!s_ms || GetTickCount() - s_ms >= 250)
+            return false;
+        o = s_o; f = s_f; r = s_r; u = s_u;
+        return true;
+    }
     thread_local int t_EngineOffAnchor = 0;
     // The drawn gun has no left hand (crowbar): the off hand is borrowed from
     // the last gun model drawn with both (DrawBorrowedLeftHand).
@@ -6032,7 +6724,9 @@ namespace
             // (RestoreKeptForearms), whatever later edits do to the hand.
             // Mods only (user 2026-12-01: in Black Mesa the HEV arm's stump showed
             // yellow beside the MP5's left hand); Black Mesa keeps the point fold.
-            const bool stumpFold = bmvr::g_GunHandStump && forearm >= 0 && bmvr::ModArmRig();
+            // Arms cut at load (ArmsClipped) are not squashed: length and width 1.
+            const bool clipped = forearm >= 0 && ArmsClipped(hdr);
+            const bool stumpFold = clipped || (bmvr::g_GunHandStump && forearm >= 0 && bmvr::ModArmRig());
             if (stumpFold)
             {
                 // Each folded bone first goes to its bind-pose place next to
@@ -6070,7 +6764,8 @@ namespace
                     if (len < 1e-3f)
                         return sd;
                     const float sc = std::sqrt(wm[0] * wm[0] + wm[4] * wm[4] + wm[8] * wm[8]);
-                    const float cuff = (std::min)((std::max)(bmvr::g_GunHandCuff, 0.05f) * (sc > 0.05f ? sc : 1.f), 0.5f * len);
+                    const float cuff = clipped ? len
+                        : (std::min)((std::max)(bmvr::g_GunHandCuff, 0.05f) * (sc > 0.05f ? sc : 1.f), 0.5f * len);
                     sd.ok = true;
                     sd.wrist = wi;
                     sd.s = cuff / len;
@@ -6089,7 +6784,8 @@ namespace
                 // choice as the gloves (VR hands: forceBare / WearingHevSuit).
                 const bool hevArms = !(bmvr::IsBlueShift() || bmvr::IsAzureSheep())
                     && Hooks::m_VR && Hooks::m_VR->WearingHevSuit();
-                const float width = (std::max)(0.f, (std::min)(hevArms ? bmvr::g_GunHandStumpWidthHev : bmvr::g_GunHandStumpWidth, 1.f));
+                const float width = clipped ? 1.f
+                    : (std::max)(0.f, (std::min)(hevArms ? bmvr::g_GunHandStumpWidthHev : bmvr::g_GunHandStumpWidth, 1.f));
                 const Side right = makeSide(c.wrist, forearm);
                 const Side left = keepLeft ? makeSide(c.lwrist, c.lforearm) : Side{};
                 auto* all = reinterpret_cast<float (*)[3][4]>(bones);
@@ -7021,7 +7717,9 @@ namespace
                 s_fullValid = true;
             }
         }
-        if (st != MagReload::kLoaded || shown <= 0)
+        // The bolt on the drawn string stays with the magazine out (g_XbowDart,
+        // user 2026-12-18).
+        if ((st != MagReload::kLoaded && !MagReload::g_XbowDart.load(std::memory_order_relaxed)) || shown <= 0)
             hide(s_dart);
         const bool fellEmpty = st == MagReload::kEmpty && MagReload::g_DropFrom.load() == 0
             && MagReload::g_EjectedEmpty.load();
@@ -7352,10 +8050,14 @@ namespace
     // Not Blue Shift's: its knob is part of the slider carriage, which is
     // neither front/back nor top/bottom symmetric (a half turn shows it the
     // wrong way round) and a mirror draws it inside out; it stays right.
-    bool XbowHandleFlipped()
+    // hdr given: by the model being posed, not by MagReload::g_Weapon, which
+    // follows the viewmodel model a frame late (user 2026-12-18: the handle
+    // showed on the model's own side for one frame as the crossbow came out).
+    bool XbowHandleFlipped(unsigned char* hdr = nullptr)
     {
         return bmvr::g_CrossbowLeftHandle
-            && MagReload::g_Weapon.load(std::memory_order_relaxed) == MagReload::kWeaponCrossbow
+            && (hdr ? bmvr::PhysicalWeapon(bmvr::g_VrMagReload) && StudioHdrMatchesModel(hdr, "models/weapons/v_crossbow.mdl")
+                    : MagReload::g_Weapon.load(std::memory_order_relaxed) == MagReload::kWeaponCrossbow)
             && MagReload::StringDrawn(MagReload::Def(MagReload::kWeaponCrossbow))
             && !MagReload::Def(MagReload::kWeaponCrossbow).singleShot;
     }
@@ -7506,8 +8208,11 @@ namespace
         t_Ghost = GhostCapture{};
         ApplyMagReloadBonesTracked(vr, hdr, bones, nBones, gunOrigin, gunAng, vmScale);
         ApplyXbowCock(hdr, bones, nBones);
-        if (MagReload::g_Weapon.load(std::memory_order_relaxed) == MagReload::kWeaponCrossbow
-            && MagReload::StringDrawn(MagReload::Def(MagReload::kWeaponCrossbow)))
+        // The handle's side by the model itself (XbowHandleFlipped(hdr)): also
+        // the first frame of a draw, before g_Weapon says crossbow.
+        const bool xbowFlip = XbowHandleFlipped(hdr);
+        if (xbowFlip || (MagReload::g_Weapon.load(std::memory_order_relaxed) == MagReload::kWeaponCrossbow
+            && MagReload::StringDrawn(MagReload::Def(MagReload::kWeaponCrossbow))))
         {
             static thread_local unsigned char* s_ghHdr = nullptr;
             static thread_local int s_gh = -1;
@@ -7518,9 +8223,10 @@ namespace
                 s_gh = FindStudioBoneIndex(hdr, MagReload::Def(MagReload::kWeaponCrossbow).boltBone);
                 s_ghBody = FindStudioBoneIndex(hdr, "body_export_bone");
             }
-            if (s_gh >= 0 && s_gh < nBones && s_ghBody >= 0 && s_ghBody < nBones && XbowHandleFlipped())
+            if (s_gh >= 0 && s_gh < nBones && s_ghBody >= 0 && s_ghBody < nBones && xbowFlip)
                 FlipXbowHandle(bones + s_gh * 12, bones + s_ghBody * 12);
-            if (s_gh >= 0 && s_gh < nBones && GhostMatrixUsable(bones + s_gh * 12))
+            if (MagReload::g_Weapon.load(std::memory_order_relaxed) == MagReload::kWeaponCrossbow
+                && s_gh >= 0 && s_gh < nBones && GhostMatrixUsable(bones + s_gh * 12))
             {
                 std::memcpy(t_Ghost.boltM, bones + s_gh * 12, sizeof(t_Ghost.boltM));
                 t_Ghost.bolt = true;
@@ -7681,6 +8387,33 @@ namespace
     }
 
 
+    // A 3x4 bone matrix into / out of a gun frame (origin + forward/right/up).
+    void ToGunFrame(const float* w, float* l, const Vector& o, const Vector& f, const Vector& r, const Vector& u)
+    {
+        for (int j = 0; j < 4; ++j)
+        {
+            Vector c(w[j], w[4 + j], w[8 + j]);
+            if (j == 3)
+                c -= o;
+            l[0 * 4 + j] = c.Dot(f);
+            l[1 * 4 + j] = c.Dot(r);
+            l[2 * 4 + j] = c.Dot(u);
+        }
+    }
+
+    void FromGunFrame(const float* l, float* w, const Vector& o, const Vector& f, const Vector& r, const Vector& u)
+    {
+        for (int j = 0; j < 4; ++j)
+        {
+            Vector c = f * l[0 * 4 + j] + r * l[1 * 4 + j] + u * l[2 * 4 + j];
+            if (j == 3)
+                c += o;
+            w[j] = c.x;
+            w[4 + j] = c.y;
+            w[8 + j] = c.z;
+        }
+    }
+
     void ApplyMagReloadBonesInner(VR* vr, unsigned char* hdr, float* bones, int nBones,
         const Vector& gunOrigin, const QAngle& gunAng, float vmScale)
     {
@@ -7745,22 +8478,69 @@ namespace
                 mm[4] * p[0] + mm[5] * p[1] + mm[6] * p[2] + mm[7],
                 mm[8] * p[0] + mm[9] * p[1] + mm[10] * p[2] + mm[11]);
         };
-        // The magazine centre where the reload-clip hand pose holds it, from
-        // the drawn glove's wrist (as the magazine in the hand below); false
-        // without a fresh glove in that pose.
-        auto clipPoseAnchor = [&](int want, Vector& out) -> bool {
+        // The drawn left glove's wrist (axes, origin, game units per model unit) while it is in the reload-clip pose
+        // `want`; false without a fresh one.
+        auto clipWrist = [&](int want, Vector (&ax)[3], Vector& wo, float& unit) -> bool {
             const unsigned clipMs = MagReload::g_LeftClipMs.load(std::memory_order_relaxed);
-            const float unit = MagReload::g_LeftClipUnit.load(std::memory_order_relaxed);
+            unit = MagReload::g_LeftClipUnit.load(std::memory_order_relaxed);
             if (want < 0 || MagReload::g_LeftClipPose.load(std::memory_order_relaxed) != want
                 || clipMs == 0 || now - clipMs >= 500 || !(unit > 1e-4f))
                 return false;
             float W[12];
             for (int k = 0; k < 12; ++k)
                 W[k] = MagReload::g_LeftClipWrist[k].load(std::memory_order_relaxed);
-            Vector ax[3];
             for (int c = 0; c < 3; ++c)
                 ax[c] = hf * W[0 * 4 + c] + hr * W[1 * 4 + c] + hu * W[2 * 4 + c];
-            const Vector wo = hand + hf * W[3] + hr * W[7] + hu * W[11];
+            wo = hand + hf * W[3] + hr * W[7] + hu * W[11];
+            return true;
+        };
+        // Where the glove goes with a magazine that is on the gun: its place (shift) and its turn on the gun about the
+        // grasp point holdAt; target = the magazine, the anchor of the game-drawn hand (kGunMag).
+        auto publishGloveShift = [&](const Vector& sh) {
+            MagReload::g_GloveShift[0].store(sh.x, std::memory_order_relaxed);
+            MagReload::g_GloveShift[1].store(sh.y, std::memory_order_relaxed);
+            MagReload::g_GloveShift[2].store(sh.z, std::memory_order_relaxed);
+            MagReload::g_GloveShiftMs.store(now ? now : 1, std::memory_order_relaxed);
+        };
+        auto publishGloveRail = [&](const Vector& holdAt, const Vector& target) {
+            const Vector pv = holdAt - hand;
+            MagReload::g_GloveRailPivot[0].store(pv.Dot(hf), std::memory_order_relaxed);
+            MagReload::g_GloveRailPivot[1].store(pv.Dot(hr), std::memory_order_relaxed);
+            MagReload::g_GloveRailPivot[2].store(pv.Dot(hu), std::memory_order_relaxed);
+            const Vector ax[3] = { MirrorGunDir(f), MirrorGunDir(r), MirrorGunDir(u) };
+            for (int i = 0; i < 3; ++i)
+            {
+                MagReload::g_GunAxes[i * 3 + 0].store(ax[i].x, std::memory_order_relaxed);
+                MagReload::g_GunAxes[i * 3 + 1].store(ax[i].y, std::memory_order_relaxed);
+                MagReload::g_GunAxes[i * 3 + 2].store(ax[i].z, std::memory_order_relaxed);
+            }
+            {
+                // The game-drawn hand's anchor (kGunMag) this draw.
+                const Vector tg = MirrorGunPoint(target);
+                MagReload::g_GloveRailTarget[0].store(tg.x, std::memory_order_relaxed);
+                MagReload::g_GloveRailTarget[1].store(tg.y, std::memory_order_relaxed);
+                MagReload::g_GloveRailTarget[2].store(tg.z, std::memory_order_relaxed);
+                for (int a = 0; a < 3; ++a)
+                {
+                    EngineOffHand::t_MagHold.e[a][0] = ax[a].x;
+                    EngineOffHand::t_MagHold.e[a][1] = ax[a].y;
+                    EngineOffHand::t_MagHold.e[a][2] = ax[a].z;
+                }
+                EngineOffHand::t_MagHold.t[0] = tg.x;
+                EngineOffHand::t_MagHold.t[1] = tg.y;
+                EngineOffHand::t_MagHold.t[2] = tg.z;
+                EngineOffHand::t_MagHold.ms = now ? now : 1;
+            }
+            MagReload::g_GloveRailTurnMs.store(now ? now : 1, std::memory_order_relaxed);
+        };
+        // The magazine centre where the reload-clip hand pose holds it, from
+        // the drawn glove's wrist (as the magazine in the hand below); false
+        // without a fresh glove in that pose.
+        auto clipPoseAnchor = [&](int want, Vector& out) -> bool {
+            float unit;
+            Vector ax[3], wo;
+            if (!clipWrist(want, ax, wo, unit))
+                return false;
             const float* O = ClipHandPose::Get(want).object;
             const float (*fing)[12] = ClipHandPose::Get(want).fingers;
             float v[3];
@@ -8495,7 +9275,12 @@ namespace
         // How fast the magazine in the gun / in the hand moves in the world
         // (walking, the hand's throw): a dropped one keeps it (user
         // 2026-12-02: it fell straight down where it was let go while walking).
+        // s_velBody = the body (stick walking, lifts): a dropped magazine sets
+        // off with all of it, then the share above DroppedMagWalkCarry fades
+        // out, so you walk on past it (user 2026-12-20: it fell "in place next
+        // to you" while walking; cut at once, the gun ran into it).
         static thread_local Vector s_velGun(0.f, 0.f, 0.f), s_velHand(0.f, 0.f, 0.f), s_prevGun, s_prevHand;
+        static thread_local Vector s_velBody(0.f, 0.f, 0.f), s_prevBody;
         static thread_local LARGE_INTEGER s_prevT{};
         static thread_local bool s_prevOk = false, s_prevHandOk = false;
         static thread_local Vector s_dropVel(0.f, 0.f, 0.f);
@@ -8504,17 +9289,35 @@ namespace
         // 2026-12-02: it dropped straight down through the grip).
         static thread_local Vector s_dropA(0.f, 0.f, 0.f);
         static thread_local float s_dropOut = 0.f;
+        // The slide in the gun's frame (gunOrigin, f/r/u); s_dropT0 = when it
+        // went free; s_dropBody = the body's velocity then (fades out).
+        static thread_local float s_dropLocal[12]{};
+        static thread_local Vector s_dropALocal(0.f, 0.f, 0.f), s_dropBody(0.f, 0.f, 0.f);
+        static thread_local float s_dropT0 = 0.f;
+        static thread_local bool s_slideLive = false;
+        // Free: the velocity it has now (its slide's exit speed on top), logged.
+        auto goFree = [&](const Vector& v, const char* from) {
+            s_dropVel = v;
+            s_dropBody = s_velBody;
+            Game::logMsg("Mag drop: from %s, v (%.0f %.0f %.0f) u/s, body v (%.0f %.0f %.0f), walk share fades to %.2f",
+                from, v.x, v.y, v.z, s_velBody.x, s_velBody.y, s_velBody.z,
+                std::clamp(bmvr::g_DroppedMagWalkCarry, 0.f, 1.f));
+        };
         {
             LARGE_INTEGER t, fq;
             QueryPerformanceCounter(&t);
             QueryPerformanceFrequency(&fq);
-            const Vector gunPos(m[3], m[7], m[11]);
+            // The gun itself, not the magazine bone: after an eject the hidden
+            // reload animation moves that bone.
+            const Vector gunPos = gunOrigin;
             const Vector handPos(s_handMag[3], s_handMag[7], s_handMag[11]);
+            const Vector bodyPos = vr->BodyOrigin();
             const double dt = s_prevOk ? double(t.QuadPart - s_prevT.QuadPart) / double(fq.QuadPart) : 0.0;
             if (!s_prevOk || dt > 0.1)
             {
-                s_velGun = s_velHand = Vector(0.f, 0.f, 0.f);
+                s_velGun = s_velHand = s_velBody = Vector(0.f, 0.f, 0.f);
                 s_prevGun = gunPos;
+                s_prevBody = bodyPos;
                 s_prevHand = handPos;
                 s_prevHandOk = s_handMagValid;
                 s_prevT = t;
@@ -8530,6 +9333,8 @@ namespace
                         v = v * (400.f / len);
                 };
                 blend(s_velGun, gunPos, s_prevGun);
+                blend(s_velBody, bodyPos, s_prevBody);
+                s_prevBody = bodyPos;
                 if (s_handMagValid && s_prevHandOk)
                     blend(s_velHand, handPos, s_prevHand);
                 else
@@ -8556,6 +9361,9 @@ namespace
                 s_dropVel = s_velGun;
             }
             s_dropOut = 0.f;
+            s_dropT0 = 0.f;
+            s_slideLive = false;
+            s_dropA = Vector(0.f, 0.f, 0.f);
             if (MagReload::g_DropFrom.load() == 0 && !def.tube && def.slideDepth > 0.f && !def.singleShot)
             {
                 int bc = -1;
@@ -8577,37 +9385,56 @@ namespace
                     if (VectorNormalize(s_dropA) > 1e-5f)
                     {
                         const float upmD = vr->m_VRScale > 1.f ? vr->m_VRScale : 39.37f;
-                        s_dropOut = std::clamp(def.slideDepth * vmScale, 0.06f * upmD, 0.12f * upmD);
+                        s_dropOut = def.ejectCm > 0.f ? def.ejectCm * 0.01f * upmD
+                            : std::clamp(def.slideDepth * vmScale, 0.06f * upmD, 0.12f * upmD);
+                        ToGunFrame(s_drop, s_dropLocal, gunOrigin, f, r, u);
+                        s_dropALocal = Vector(s_dropA.Dot(f), s_dropA.Dot(r), s_dropA.Dot(u));
+                        s_slideLive = true;
                     }
                 }
             }
+            if (!s_slideLive)
+                goFree(s_dropVel, MagReload::g_DropFrom.load() == 1 ? "hand" : "gun");
         }
         // Falls with that velocity (gravity 386 in/s^2) until 4 ft down, then
         // lies still where it landed.
         auto fall = [&](float t) {
-            // Out of the well first (0.12 s), then the fall from there.
-            if (s_dropOut > 0.f)
+            // Out of the well first, riding the gun in its frame (walking,
+            // strafing, turning the wrist: it never cuts through the gun),
+            // speeding up along the well (gravity + spring) to leave it at
+            // 2 * depth / 0.12 s. Then free: the gun's velocity at that moment
+            // plus that exit speed, gravity; the body's (walking) share above
+            // DroppedMagWalkCarry fades out over ~0.25 s, so you walk past it.
+            // (User 2026-12-20: held still while sliding it leapt after the
+            // gun; free from the eject with walking cut it went through the
+            // side of the gun; it should "launch" out the way you strafe.)
+            const float ts = 0.12f;
+            if (s_slideLive)
             {
-                const float ts = 0.12f;
                 const float k = (std::min)(t / ts, 1.f);
-                const float e = k * (2.f - k);
+                FromGunFrame(s_dropLocal, m, gunOrigin, f, r, u);
+                const Vector a = f * s_dropALocal.x + r * s_dropALocal.y + u * s_dropALocal.z;
+                m[3] -= a.x * s_dropOut * k * k;
+                m[7] -= a.y * s_dropOut * k * k;
+                m[11] -= a.z * s_dropOut * k * k;
                 if (t < ts)
-                {
-                    std::memcpy(m, s_drop, sizeof(s_drop));
-                    m[3] -= s_dropA.x * s_dropOut * e;
-                    m[7] -= s_dropA.y * s_dropOut * e;
-                    m[11] -= s_dropA.z * s_dropOut * e;
                     return;
-                }
-                t -= ts;
+                std::memcpy(s_drop, m, sizeof(s_drop));
+                s_dropT0 = t;
+                s_slideLive = false;
+                goFree(s_velGun - a * (2.f * s_dropOut / ts), "gun");
             }
+            t = (std::max)(t - s_dropT0, 0.f);
             const float g = 193.f, vz = s_dropVel.z;
             const float tLand = (vz + std::sqrt(vz * vz + 4.f * g * 48.f)) / (2.f * g);
             const float tc = (std::min)(t, tLand);
+            // Body share c + (1 - c) e^(-t/tau): integral minus the full share.
+            const float c = std::clamp(bmvr::g_DroppedMagWalkCarry, 0.f, 1.f), tau = 0.25f;
+            const float lost = (1.f - c) * (tc - tau * (1.f - std::exp(-tc / tau)));
             std::memcpy(m, s_drop, sizeof(s_drop));
-            m[3] += s_dropVel.x * tc - s_dropA.x * s_dropOut;
-            m[7] += s_dropVel.y * tc - s_dropA.y * s_dropOut;
-            m[11] += (std::max)(vz * tc - g * tc * tc, -48.f) - s_dropA.z * s_dropOut;
+            m[3] += s_dropVel.x * tc - s_dropBody.x * lost;
+            m[7] += s_dropVel.y * tc - s_dropBody.y * lost;
+            m[11] += (std::max)(vz * tc - g * tc * tc, -48.f) - s_dropBody.z * lost;
         };
         const int st = MagReload::g_State.load(std::memory_order_relaxed);
         if (st == MagReload::kLoaded || st == MagReload::kDry)
@@ -8785,41 +9612,8 @@ namespace
                     // glove pass, vr_hands.cpp): from the rail it rode in on,
                     // or from when the hold took it (user 2026-12-03: after
                     // reinserting, the hand turned freely on the magazine).
-                    {
-                        const Vector pv = holdAt - hand;
-                        MagReload::g_GloveRailPivot[0].store(pv.Dot(hf), std::memory_order_relaxed);
-                        MagReload::g_GloveRailPivot[1].store(pv.Dot(hr), std::memory_order_relaxed);
-                        MagReload::g_GloveRailPivot[2].store(pv.Dot(hu), std::memory_order_relaxed);
-                        const Vector ax[3] = { MirrorGunDir(f), MirrorGunDir(r), MirrorGunDir(u) };
-                        for (int i = 0; i < 3; ++i)
-                        {
-                            MagReload::g_GunAxes[i * 3 + 0].store(ax[i].x, std::memory_order_relaxed);
-                            MagReload::g_GunAxes[i * 3 + 1].store(ax[i].y, std::memory_order_relaxed);
-                            MagReload::g_GunAxes[i * 3 + 2].store(ax[i].z, std::memory_order_relaxed);
-                        }
-                        {
-                            // The game-drawn hand's anchor (kGunMag) this draw.
-                            const Vector tg = MirrorGunPoint((seatC + A * p));
-                            MagReload::g_GloveRailTarget[0].store(tg.x, std::memory_order_relaxed);
-                            MagReload::g_GloveRailTarget[1].store(tg.y, std::memory_order_relaxed);
-                            MagReload::g_GloveRailTarget[2].store(tg.z, std::memory_order_relaxed);
-                            for (int a = 0; a < 3; ++a)
-                            {
-                                EngineOffHand::t_MagHold.e[a][0] = ax[a].x;
-                                EngineOffHand::t_MagHold.e[a][1] = ax[a].y;
-                                EngineOffHand::t_MagHold.e[a][2] = ax[a].z;
-                            }
-                            EngineOffHand::t_MagHold.t[0] = tg.x;
-                            EngineOffHand::t_MagHold.t[1] = tg.y;
-                            EngineOffHand::t_MagHold.t[2] = tg.z;
-                            EngineOffHand::t_MagHold.ms = now ? now : 1;
-                        }
-                        MagReload::g_GloveRailTurnMs.store(now ? now : 1, std::memory_order_relaxed);
-                    }
-                    MagReload::g_GloveShift[0].store(sh.x, std::memory_order_relaxed);
-                    MagReload::g_GloveShift[1].store(sh.y, std::memory_order_relaxed);
-                    MagReload::g_GloveShift[2].store(sh.z, std::memory_order_relaxed);
-                    MagReload::g_GloveShiftMs.store(now ? now : 1, std::memory_order_relaxed);
+                    publishGloveRail(holdAt, seatC + A * p);
+                    publishGloveShift(sh);
                 }
                 // Let go with the magazine still in: how far it got.
                 else if (s_held && s_holdLog < 40)
@@ -9143,18 +9937,10 @@ namespace
         // differs from the viewmodel scale keeps it in the fingers.
         if (const int want = MagReload::InHandClipPose(weapon); want >= 0)
         {
-            const unsigned clipMs = MagReload::g_LeftClipMs.load(std::memory_order_relaxed);
-            const float unit = MagReload::g_LeftClipUnit.load(std::memory_order_relaxed);
-            if (MagReload::g_LeftClipPose.load(std::memory_order_relaxed) == want && clipMs != 0 && now - clipMs < 500
-                && unit > 1e-4f)
+            float unit;
+            Vector ax[3], wo;
+            if (clipWrist(want, ax, wo, unit))
             {
-                float W[12];
-                for (int k = 0; k < 12; ++k)
-                    W[k] = MagReload::g_LeftClipWrist[k].load(std::memory_order_relaxed);
-                Vector ax[3];
-                for (int c = 0; c < 3; ++c)
-                    ax[c] = hf * W[0 * 4 + c] + hr * W[1 * 4 + c] + hu * W[2 * 4 + c];
-                const Vector wo = hand + hf * W[3] + hr * W[7] + hu * W[11];
                 const float* O = ClipHandPose::Get(want).object;
                 for (int j = 0; j < 3; ++j)
                 {
@@ -9716,45 +10502,12 @@ namespace
                     // Every magazine on its rail (user 2026-12-03: the crossbow
                     // hand turned freely on the magazine).
                     if (handOk)
-                    {
-                        const Vector pv = handC - hand;
-                        MagReload::g_GloveRailPivot[0].store(pv.Dot(hf), std::memory_order_relaxed);
-                        MagReload::g_GloveRailPivot[1].store(pv.Dot(hr), std::memory_order_relaxed);
-                        MagReload::g_GloveRailPivot[2].store(pv.Dot(hu), std::memory_order_relaxed);
-                        const Vector ax[3] = { MirrorGunDir(f), MirrorGunDir(r), MirrorGunDir(u) };
-                        for (int i = 0; i < 3; ++i)
-                        {
-                            MagReload::g_GunAxes[i * 3 + 0].store(ax[i].x, std::memory_order_relaxed);
-                            MagReload::g_GunAxes[i * 3 + 1].store(ax[i].y, std::memory_order_relaxed);
-                            MagReload::g_GunAxes[i * 3 + 2].store(ax[i].z, std::memory_order_relaxed);
-                        }
-                        {
-                            // The game-drawn hand's anchor (kGunMag) this draw.
-                            const Vector tg = MirrorGunPoint(local(m, def.magCenter));
-                            MagReload::g_GloveRailTarget[0].store(tg.x, std::memory_order_relaxed);
-                            MagReload::g_GloveRailTarget[1].store(tg.y, std::memory_order_relaxed);
-                            MagReload::g_GloveRailTarget[2].store(tg.z, std::memory_order_relaxed);
-                            for (int a = 0; a < 3; ++a)
-                            {
-                                EngineOffHand::t_MagHold.e[a][0] = ax[a].x;
-                                EngineOffHand::t_MagHold.e[a][1] = ax[a].y;
-                                EngineOffHand::t_MagHold.e[a][2] = ax[a].z;
-                            }
-                            EngineOffHand::t_MagHold.t[0] = tg.x;
-                            EngineOffHand::t_MagHold.t[1] = tg.y;
-                            EngineOffHand::t_MagHold.t[2] = tg.z;
-                            EngineOffHand::t_MagHold.ms = now ? now : 1;
-                        }
-                        MagReload::g_GloveRailTurnMs.store(now ? now : 1, std::memory_order_relaxed);
-                    }
+                        publishGloveRail(handC, local(m, def.magCenter));
                     // The glove goes with it: it holds the magazine / bolt on
                     // the rail, not the controller.
                     {
                         const Vector sh = local(m, def.magCenter) - handC;
-                        MagReload::g_GloveShift[0].store(sh.x, std::memory_order_relaxed);
-                        MagReload::g_GloveShift[1].store(sh.y, std::memory_order_relaxed);
-                        MagReload::g_GloveShift[2].store(sh.z, std::memory_order_relaxed);
-                        MagReload::g_GloveShiftMs.store(now ? now : 1, std::memory_order_relaxed);
+                        publishGloveShift(sh);
                     }
                     const float in = 1.f + p / (depth > 1e-4f ? depth : 1.f);
                     MagReload::g_MagSlide.store(in, std::memory_order_relaxed);
@@ -9866,10 +10619,7 @@ namespace
                     std::memcpy(m, tgt, sizeof(tgt));
                 // The hand carries it (still in its shell pose).
                 const Vector sh = local(m, def.magCenter) - handC;
-                MagReload::g_GloveShift[0].store(sh.x, std::memory_order_relaxed);
-                MagReload::g_GloveShift[1].store(sh.y, std::memory_order_relaxed);
-                MagReload::g_GloveShift[2].store(sh.z, std::memory_order_relaxed);
-                MagReload::g_GloveShiftMs.store(now ? now : 1, std::memory_order_relaxed);
+                publishGloveShift(sh);
                 shellAtPort = k >= 1.f;
                 MagReload::g_MagSlide.store(std::clamp(k, 0.f, 1.f), std::memory_order_relaxed);
                 MagReload::g_NearWell.store(shellAtPort);
@@ -10652,24 +11402,9 @@ namespace
     {
         if (!hdr)
             return -1;
-        int length = 0;
         int numbones = 0;
         int boneindex = 0;
-        BMVR_TRY
-        {
-            length = *reinterpret_cast<int*>(hdr + kStudioHdrLength);
-            numbones = *reinterpret_cast<int*>(hdr + kStudioHdrNumBones);
-            boneindex = *reinterpret_cast<int*>(hdr + kStudioHdrBoneIndex);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return -1;
-        }
-        if (length < 256 || length > 4 * 1024 * 1024)
-            return -1;
-        if (numbones <= 0 || numbones > 256)
-            return -1;
-        if (boneindex < 0 || boneindex + numbones * kStudioBoneSize > length)
+        if (!StudioBoneTable(hdr, numbones, boneindex))
             return -1;
 
         int bestScore = -1;
@@ -11585,6 +12320,11 @@ namespace
             s_findBad = true;
             return;
         }
+        if (!BMVR_OFFSET_OK(kParticleSystemMgr))
+        {
+            s_findBad = true;
+            return;
+        }
         auto* find = reinterpret_cast<tFind>(findCode);
         void* mgr = nullptr;
         BMVR_TRY
@@ -11858,9 +12598,37 @@ namespace
     // setup) with the hand pose of the frame before: the pose wait and the
     // latch happen later, at RenderView. Invalidating its bone cache after
     // the per-eye snap rebuilds them at the pose the gloves use.
+    // Only for a studio model (.mdl): a brush prop (func_physbox, model
+    // "*N", e.g. Xen's power plug box) is a plain C_BaseEntity, far smaller
+    // than these C_BaseAnimating offsets, and the writes landed in the next
+    // heap object (2026-12 report: client crash on grabbing the plug box).
+    bool HasStudioModel(C_BaseEntity* ent)
+    {
+        static C_BaseEntity* s_ent = nullptr;
+        static int s_model = 0;
+        static bool s_studio = false;
+        int model = 0;
+        BMVR_TRY
+        {
+            model = *reinterpret_cast<const short*>(reinterpret_cast<const char*>(ent) + Offsets::kCBaseEntity_nModelIndex);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        if (ent == s_ent && model == s_model)
+            return s_studio;
+        s_ent = ent;
+        s_model = model;
+        const char* name = Hooks::m_Game ? Hooks::m_Game->GetEntityModelName(ent) : nullptr;
+        const size_t len = name ? std::strlen(name) : 0;
+        s_studio = len > 4 && _stricmp(name + len - 4, ".mdl") == 0;
+        if (!s_studio)
+            Game::logMsg("Physical carry: entity model '%s' is not a studio model: bone cache left alone",
+                name ? name : "(none)");
+        return s_studio;
+    }
+
     void InvalidateBoneCache(C_BaseEntity* ent)
     {
-        if (!BoneCacheFieldsOk())
+        if (!BoneCacheFieldsOk() || !HasStudioModel(ent))
             return;
         BMVR_TRY
         {
@@ -12012,6 +12780,97 @@ namespace
         }
     }
 
+    // A door a hand holds (PhysicalDoors): drawn at the hand's pose now
+    // (VR::HeldDoorDrawPose: yaw + handle press), not the server's door
+    // interpolated ~cl_interp behind, which the glove (on the predicted
+    // handle) slid against. Same two points as the carry snap: frame start
+    // (before the bone setup) and each eye view (bones rebuilt). Let go, or
+    // moved by the body / the game: drawn at the server's live angle,
+    // smoothed, until it has been still long enough for the game's own
+    // interpolation to be there too (VR::DoorDrawPoses).
+    void SnapHeldDoor(bool frameStart)
+    {
+        if (!Hooks::m_VR || !Hooks::m_Game || !Hooks::m_VR->m_IsVREnabled || !Hooks::m_VR->IsGameplayEligible())
+            return;
+        VR::DoorDrawPose poses[12];
+        int n = Hooks::m_VR->DoorDrawPoses(frameStart, poses, 8);
+        n += Hooks::m_VR->LeverDrawPoses(frameStart, poses + n, 12 - n);
+        for (int k = 0; k < n; ++k)
+        {
+            const VR::DoorDrawPose& p = poses[k];
+            C_BaseEntity* ent = Hooks::m_Game->GetClientEntity(p.index);
+            if (!ent)
+                continue;
+            char* e = reinterpret_cast<char*>(ent);
+            Vector was{};
+            bool ok = false;
+            if (p.handle)
+            {
+                // Lever: the game's functions below write the angles in the parent's frame (+0x2D0,
+                // read in client.dll), so the pivot is turned and its handle goes with it.
+                C_BaseEntity* prop = Hooks::m_Game->GetClientEntity(p.handle);
+                Vector pivotAt{};
+                BMVR_TRY
+                {
+                    if (prop)
+                    {
+                        was = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(prop) + Offsets::kCBaseEntity_AbsOrigin);
+                        pivotAt = *reinterpret_cast<const Vector*>(e + Offsets::kCBaseEntity_AbsOrigin);
+                        ok = true;
+                    }
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+                if (!ok || (was - p.hinge).LengthSqr() > 1.f)
+                {
+                    static int s_badLogs = 0;
+                    if (s_badLogs++ < 5)
+                        Game::logMsg("Levers: client handle %d on pivot %d not as on the server (%.1f units off): not drawn by the mod", p.handle, p.index, ok ? (was - p.hinge).Length() : -1.f);
+                    continue;
+                }
+                const float at3[3] = { pivotAt.x, pivotAt.y, pivotAt.z };
+                const float turn3[3] = { p.ang.x, p.ang.y, p.ang.z };
+                CallSetAbsOriginAngles(ent, at3, turn3);
+                InvalidateBoneCache(prop);
+                continue;
+            }
+            BMVR_TRY
+            {
+                was = *reinterpret_cast<const Vector*>(e + Offsets::kCBaseEntity_AbsOrigin);
+                ok = true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+            // The client door must be where the server's hinge is (a wrong index / entity: leave it).
+            if (!ok || (was - p.hinge).LengthSqr() > 4.f * 4.f)
+            {
+                static int s_badLogs = 0;
+                if (s_badLogs++ < 5)
+                    Game::logMsg("Physical doors: client door %d not at its hinge (%.1f units off): not drawn by the mod", p.index, ok ? (was - p.hinge).Length() : -1.f);
+                continue;
+            }
+            if (p.hasCycle)
+            {
+                static int s_loggedIndex = 0;
+                if (s_loggedIndex != p.index)
+                {
+                    s_loggedIndex = p.index;
+                    Game::logMsg("Physical doors: door %d drawn at the hand (yaw %.1f, handle %.0f deg)", p.index, p.ang.y, p.handleDeg);
+                }
+                BMVR_TRY
+                {
+                    float* cyc = reinterpret_cast<float*>(e + Offsets::kC_BaseAnimating_Cycle);
+                    if (*cyc >= 0.f && *cyc <= 1.f)
+                        *cyc = p.cycle;
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+            const float origin3[3] = { p.hinge.x, p.hinge.y, p.hinge.z };
+            const float angles3[3] = { p.ang.x, p.ang.y, p.ang.z };
+            CallSetAbsOriginAngles(ent, origin3, angles3);
+            if (!frameStart)
+                InvalidateBoneCache(ent);
+        }
+    }
+
     bool BeamAlongLook(const Vector& start, const Vector& delta)
     {
         Vector eye{};
@@ -12136,7 +12995,7 @@ namespace
 
     void ContextSetRenderTarget(IMatRenderContext* ctx, ITexture* texture)
     {
-        if (!ctx)
+        if (!ctx || !BMVR_OFFSET_OK(kIMatRenderContext_SetRenderTarget))
             return;
         BMVR_TRY
         {
@@ -12235,6 +13094,37 @@ namespace
         EyeRtPush& operator=(const EyeRtPush&) = delete;
     };
 
+    // dComputeViewMatrices recognises a reflection by comparing it with the view it mirrors, so it needs
+    // the view of the pass that is running. `eye` = what the pass was started with, `last` = the last view
+    // that was not a mirror (also the 3D skybox's). Both start over with every pass: against the previous
+    // frame's view the eye itself looks like a mirror when the head's pitch crosses level between two
+    // frames (pitch and roll negated), and the whole picture jumped 6.5% of its height (PSVR2, 2026-12-17).
+    struct MirrorRefView
+    {
+        bool valid = false;
+        float x = 0.f, y = 0.f, z = 0.f, pitch = 0.f, yaw = 0.f, roll = 0.f;
+    };
+    struct MirrorRef { MirrorRefView eye, last; };
+    MirrorRef g_MirrorRef;
+    // The last view dComputeViewMatrices saw is the running pass's own eye view (not a water reflection,
+    // refraction or other view inside it). Main thread, like the SetHeightClipMode calls that read it.
+    bool g_LastViewIsPassEye = false;
+
+    float NormAngle180(float a)
+    {
+        a = std::fmod(a, 360.f);
+        if (a > 180.f) a -= 360.f;
+        if (a < -180.f) a += 360.f;
+        return a;
+    }
+
+    void MirrorRefBeginPass(const CViewSetup& view)
+    {
+        g_MirrorRef.eye = { true, view.origin.x, view.origin.y, view.origin.z,
+            NormAngle180(view.angles.x), NormAngle180(view.angles.y), NormAngle180(view.angles.z) };
+        g_MirrorRef.last = g_MirrorRef.eye;
+    }
+
     void NormalizeViewSetupForVREye(CViewSetup& view, const VR* vr, int stereoEye)
     {
         // L4D2VR hooks_render.inl: eye copies are HMD size + HMD FOV + HMD
@@ -12295,6 +13185,10 @@ namespace
         // sights (user). Only lowers it; the gun shares this projection.
         if (bmvr::g_VrNearZ >= 1.f && bmvr::g_VrNearZ < view.zNear)
             view.zNear = bmvr::g_VrNearZ;
+        // Crossbow with the scope picture at the eye: the lens and the tube
+        // round it were cut away closer than 4 units.
+        if (vr->m_ScopeNearClip && view.zNear > 1.f)
+            view.zNear = 1.f;
         if (view.zNear > 0.01f)
             view.zNearViewmodel = view.zNear;
         if (view.zFar > view.zNear)
@@ -12678,9 +13572,12 @@ namespace
 
     void TryHookMatContextQueries(void* ctx)
     {
-        void* dimFn = SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_GetRenderTargetDimensions);
-        void* vpFn = SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_GetViewport);
-        void* depthRangeFn = SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_DepthRange);
+        void* dimFn = BMVR_OFFSET_OK(kIMatRenderContext_GetRenderTargetDimensions)
+            ? SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_GetRenderTargetDimensions) : nullptr;
+        void* vpFn = BMVR_OFFSET_OK(kIMatRenderContext_GetViewport)
+            ? SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_GetViewport) : nullptr;
+        void* depthRangeFn = BMVR_OFFSET_OK(kIMatRenderContext_DepthRange)
+            ? SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_DepthRange) : nullptr;
         if (depthRangeFn
             && !HookAlreadyHasTarget(Hooks::hkDepthRange, depthRangeFn)
             && !HookAlreadyHasTarget(Hooks::hkDepthRangeQueued, depthRangeFn))
@@ -12707,7 +13604,8 @@ namespace
                 }
             }
         }
-        void* clipFn = SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_SetHeightClipMode);
+        void* clipFn = BMVR_OFFSET_OK(kIMatRenderContext_SetHeightClipMode)
+            ? SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_SetHeightClipMode) : nullptr;
         if (clipFn
             && !HookAlreadyHasTarget(Hooks::hkSetHeightClipMode, clipFn)
             && !HookAlreadyHasTarget(Hooks::hkSetHeightClipModeQueued, clipFn))
@@ -12729,7 +13627,8 @@ namespace
             if (!tryClip(Hooks::hkSetHeightClipMode, reinterpret_cast<tSetHeightClipMode>(&Hooks::dSetHeightClipMode), "ctx"))
                 tryClip(Hooks::hkSetHeightClipModeQueued, reinterpret_cast<tSetHeightClipMode>(&Hooks::dSetHeightClipModeQueued), "ctx-queued");
         }
-        void* bindFn = SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_Bind);
+        void* bindFn = BMVR_OFFSET_OK(kIMatRenderContext_Bind)
+            ? SehContextVtableSlot(ctx, Offsets::kIMatRenderContext_Bind) : nullptr;
         if (bindFn
             && !HookAlreadyHasTarget(Hooks::hkMatBind, bindFn)
             && !HookAlreadyHasTarget(Hooks::hkMatBindQueued, bindFn))
@@ -13482,9 +14381,7 @@ namespace
 
         MatCtxScope scope;
         // New game UI pause: the menu is the QML layer (drawn in
-        // StampPauseOverlayCursor); the VGUI paint is empty there and its
-        // OverrideAlphaWriteEnable faulted in materialsystem at load ends
-        // (2026-11-23). Title layer (intro credits) still paints VGUI.
+        // StampPauseOverlayCursor); the VGUI paint is empty there. Title layer (intro credits) still paints VGUI.
         const bool skipVgui = !title && bmvr::NewUiWindow() != nullptr;
         vr->SetPauseHudSkipVgui(skipVgui);
         vr->SetHudPaintActive(true);
@@ -13511,7 +14408,7 @@ namespace
         // then PAINT_UIPANELS. Software CURSOR fights the ColorFill arrow
         // and strobes. D3D bind replaces named PushRT.
         if (!queued)
-            vr->PreparePauseHudForVgui(scope.ctx);
+            vr->PreparePauseHudForVgui();
         // Title layer: the client HUD tree with only the logo / message
         // panels left visible for this one paint.
         const int paintMode = title ? PAINT_INGAMEPANELS : PAINT_UIPANELS;
@@ -13538,7 +14435,6 @@ namespace
         {
             if (!vr->QueueMcPauseHudEnd())
             {
-                vr->FinishPauseHudExtraPaint(scope.ctx);
                 vr->StampPauseOverlayCursor();
                 vr->UnbindPauseHudAfterExtraPaint();
                 vr->NoteHudPainted();
@@ -13546,7 +14442,6 @@ namespace
         }
         else
         {
-            vr->FinishPauseHudExtraPaint(scope.ctx);
             vr->UnbindPauseHudAfterExtraPaint();
             vr->StampPauseOverlayCursor();
             vr->NoteHudPainted();
@@ -13700,6 +14595,7 @@ void __fastcall Hooks::dRenderView(void* ecx, void* edx, CViewSetup& setup, int 
 
     auto callOriginal = [&](CViewSetup& view, int clearFlags, int drawFlags) {
         BMVR_PROF("RenderView eye pass (game)");
+        MirrorRefBeginPass(view);
         const IntroEye* introEye = nullptr;
         for (int i = 0; i < introEyeCount; ++i)
             if (introEyes[i].view == &view)
@@ -13805,7 +14701,7 @@ void __fastcall Hooks::dRenderView(void* ecx, void* edx, CViewSetup& setup, int 
         if (off != 0.f)
             setup.origin.z += off;
         // Physical crouching: the view stays at the real head.
-        setup.origin.z += m_VR->PhysicalCrouchViewOffset(setup.origin.z - off);
+        setup.origin.z += m_VR->PhysicalCrouchViewOffset(setup.origin.z - off - m_VR->m_MirrorCamDz);
         setup.origin.x += shift.x;
         setup.origin.y += shift.y;
     }
@@ -13884,6 +14780,13 @@ void __fastcall Hooks::dRenderView(void* ecx, void* edx, CViewSetup& setup, int 
         view.angles = m_VR->GetViewAngle();
         SnapRpgLaserDot();
         SnapCarriedProp(false);
+        SnapHeldDoor(false);
+        if (!stereo || leftEye)
+        {
+            if (C_BaseEntity* tram = m_VR->TramLeverFrame(true))
+                InvalidateBoneCache(tram);
+            m_VR->MountedGunFrame();
+        }
         if (stereo)
             view.origin = leftEye ? m_VR->GetViewOriginLeft(setup.origin)
                                   : m_VR->GetViewOriginRight(setup.origin);
@@ -14170,6 +15073,7 @@ void __fastcall Hooks::dRenderView(void* ecx, void* edx, CViewSetup& setup, int 
             ++s_enterLog;
         }
         m_VR->NoteEngineScopeFov(setup.fov);
+        m_VR->UpdateScopePip(setup.origin);
         CViewSetup leftEyeView = setup;
         CViewSetup rightEyeView = setup;
         NormalizeViewSetupForVREye(leftEyeView, m_VR, 1);
@@ -14258,6 +15162,45 @@ void __fastcall Hooks::dRenderView(void* ecx, void* edx, CViewSetup& setup, int 
         m_VR->m_StereoBodyOrigin = setup.origin;
         m_VR->m_HasStereoBodyOrigin = true;
         StereoCostBegin();
+        // Scope picture (ScopePip): third view, before the eyes, through the
+        // left eye's targets; the left eye's bind clears them again.
+        bool scopePip = mc && m_VR->ScopePipWanted();
+        if (scopePip)
+        {
+            CViewSetup scopeView = setup;
+            NormalizeViewSetupForVREye(scopeView, m_VR, 1);
+            scopeView.m_bOffCenter = false;
+            scopeView.m_flAspectRatio = static_cast<float>(eyeW) / static_cast<float>(eyeH);
+            scopeView.fov = bmvr::g_ScopePipFov;
+            scopeView.fovViewmodel = bmvr::g_ScopePipFov;
+            QAngle ang{};
+            scopePip = m_VR->ScopePipView(setup.origin, scopeView.origin, ang);
+            scopeView.angles = Vector(ang.x, ang.y, ang.z);
+            if (scopePip && (scopePip = m_VR->QueueScopePipBind()))
+            {
+                constexpr int kRenderViewDrawViewmodel = 0x1;
+                g_Cost.eye = 1;
+                m_VR->m_StereoEye = 1;
+                m_VR->m_ScopePipPass = true;
+                ++bmvr::g_StereoPairSeq;
+                m_VR->m_ScopePipLightView = &leftEyeView;
+                // Auto-exposure is measured on every view: keep this one out
+                // of it. With 0 the client's exposure update returns early
+                // and the current exposure stays (client 0x1F3B00).
+                int dynTonemap = 0;
+                const bool holdExposure = m_Game->GetConVarInt("mat_dynamic_tonemapping", dynTonemap) && dynTonemap != 0
+                    && m_Game->SetConVarInt("mat_dynamic_tonemapping", 0);
+                const long long t0 = QpcNow();
+                callOriginal(scopeView, nClearFlags, whatToDraw & ~(kRenderViewDrawHud | kRenderViewDrawViewmodel));
+                g_Cost.scopeTicks += QpcNow() - t0;
+                if (holdExposure)
+                    m_Game->SetConVarInt("mat_dynamic_tonemapping", dynTonemap);
+                m_VR->m_ScopePipLightView = nullptr;
+                m_VR->m_ScopePipPass = false;
+                m_VR->m_StereoEye = 0;
+                m_VR->QueueScopePipCopy();
+            }
+        }
         // RightEyeFirst (test aid, MulticoreMode only): same two passes, right
         // eye recorded first, to see whether culling follows the first view.
         const bool rightFirst = mc && bmvr::g_RightEyeFirst;
@@ -14286,7 +15229,8 @@ void __fastcall Hooks::dRenderView(void* ecx, void* edx, CViewSetup& setup, int 
         }
         else
         {
-        ++bmvr::g_StereoPairSeq;
+        if (!scopePip)
+            ++bmvr::g_StereoPairSeq;
         g_Cost.eye = 1;
         m_VR->m_StereoEye = 1;
         if (!mc)
@@ -14296,7 +15240,7 @@ void __fastcall Hooks::dRenderView(void* ecx, void* edx, CViewSetup& setup, int 
         }
         else
         {
-            m_VR->QueueMcEyeBind(1, false);
+            m_VR->QueueMcEyeBind(1, scopePip);   // flush: the scope view shared the same targets
         }
         {
             const int eyeDraw = whatToDraw & ~kRenderViewDrawHud;
@@ -15012,6 +15956,7 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
     } cmdYawNote{ cmd };
     if (m_VR && m_VR->m_IsVREnabled && cmd->command_number)
     {
+        m_VR->UpdateMirrorCamera();
         if (!m_VR->SyncTurnToRestoredYaw(cmd->viewangles.y))
             m_VR->FollowRideYaw(cmd->viewangles.y);
     }
@@ -15083,6 +16028,9 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
         void* serverPlayer = m_Game && m_Game->m_EngineClient
             ? m_Game->ServerEntityByIndex(m_Game->m_EngineClient->GetLocalPlayer()) : nullptr;
         m_VR->PhysicalValveServerTick(serverPlayer);
+        TramLever::HoldRider(m_Game, serverPlayer, (m_VR->HeldButtons() & IN_JUMP) != 0
+            || fabsf(m_VR->m_WalkForward.load(std::memory_order_acquire)) + fabsf(m_VR->m_WalkSide.load(std::memory_order_acquire)) > 0.05f);
+        TramLever::ServerTick(m_Game, serverPlayer, bmvr::g_PhysicalLevers && bmvr::g_PhysicalTramLever);
         m_VR->PhysicalCarryServerTick(serverPlayer);
         m_VR->PhysicalButtonStep();
         m_VR->PhysicalButtonServerTick(serverPlayer);
@@ -15167,7 +16115,8 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
         if (!(m_VR->IsGameplayEligible() && EngineInGame() && m_VR->m_HmdPoseValid))
             return;
         auto apply = [&](const QAngle& a) {
-            cmd->viewangles.Init(a.x, a.y, 0.f);
+            // Mirror camera: the body stands in the tram's fixed copy.
+            cmd->viewangles.Init(a.x, a.y - m_VR->m_MirrorCamYaw, 0.f);
             appliedAim = a;
             haveAppliedAim = true;
             m_VR->RememberFireAim(QAngle(a.x, a.y, 0.f));
@@ -15378,6 +16327,7 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
             QAngle::AngleVectors(QAngle(0.f, moveYaw, 0.f), &hmdF, &hmdR, &hmdU);
             QAngle::AngleVectors(QAngle(0.f, aim.y, 0.f), &cF, &cR, &cU);
             const Vector wish = hmdF * analogF + hmdR * analogS;
+            m_VR->NoteStickWish(wish);
             cmd->forwardmove += DotProduct2D(wish, cF);
             cmd->sidemove += DotProduct2D(wish, cR);
             // Roomscale (beta): walk the body after the real head (world
@@ -15460,6 +16410,7 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
             if (weap > 0)
             {
                 cmd->weaponselect = weap;
+                RequestWeapon(weap);
                 m_VR->CancelMeleeForWeaponSwitch();
                 Game::logMsg("Weapon cycle via CUserCmd weaponselect=%d dir=%d", weap, inv);
             }
@@ -15470,6 +16421,7 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
         if (menuWeap > 0)
         {
             cmd->weaponselect = menuWeap;
+            RequestWeapon(menuWeap);
             m_VR->CancelMeleeForWeaponSwitch();
             Game::logMsg("Weapon menu via CUserCmd weaponselect=%d", menuWeap);
         }
@@ -15489,7 +16441,7 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
             && !m_VR->MenuGameplayBlocked())
         {
             const Vector hmdVa = m_VR->GetViewAngle();
-            cmd->viewangles.Init(hmdVa.x, hmdVa.y, 0.f);
+            cmd->viewangles.Init(hmdVa.x, hmdVa.y - m_VR->m_MirrorCamYaw, 0.f);
         }
     }
 
@@ -16085,11 +17037,16 @@ void __fastcall Hooks::dDepthRange(void* ecx, void* edx, float zNear, float zFar
 // views push their own RT (AuxSceneRtBound) and keep it, and the intersection view's "below" clip is untouched.
 // Both threads see the same RT pushes in the same order (thread-local depth), so the queued and the hardware
 // context decide alike.
+// Only the eye's own view: Black Mesa's water reflection view asks for the same "above the water" clip while the
+// back buffer is still bound (it pushes _rt_WaterReflection only after its G-buffer passes), so the RT test let
+// it through and the reflection lost its clip: the under-water parts of walls and props, seen from the mirrored
+// camera below the surface, covered the reflection as dark see-through shapes ("ghost objects", bm_c2a5d valve
+// tunnel, 2026-12-20; props only with water detail "reflect all", walls at any detail).
 static int WaterLineClipMode(int mode)
 {
     constexpr int kRenderAboveHeight = 1, kDisable = 0;
     if (mode != kRenderAboveHeight || !bmvr::g_WaterLineClipFix || !Hooks::m_VR || !Hooks::m_VR->m_IsVREnabled
-        || !Hooks::m_VR->StereoWorldPassActive() || AuxSceneRtBound())
+        || !Hooks::m_VR->StereoWorldPassActive() || AuxSceneRtBound() || !g_LastViewIsPassEye)
         return mode;
     static int s_log;
     if (s_log < 4 || bmvr::g_PassTraceFrames > 0)
@@ -16138,10 +17095,15 @@ namespace
         for (int s = 0; s < 2; ++s)
         {
             QAngle ha;
-            have[s] = (sideMask & (1 << s)) && EngineOffHand::Read(s, s_rel[s], 100)
+            int anchor = EngineOffHand::kController;
+            have[s] = (sideMask & (1 << s)) && EngineOffHand::Read(s, s_rel[s], 100, &anchor)
                 && vr->HandWorldPoseForDraw(s == 1, hp[s], ha);
             if (have[s])
                 QAngle::AngleVectors(ha, &hf[s], &hr[s], &hu[s]);
+            // On a held handle (door, tram lever) the pose was taken against the handle, not the
+            // controller: empty hands were drawn turned off it (user 2026-12-22, tram lever).
+            if (have[s] && anchor == EngineOffHand::kDoorHandle)
+                HeldHandleFrame(vr, s, hp[s], hf[s], hr[s], hu[s]);
         }
         struct Cls
         {
@@ -16293,11 +17255,13 @@ namespace
         // point, the left hand had no wrist at all and Blue Shift's right
         // sleeve (its whole forearm skinned to one bone) was pulled into a
         // spike (user 2026-12-02).
-        const bool stumpHands = bmvr::g_GunHandStump && bmvr::ModArmRig();
+        const bool clippedArms = ArmsClipped(hdr);   // cut at load: not squashed
+        const bool stumpHands = clippedArms || (bmvr::g_GunHandStump && bmvr::ModArmRig());
         if (stumpHands)
         {
             const bool hevArms = !(bmvr::IsBlueShift() || bmvr::IsAzureSheep()) && vr->WearingHevSuit();
-            const float width = (std::max)(0.f, (std::min)(hevArms ? bmvr::g_GunHandStumpWidthHev : bmvr::g_GunHandStumpWidth, 1.f));
+            const float width = clippedArms ? 1.f
+                : (std::max)(0.f, (std::min)(hevArms ? bmvr::g_GunHandStumpWidthHev : bmvr::g_GunHandStumpWidth, 1.f));
             for (int s = 0; s < 2; ++s)
             {
                 const int wb = c.joint[s][0], fb = c.forearm[s];
@@ -16312,7 +17276,8 @@ namespace
                 if (len < 1e-3f)
                     continue;
                 const float sc = std::sqrt(B[wb][0][0] * B[wb][0][0] + B[wb][1][0] * B[wb][1][0] + B[wb][2][0] * B[wb][2][0]);
-                const float cuff = (std::min)((std::max)(bmvr::g_GunHandCuff, 0.05f) * (sc > 0.05f ? sc : 1.f), 0.5f * len);
+                const float cuff = clippedArms ? len
+                    : (std::min)((std::max)(bmvr::g_GunHandCuff, 0.05f) * (sc > 0.05f ? sc : 1.f), 0.5f * len);
                 const float sq = cuff / len;
                 const float a[3] = { d[0] / len, d[1] / len, d[2] / len };
                 const float end[3] = { o[0] + a[0] * cuff, o[1] + a[1] * cuff, o[2] + a[2] * cuff };
@@ -17498,8 +18463,7 @@ void __fastcall Hooks::dDrawModelExecute(void* ecx, void* edx, void* state, cons
                     PoseEdit::NoteViewmodel(modelName, checksum);
                     const uint32_t fam = m_VR->m_ControllerFamily;
                     PoseEdit::NoteControllers(fam, m_VR->m_OpenXrLastInputState.systemName,
-                        L4D2VR_ControllerFamilyPrefersAimPose(fam),
-                        fam == L4D2VR_OPENXR_CONTROLLER_FAMILY_KNUCKLES ? bmvr::g_VrHandsIndexRollDeg : 0.f);
+                        L4D2VR_ControllerFamilyPrefersAimPose(fam));
                 }
                 DumpClipHandPose(hdr, pCustomBoneToWorld, nBones);
                 StabilizeScrubbedBody(hdr, &g_ScaledViewmodelBones[slot][0][0][0], nBones,
@@ -17835,6 +18799,10 @@ void __fastcall Hooks::dDrawModelExecute(void* ecx, void* edx, void* state, cons
                         hp = Vector(mh.t[0], mh.t[1], mh.t[2]);
                         base = VectorNormalize(hf) > 1e-4f && VectorNormalize(hr) > 1e-4f && VectorNormalize(hu) > 1e-4f;
                     }
+                    else if (t_EngineOffAnchor == EngineOffHand::kDoorHandle)
+                    {
+                        base = HeldHandleFrame(m_VR, 0, hp, hf, hr, hu);
+                    }
                     else if (t_EngineOffAnchor == EngineOffHand::kController && OffhandPoseInGunFrame(m_VR, hp, ha))
                     {
                         QAngle::AngleVectors(ha, &hf, &hr, &hu);
@@ -17936,6 +18904,24 @@ void __fastcall Hooks::dDrawModelExecute(void* ecx, void* edx, void* state, cons
                     NoteDrawnCrowbarBar(m_VR, hdr, &g_ScaledViewmodelBones[slot][0][0][0], nBones, pivot);
                 if (gunRightHand || m_VR->m_VmClass.crowbar)
                     NoteDrawnPalm(m_VR, hdr, &g_ScaledViewmodelBones[slot][0][0][0], nBones, pivot);
+                if (bmvr::g_ScopePip >= 0.5f && modelName && std::strstr(modelName, "v_crossbow"))
+                {
+                    static thread_local unsigned char* s_scopeHdr = nullptr;
+                    static thread_local int s_scopeBone = -1;
+                    if (s_scopeHdr != hdr)
+                    {
+                        s_scopeHdr = hdr;
+                        s_scopeBone = FindStudioBoneIndex(hdr, "bone_scope");
+                    }
+                    if (s_scopeBone >= 0 && s_scopeBone < nBones)
+                    {
+                        const float* m = &g_ScaledViewmodelBones[slot][s_scopeBone][0][0];
+                        for (int k = 0; k < 12; ++k)
+                            MagReload::g_ScopeBone[k].store(m[k], std::memory_order_relaxed);
+                        const DWORD sms = GetTickCount();
+                        MagReload::g_ScopeBoneMs.store(sms ? sms : 1, std::memory_order_release);
+                    }
+                }
                 if (gunRightHand)
                 {
                     PublishGunWrists(hdr, &g_ScaledViewmodelBones[slot][0][0][0], nBones,
@@ -18298,10 +19284,10 @@ void __fastcall Hooks::dDrawScreenSpaceRectangleBody(void* ecx, void* edx, IMate
     const bool windowUv = LooksLikeWindowUv(srcX0, srcY0, srcX1, srcY1);
     const bool potSrc = SrcLooksLikePowerOfTwoFb(srcWidth, srcHeight, eyeW, eyeH);
     const bool waterWarp = matName && std::strstr(matName, "water_warp") != nullptr;
-    // No motion blur in VR. The beta re-enables mat_motion_blur_enabled after
-    // our cfg (2026-10-15) and ran a full-eye blur pass per eye. The pass
+    // Never motion blur in VR, whatever the video settings say: a game update resets them with
+    // blur on (2026-10-15, 2026-12-18 betas), and it ran a full-eye blur pass per eye. The pass
     // draws over the scene still in the target, so skipping it is safe.
-    if (bmvr::g_VrSkipMotionBlur && matName && std::strstr(matName, "motion_blur") != nullptr
+    if (matName && std::strstr(matName, "motion_blur") != nullptr
         && m_VR && m_VR->m_IsVREnabled && m_VR->IsGameplayEligible())
     {
         static int s_skipBlur;
@@ -18910,6 +19896,7 @@ void Hooks::EnsureServerFlashlightHook()
     HMODULE server = GetModuleHandleA("server.dll");
     if (!server)
         return;
+    bmvr::VerifyGameOffsets();   // server.dll's build, before the first patch
     auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kCBasePlayer_ImpulseCommands;
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(p, &mbi, sizeof(mbi)) || !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
@@ -18950,6 +19937,8 @@ void Hooks::EnsureServerFlashlightHook()
         || hkImpulseCommands.enableHook() != 0)
     {
         Game::logMsg("ImpulseCommands hook failed rva=0x%X", Offsets::kCBasePlayer_ImpulseCommands);
+        Game::noteMissingOffset("ImpulseCommands");
+        hkImpulseCommands.pTarget = p;
         return;
     }
     Game::logMsg("Hook enabled: ImpulseCommands rva=0x%X (passthrough; CreateMove impulse 100)",
@@ -19004,6 +19993,8 @@ void Hooks::EnsureClientFlashlightHook()
         || hkUpdateFlashlightState.enableHook() != 0)
     {
         Game::logMsg("UpdateFlashlightState hook failed rva=0x%X", Offsets::kUpdateFlashlightState);
+        Game::noteMissingOffset("UpdateFlashlightState");
+        hkUpdateFlashlightState.pTarget = p;
         return;
     }
     Game::logMsg("Hook enabled: UpdateFlashlightState rva=0x%X (HMD origin/forward for VR eyes)",
@@ -19101,7 +20092,10 @@ void Hooks::EnsureBmFlashlightHook()
         Game::logMsg("Hook enabled: BM flashlight update rva=0x%X (light from the right hand)",
             Offsets::kBmFlashlightUpdate);
     else
+    {
         Game::logMsg("BM flashlight update hook failed rva=0x%X", Offsets::kBmFlashlightUpdate);
+        Game::noteMissingOffset("BmFlashlightUpdate");
+    }
 }
 
 namespace
@@ -19256,7 +20250,35 @@ void __fastcall Hooks::dBmFlashlightUpdate(void* ecx, void* edx, Vector* pos, vo
                 && (muzzle - hand).LengthSqr() < 48.f * 48.f;
             if (fromMuzzle)
                 hand = muzzle;
-            if (VectorNormalize(f) > 0.001f && hand.LengthSqr() > 1.f)
+            const float flen = VectorNormalize(f);
+            // Blue Shift (and Azure Sheep, same bare hands): a light from the
+            // hand itself started at the controller, inside the palm, and the
+            // fingers and palm in front of it took the full beam (user
+            // 2026-12-21, left hand). Start it past the fingertips along the
+            // beam. Black Mesa's HEV hands are fine there: unchanged (user).
+            const bool bareHands = bmvr::IsBlueShift() || bmvr::IsAzureSheep();
+            const float aheadHu = (fromMuzzle || !bareHands) ? 0.f : bmvr::g_FlashlightHandAheadCm * 0.01f * m_VR->m_VRScale;
+            // A hand closer to a wall than that stops short of the wall (else
+            // the light would start behind it).
+            float aheadUsed = aheadHu;
+            if (flen > 0.001f && aheadHu > 0.f && m_Game && m_Game->m_EngineTrace)
+            {
+                CTraceFilterSkipTwoEntities filter(m_Game->GetLocalPlayerEntity(), m_Game->GetViewModelEntity(), 0);
+                Ray_t ray;
+                ray.Init(hand, hand + f * aheadHu);
+                CGameTrace tr{};
+                tr.fraction = 1.f;
+                m_Game->m_EngineTrace->TraceRay(ray, CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_WINDOW, &filter, &tr);
+                if (tr.startsolid)
+                    aheadUsed = 0.f;
+                else if (tr.fraction < 1.f)
+                    aheadUsed = std::max(0.f, tr.fraction * aheadHu - 1.f);
+            }
+            else
+                aheadUsed = 0.f;
+            if (aheadUsed > 0.f)
+                hand = hand + f * aheadUsed;
+            if (flen > 0.001f && hand.LengthSqr() > 1.f)
             {
                 p = hand;
                 vr = true;
@@ -19275,9 +20297,9 @@ void __fastcall Hooks::dBmFlashlightUpdate(void* ecx, void* edx, Vector* pos, vo
                     if (fwd && up)
                         QAngle::VectorAngles(*fwd, *up, gameAng);
                     const Vector va = m_VR->GetViewAngle();
-                    Game::logMsg("BM flashlight from %s %s (%.1f,%.1f,%.1f) light p/y %.1f/%.1f (before trim %.1f/%.1f, trim %+.0f/%+.0f)"
+                    Game::logMsg("BM flashlight from %s %s (%.1f,%.1f,%.1f) ahead %.1f u light p/y %.1f/%.1f (before trim %.1f/%.1f, trim %+.0f/%+.0f)"
                         " gun aim %.1f/%.1f game dir %.1f/%.1f head %.1f/%.1f twoHand=%d",
-                        leftHand ? "left" : "right", fromMuzzle ? "hand, muzzle" : "hand", hand.x, hand.y, hand.z, dir.x, dir.y, aimDir.x, aimDir.y,
+                        leftHand ? "left" : "right", fromMuzzle ? "hand, muzzle" : "hand", hand.x, hand.y, hand.z, aheadUsed, dir.x, dir.y, aimDir.x, aimDir.y,
                         bmvr::g_FlashlightPitchOffset, bmvr::g_FlashlightYawOffset, gunAim.x, gunAim.y,
                         gameAng.x, gameAng.y, va.x, va.y, m_VR->TwoHandGripActive() ? 1 : 0);
                     ++s_log;
@@ -19372,6 +20394,14 @@ namespace
         return i > 0;
     }
 
+    bool ExecutableBytesMatch(const unsigned char* p, const char* hex)
+    {
+        MEMORY_BASIC_INFORMATION mbi{};
+        return VirtualQuery(p, &mbi, sizeof(mbi))
+            && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+            && CodeBytesMatch(p, hex);
+    }
+
     // unique: nullptr unless the pattern occurs exactly once (ResolveCode's fallback after a game update).
     unsigned char* FindPatternInModule(HMODULE mod, const char* hex, bool unique = false)
     {
@@ -19417,12 +20447,34 @@ namespace
         if (!mod || !hex)
             return nullptr;
         auto* p = reinterpret_cast<unsigned char*>(mod) + rva;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi))
-            && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, hex))
-            return p;
-        return FindPatternInModule(mod, hex, true);
+        return ExecutableBytesMatch(p, hex) ? p : FindPatternInModule(mod, hex, true);
+    }
+
+    // The one way to hook a game function by its offsets.h address: only when its bytes match there, or
+    // (FindUnique) at the one place in the DLL where they occur. Every failure is logged, counted for the
+    // out-of-date toast, and final: pTarget is parked, so the caller does not try again every tick.
+    // True = the hook is on (also from an earlier call). `without`: what the player loses, for the log.
+    enum class IfMoved { Skip, FindUnique };
+    template <typename HookT, typename Detour>
+    bool InstallCheckedHook(HookT& hook, HMODULE mod, int rva, const char* bytes, Detour detour, const char* what,
+        IfMoved moved = IfMoved::Skip, const char* without = nullptr)
+    {
+        if (!mod || hook.pTarget)
+            return hook.isEnabled;
+        auto* known = reinterpret_cast<unsigned char*>(mod) + rva;
+        unsigned char* p = moved == IfMoved::FindUnique ? ResolveCode(mod, rva, bytes)
+            : ExecutableBytesMatch(known, bytes) ? known : nullptr;
+        const bool on = p && hook.createHook(p, detour) == 0 && hook.enableHook() == 0;
+        if (on)
+            Game::logMsg("Hook enabled: %s rva=0x%X", what, static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(mod)));
+        else
+        {
+            Game::logMsg("%s %s%s%s", what, p ? "hook failed" : "skipped: other bytes at its address", without ? ": " : "",
+                without ? without : "");
+            Game::noteMissingOffset(what);
+            hook.pTarget = known;
+        }
+        return on;
     }
 
     bool InServerDll(const void* p)
@@ -19554,19 +20606,43 @@ namespace
     // muzzle; anything bullet-solid in between keeps the game's origin, so the
     // shot hits that instead. (Server and client run on the game thread in
     // single player, so the client trace is safe here.)
-    bool MuzzleBehindGeometry(const Vector& eye, const Vector& muzzle)
+    // NPCs are not geometry (their models are CONTENTS_SOLID too): atNpc says
+    // whether one is in between.
+    class ShotGeometryFilter : public CTraceFilterSkipTwoEntities
+    {
+    public:
+        using CTraceFilterSkipTwoEntities::CTraceFilterSkipTwoEntities;
+        bool ShouldHitEntity(IHandleEntity* ent, int mask) override
+        {
+            return CTraceFilterSkipTwoEntities::ShouldHitEntity(ent, mask)
+                && (m_NpcsSolid || !(ent && Hooks::m_VR && Hooks::m_VR->IsNearbyNpc(ent)));
+        }
+        bool m_NpcsSolid = true;
+    };
+
+    bool MuzzleBehindGeometry(const Vector& eye, const Vector& muzzle, bool* atNpc = nullptr)
     {
         if (!Hooks::m_Game || !Hooks::m_Game->m_EngineTrace)
             return false;
         C_BaseEntity* local = Hooks::m_Game->GetLocalPlayerEntity();
         C_BaseEntity* vm = Hooks::m_Game->GetViewModelEntity();
-        CTraceFilterSkipTwoEntities filter(local, vm, 0);
+        ShotGeometryFilter filter(local, vm, 0);
         Ray_t ray;
         ray.Init(eye, muzzle);
         CGameTrace tr{};
         Hooks::m_Game->m_EngineTrace->TraceRay(ray, CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_WINDOW, &filter, &tr);
         if (!(tr.startsolid || tr.fraction < 1.f))
             return false;
+        filter.m_NpcsSolid = false;
+        tr = CGameTrace{};
+        tr.fraction = 1.f;
+        Hooks::m_Game->m_EngineTrace->TraceRay(ray, CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_WINDOW, &filter, &tr);
+        if (!(tr.startsolid || tr.fraction < 1.f))
+        {
+            if (atNpc)
+                *atNpc = true;
+            return false;
+        }
         static int s_log;
         if (s_log < 16)
         {
@@ -19660,8 +20736,21 @@ namespace
                 muzzle.x, muzzle.y, muzzle.z, out->x, out->y, out->z);
             ++s_log;
         }
-        if (!MuzzleBehindGeometry(*out, muzzle))
+        bool atNpc = false;
+        if (!MuzzleBehindGeometry(*out, muzzle, &atNpc))
+        {
+            if (atNpc)
+            {
+                Hooks::m_VR->ShootOriginBackToHand(muzzle);
+                static int s_npcLog;
+                if (s_npcLog < 16)
+                {
+                    Game::logMsg("Shot origin: muzzle in or past an NPC, fired from the gun hand");
+                    ++s_npcLog;
+                }
+            }
             *out = muzzle;
+        }
         return out;
     }
 }
@@ -19674,276 +20763,69 @@ void Hooks::EnsureWeaponShootOriginHooks()
     static bool s_done = false;
     if (s_done)
         return;
+    // server.dll loads at its own moment (LevelInit is not always hooked): pick its build and check
+    // its offsets before the hooks below patch it.
+    bmvr::VerifyGameOffsets();
     HMODULE client = GetModuleHandleA("client.dll");
-    if (client && !hkClientWeaponShootPosition.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kCBasePlayer_Weapon_ShootPosition;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC8B11FF7508FF9268020000"))
-        {
-            if (hkClientWeaponShootPosition.createHook(p, &dClientWeaponShootPosition) == 0
-                && hkClientWeaponShootPosition.enableHook() == 0)
-                Game::logMsg("Hook enabled: client Weapon_ShootPosition rva=0x%X", Offsets::kCBasePlayer_Weapon_ShootPosition);
-            else
-                Game::logMsg("client Weapon_ShootPosition hook failed");
-        }
-        else if (!hkClientWeaponShootPosition.pTarget)
-        {
-            Game::logMsg("client Weapon_ShootPosition skipped (bytes/rva 0x%X)", Offsets::kCBasePlayer_Weapon_ShootPosition);
-            Game::noteMissingOffset("client Weapon_ShootPosition");
-            hkClientWeaponShootPosition.pTarget = p;
-        }
-    }
-    if (client && !hkGetAttachmentVec.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kCBaseAnimating_GetAttachmentVec;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC56578B7D088BF183FF01"))
-        {
-            if (hkGetAttachmentVec.createHook(p, &dGetAttachmentVec) == 0
-                && hkGetAttachmentVec.enableHook() == 0)
-                Game::logMsg("Hook enabled: GetAttachment vec rva=0x%X", Offsets::kCBaseAnimating_GetAttachmentVec);
-            else
-                Game::logMsg("GetAttachment vec hook failed");
-        }
-        else
-        {
-            Game::logMsg("GetAttachment vec skipped (bytes/rva 0x%X)", Offsets::kCBaseAnimating_GetAttachmentVec);
-            Game::noteMissingOffset("GetAttachment vec");
-            hkGetAttachmentVec.pTarget = p;
-        }
-    }
-    if (client && !hkFormatViewModelAttachment.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kFormatViewModelAttachment;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC83EC188B0D????????56578B01FF5030"))
-        {
-            if (hkFormatViewModelAttachment.createHook(p, &dFormatViewModelAttachment) == 0
-                && hkFormatViewModelAttachment.enableHook() == 0)
-                Game::logMsg("Hook enabled: FormatViewModelAttachment rva=0x%X (VR: viewmodel attachments stay where the gun is drawn)", Offsets::kFormatViewModelAttachment);
-            else
-                Game::logMsg("FormatViewModelAttachment hook failed");
-        }
-        else
-        {
-            Game::logMsg("FormatViewModelAttachment skipped (bytes/rva 0x%X)", Offsets::kFormatViewModelAttachment);
-            Game::noteMissingOffset("FormatViewModelAttachment");
-            hkFormatViewModelAttachment.pTarget = p;
-        }
-    }
-    if (client && !hkGetAttachmentMatrix.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kCBaseAnimating_GetAttachmentMatrix;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC568B7508578BF983FE01"))
-        {
-            if (hkGetAttachmentMatrix.createHook(p, &dGetAttachmentMatrix) == 0
-                && hkGetAttachmentMatrix.enableHook() == 0)
-                Game::logMsg("Hook enabled: GetAttachment matrix rva=0x%X", Offsets::kCBaseAnimating_GetAttachmentMatrix);
-            else
-                Game::logMsg("GetAttachment matrix hook failed");
-        }
-        else
-        {
-            Game::logMsg("GetAttachment matrix skipped (bytes/rva 0x%X)", Offsets::kCBaseAnimating_GetAttachmentMatrix);
-            Game::noteMissingOffset("GetAttachment matrix");
-            hkGetAttachmentMatrix.pTarget = p;
-        }
-    }
+    InstallCheckedHook(hkClientWeaponShootPosition, client, Offsets::kCBasePlayer_Weapon_ShootPosition,
+        "558BEC8B11FF7508FF9268020000",
+        &dClientWeaponShootPosition, "client Weapon_ShootPosition");
+    InstallCheckedHook(hkGetAttachmentVec, client, Offsets::kCBaseAnimating_GetAttachmentVec,
+        "558BEC56578B7D088BF183FF01",
+        &dGetAttachmentVec, "GetAttachment vec");
+    InstallCheckedHook(hkFormatViewModelAttachment, client, Offsets::kFormatViewModelAttachment,
+        "558BEC83EC188B0D????????56578B01FF5030",
+        &dFormatViewModelAttachment, "FormatViewModelAttachment");
+    InstallCheckedHook(hkGetAttachmentMatrix, client, Offsets::kCBaseAnimating_GetAttachmentMatrix,
+        "558BEC568B7508578BF983FE01",
+        &dGetAttachmentMatrix, "GetAttachment matrix");
 
     HMODULE server = GetModuleHandleA("server.dll");
-    if (server && !hkServerWeaponShootPosition.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kCBasePlayer_Weapon_ShootPosition_Server;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC8B11FF7508FF9230020000"))
-        {
-            if (hkServerWeaponShootPosition.createHook(p, &dServerWeaponShootPosition) == 0
-                && hkServerWeaponShootPosition.enableHook() == 0)
-                Game::logMsg("Hook enabled: server Weapon_ShootPosition rva=0x%X", Offsets::kCBasePlayer_Weapon_ShootPosition_Server);
-            else
-                Game::logMsg("server Weapon_ShootPosition hook failed");
-        }
-        else
-        {
-            Game::logMsg("server Weapon_ShootPosition skipped (bytes/rva 0x%X)", Offsets::kCBasePlayer_Weapon_ShootPosition_Server);
-            Game::noteMissingOffset("server Weapon_ShootPosition");
-            hkServerWeaponShootPosition.pTarget = p;
-        }
-    }
-    if (server && !hkServerGrabHoldOrigin.pTarget)
-    {
-        // CGrabController::UpdateObject calls player vtable +0x474, not +0x23C.
-        auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kCBasePlayer_GrabHoldOrigin_Server;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC83EC24578BF98D4DE86A00516A008B078BCFFF904C020000"))
-        {
-            if (hkServerGrabHoldOrigin.createHook(p, &dServerGrabHoldOrigin) == 0
-                && hkServerGrabHoldOrigin.enableHook() == 0)
-                Game::logMsg("Hook enabled: server grab hold origin rva=0x%X", Offsets::kCBasePlayer_GrabHoldOrigin_Server);
-            else
-                Game::logMsg("server grab hold origin hook failed");
-        }
-        else
-        {
-            Game::logMsg("server grab hold origin skipped (bytes/rva 0x%X)", Offsets::kCBasePlayer_GrabHoldOrigin_Server);
-            Game::noteMissingOffset("server grab hold origin");
-            hkServerGrabHoldOrigin.pTarget = p;
-        }
-    }
-    if (server && !hkServerBmShootSource.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kBlackMesaPlayer_ShootSource_Server;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BECFF7508E8????????8B45085DC20400"))
-        {
-            if (hkServerBmShootSource.createHook(p, &dServerBmShootSource) == 0
-                && hkServerBmShootSource.enableHook() == 0)
-                Game::logMsg("Hook enabled: server BM player +0x474 shot origin rva=0x%X", Offsets::kBlackMesaPlayer_ShootSource_Server);
-            else
-                Game::logMsg("server BM player +0x474 shot origin hook failed");
-        }
-        else
-        {
-            Game::logMsg("server BM player +0x474 shot origin skipped (bytes/rva 0x%X)", Offsets::kBlackMesaPlayer_ShootSource_Server);
-            Game::noteMissingOffset("server BM player +0x474 shot origin");
-            hkServerBmShootSource.pTarget = p;
-        }
-    }
-    if (server && !hkGrabSetTarget.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kCGrabController_SetTargetPosition;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC8B45088BD1D900D95A04"))
-        {
-            if (hkGrabSetTarget.createHook(p, &dGrabSetTarget) == 0
-                && hkGrabSetTarget.enableHook() == 0)
-                Game::logMsg("Hook enabled: server grab SetTargetPosition rva=0x%X", Offsets::kCGrabController_SetTargetPosition);
-            else
-                Game::logMsg("server grab SetTargetPosition hook failed");
-        }
-        else
-        {
-            Game::logMsg("server grab SetTargetPosition skipped (bytes/rva 0x%X)", Offsets::kCGrabController_SetTargetPosition);
-            Game::noteMissingOffset("server grab SetTargetPosition");
-            hkGrabSetTarget.pTarget = p;
-        }
-    }
-    if (server && !hkPlayerUse.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kCBasePlayer_PlayerUse_Server;
-        MEMORY_BASIC_INFORMATION mbi{};
-        // aligned-frame prologue, sub esp 0xC8, cookie, mov edi,ecx; mov eax,[edi+0xAD8]
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECC8000000A1????????33C58945FC56578BF98B87D80A0000"))
-        {
-            if (hkPlayerUse.createHook(p, &dPlayerUse) == 0 && hkPlayerUse.enableHook() == 0)
-                Game::logMsg("Hook enabled: server PlayerUse rva=0x%X", Offsets::kCBasePlayer_PlayerUse_Server);
-            else
-                Game::logMsg("server PlayerUse hook failed");
-        }
-        else
-        {
-            Game::logMsg("server PlayerUse skipped (bytes/rva 0x%X)", Offsets::kCBasePlayer_PlayerUse_Server);
-            Game::noteMissingOffset("server PlayerUse");
-        }
-        hkPlayerUse.pTarget = p;
-    }
+    InstallCheckedHook(hkServerWeaponShootPosition, server, Offsets::kCBasePlayer_Weapon_ShootPosition_Server,
+        "558BEC8B11FF7508FF9230020000",
+        &dServerWeaponShootPosition, "server Weapon_ShootPosition");
+    // CGrabController::UpdateObject calls player vtable +0x474, not +0x23C.
+    InstallCheckedHook(hkServerGrabHoldOrigin, server, Offsets::kCBasePlayer_GrabHoldOrigin_Server,
+        "558BEC83EC24578BF98D4DE86A00516A008B078BCFFF904C020000",
+        &dServerGrabHoldOrigin, "server grab hold origin");
+    InstallCheckedHook(hkServerBmShootSource, server, Offsets::kBlackMesaPlayer_ShootSource_Server,
+        "558BECFF7508E8????????8B45085DC20400",
+        &dServerBmShootSource, "server BM player +0x474 shot origin");
+    InstallCheckedHook(hkGrabSetTarget, server, Offsets::kCGrabController_SetTargetPosition,
+        "558BEC8B45088BD1D900D95A04",
+        &dGrabSetTarget, "server grab SetTargetPosition");
+    // aligned-frame prologue, sub esp 0xC8, cookie, mov edi,ecx; mov eax,[edi+0xAD8]
+    InstallCheckedHook(hkPlayerUse, server, Offsets::kCBasePlayer_PlayerUse_Server,
+        "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECC8000000A1????????33C58945FC56578BF98B87D80A0000",
+        &dPlayerUse, "server PlayerUse");
     // The override the game actually runs (offsets.h kCBlackMesaPlayer_PlayerUse_Server).
-    if (server && !hkBmPlayerUse.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kCBlackMesaPlayer_PlayerUse_Server;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC83EC185356578BF98B87D80A00000B87DC0A00000B87E00A0000A820"))
-        {
-            if (hkBmPlayerUse.createHook(p, &dBmPlayerUse) == 0 && hkBmPlayerUse.enableHook() == 0)
-                Game::logMsg("Hook enabled: server BM PlayerUse rva=0x%X", Offsets::kCBlackMesaPlayer_PlayerUse_Server);
-            else
-                Game::logMsg("server BM PlayerUse hook failed");
-        }
-        else
-        {
-            Game::logMsg("server BM PlayerUse skipped (bytes/rva 0x%X): pointed carry and free-hand Use off",
-                Offsets::kCBlackMesaPlayer_PlayerUse_Server);
-            Game::noteMissingOffset("server BM PlayerUse");
-        }
-        hkBmPlayerUse.pTarget = p;
-    }
+    InstallCheckedHook(hkBmPlayerUse, server, Offsets::kCBlackMesaPlayer_PlayerUse_Server,
+        "558BEC83EC185356578BF98B87D80A00000B87DC0A00000B87E00A0000A820",
+        &dBmPlayerUse, "server BM PlayerUse", IfMoved::Skip,
+        "pointed carry and free-hand Use off");
     // Physical valves / levers without the Use button (ValveUseButton off):
     // their ObjectCaps lose the Use bits (VR::ValveObjectCaps).
     if (server && !hkButtonObjectCaps.pTarget)
     {
-        struct CapsHook { Hook<tObjectCaps>* hook; int rva; const char* bytes; const char* name; tObjectCaps fn; };
+        struct CapsHook { Hook<tObjectCaps>* hook; int rva; const char* bytes; const char* name; void* fn; };
         const CapsHook capsHooks[] = {
             { &hkButtonObjectCaps, Offsets::kCBaseButton_ObjectCaps_Server, "538B9900010000C1EB0AE8", "CBaseButton::ObjectCaps",
-              reinterpret_cast<tObjectCaps>(&dButtonObjectCaps) },
+              reinterpret_cast<void*>(&dButtonObjectCaps) },
             { &hkMomentaryObjectCaps, Offsets::kCMomentaryRotButton_ObjectCaps_Server, "53568BF18B9E00010000C1EB0AE8",
-              "CMomentaryRotButton::ObjectCaps", reinterpret_cast<tObjectCaps>(&dMomentaryObjectCaps) },
+              "CMomentaryRotButton::ObjectCaps", reinterpret_cast<void*>(&dMomentaryObjectCaps) },
+            { &hkPropDoorObjectCaps, Offsets::kCBasePropDoor_ObjectCaps_Server, "538B9900010000C1EB0FE8",
+              "CBasePropDoor::ObjectCaps", reinterpret_cast<void*>(&dPropDoorObjectCaps) },
         };
         for (const CapsHook& h : capsHooks)
-        {
-            auto* p = reinterpret_cast<unsigned char*>(server) + h.rva;
-            if (CodeBytesMatch(p, h.bytes) && h.hook->createHook(p, reinterpret_cast<void*>(h.fn)) == 0 && h.hook->enableHook() == 0)
-                Game::logMsg("Hook enabled: server %s rva=0x%X", h.name, h.rva);
-            else
-            {
-                Game::logMsg("server %s hook skipped (bytes/rva 0x%X): valves and levers keep the Use button", h.name, h.rva);
-                Game::noteMissingOffset(h.name);
-            }
-            h.hook->pTarget = p;
-        }
+            InstallCheckedHook(*h.hook, server, h.rva, h.bytes, h.fn, h.name, IfMoved::Skip, "these keep the Use button");
     }
-    if (server && !hkGetShootAngles.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(server) + Offsets::kBlackMesaPlayer_GetShootAngles_Server;
-        MEMORY_BASIC_INFORMATION mbi{};
-        // prologue, mov esi/ecx, call vtable+0x234 (EyeAngles), fetch the out arg
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC568BF18B06FF90340200008B5508"))
-        {
-            if (hkGetShootAngles.createHook(p, &dGetShootAngles) == 0
-                && hkGetShootAngles.enableHook() == 0)
-                Game::logMsg("Hook enabled: server GetShootAngles rva=0x%X", Offsets::kBlackMesaPlayer_GetShootAngles_Server);
-            else
-                Game::logMsg("server GetShootAngles hook failed");
-        }
-        else
-        {
-            Game::logMsg("server GetShootAngles skipped (bytes/rva 0x%X)", Offsets::kBlackMesaPlayer_GetShootAngles_Server);
-            Game::noteMissingOffset("server GetShootAngles");
-            hkGetShootAngles.pTarget = p;
-        }
-    }
+    // prologue, mov esi/ecx, call vtable+0x234 (EyeAngles), fetch the out arg
+    InstallCheckedHook(hkGetShootAngles, server, Offsets::kBlackMesaPlayer_GetShootAngles_Server,
+        "558BEC568BF18B06FF90340200008B5508",
+        &dGetShootAngles, "server GetShootAngles");
     auto hookServerFn = [&](auto& hook, int rva, const char* bytes, auto detour, const char* what)
     {
-        if (!server || hook.pTarget)
-            return;
-        auto* p = reinterpret_cast<unsigned char*>(server) + rva;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, bytes))
-        {
-            if (hook.createHook(p, detour) == 0 && hook.enableHook() == 0)
-                Game::logMsg("Hook enabled: %s rva=0x%X", what, rva);
-            else
-                Game::logMsg("%s hook failed", what);
-        }
-        else
-        {
-            Game::logMsg("%s skipped (bytes/rva 0x%X)", what, rva);
-            Game::noteMissingOffset(what);
-            hook.pTarget = p;
-        }
+        InstallCheckedHook(hook, server, rva, bytes, detour, what);
     };
     hookServerFn(hkGrenadeCreate, Offsets::kGrenadeCreate_Server, "558BEC8B450883EC3083F815",
         &dGrenadeCreate, "server grenade create");
@@ -19975,13 +20857,26 @@ void Hooks::EnsureWeaponShootOriginHooks()
     }
     hookServerFn(hkSnarkThrow, Offsets::kSnarkThrow_Server, "558BEC83EC3C53578B7D088BD9",
         &dSnarkThrow, "server snark throw");
+    BodyRadius::Install(server);
     hookServerFn(hkSnarkPlace, Offsets::kSnarkPlace_Server, "558BEC83EC18538B5D1485DB",
         &dSnarkPlace, "server snark placement");
     hookServerFn(hkShouldSwitchWeapon, Offsets::kSpRules_FShouldSwitchWeapon_Server, "558BEC56578B7D0C8BCF8B078B8018040000",
         &dShouldSwitchWeapon, "server pickup auto-switch (FShouldSwitchWeapon)");
+    hookServerFn(hkWeaponCanSwitchTo, Offsets::kCBlackMesaPlayer_Weapon_CanSwitchTo_Server, "558BEC568BF18B06FF900405000085C07410",
+        &dWeaponCanSwitchTo, "server empty gun draw (Weapon_CanSwitchTo)");
     // push ebp; mov ebp, esp; push esi; push [ebp+8]; mov esi, ecx; mov ecx, [g_pGameRules]
     hookServerFn(hkSwitchToNextBestWeapon, Offsets::kCBasePlayer_SwitchToNextBestWeapon_Server, "558BEC56FF75088BF18B0D",
         &dSwitchToNextBestWeapon, "server empty auto-switch (SwitchToNextBestWeapon)");
+    // The BM weapons' WeaponSound thunk (offsets.h kBmWeaponSound_*), client and server: the
+    // crossbow's reload sound goes while the hands reload it. Checked at the RVA only: the
+    // thunk's shape is common (its unique window is the boot check's).
+    constexpr const char* kWeaponSoundBytes = "558BECFF7510D9450C51D91C24FF7508E8????????5DC20C00";
+    hookServerFn(hkBmWeaponSoundServer, Offsets::kBmWeaponSound_Server, kWeaponSoundBytes,
+        &dBmWeaponSoundServer, "server weapon sound (crossbow reload sound)");
+    InstallCheckedHook(hkBmWeaponSoundClient, client, Offsets::kBmWeaponSound_Client,
+        kWeaponSoundBytes,
+        &dBmWeaponSoundClient, "client weapon sound", IfMoved::Skip,
+        "the crossbow's game reload keeps its sound");
     if (server && !s_AutoSwitchSitesTried)
     {
         s_AutoSwitchSitesTried = true;
@@ -19994,6 +20889,13 @@ void Hooks::EnsureWeaponShootOriginHooks()
             // call eax (slot 0x558); test al, al; je +0D (74 / jmp = EB); ...; call [eax+0x470] (Weapon_Switch)
             { Offsets::kBmWeaponEquipSwitchJeInsn_Server, "FFD084C0??0D8B078BCF6A0056FF9070040000", 4,
               "server pickup auto-switch (weapon Equip)", &s_AutoSwitchEquipInsn },
+            // mov ecx, edi; mov eax, [edi]; call [+0x418] (HasAnyAmmo); test al, al; jne +14 (75 / jmp = EB);
+            // ...; push [edi+0x4D8]; call [eax+0x44C] (GetAmmoCount)
+            { Offsets::kCanSwitchToAmmoJneInsn_Server, "8BCF8B078B8018040000FFD084C0??148B068BCEFFB7D8040000FF904C040000", 14,
+              "server empty gun draw (switch)", &s_CanSwitchAmmoInsn },
+            // call [+0x418] (HasAnyAmmo); test al, al; jne +17 (75 / jmp = EB); ...; call [+0x554] (AllowsAutoSwitchFrom)
+            { Offsets::kDefaultDeployAmmoJneInsn_Server, "8B068B8018040000FFD084C0??178B068BCE8B8054050000", 12,
+              "server empty gun draw (deploy)", &s_DeployAmmoInsn },
             // cmp dword [edi+0x4E0], 0; jne +18; push 0 (6A 00 / jmp +0E = EB 0E); push 0; push "!HEV_AMO0";
             // mov ecx, ebx; call SetSuitUpdate; push edi; mov ecx, ebx; call SwitchToNextBestWeapon
             { Offsets::kShotgunEmptyHevPushInsn_Server, "83BFE0040000007518????6A0068????????8BCBE8????????578BCBE8", 9,
@@ -20002,9 +20904,7 @@ void Hooks::EnsureWeaponShootOriginHooks()
         for (const Site& st : sites)
         {
             auto* p = reinterpret_cast<unsigned char*>(server) + st.rva;
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(p - st.at, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-                && CodeBytesMatch(p - st.at, st.ctx))
+            if (ExecutableBytesMatch(p - st.at, st.ctx))
             {
                 *st.slot = p;
                 Game::logMsg("%s patch site ok rva=0x%X", st.what, st.rva);
@@ -20017,41 +20917,20 @@ void Hooks::EnsureWeaponShootOriginHooks()
         }
         ApplyAutoSwitchPatches();
     }
-    if (client && !hkClientGetShootAngles.pTarget)
-    {
-        // C_BlackMesaPlayer::GetShootAngles (vtable slot 0x9D): EyeAngles (client vtable +0x26C, not the
-        // server's +0x234) plus punch. C_BasePlayer has an identical copy (0x6C660), so no pattern fallback.
-        constexpr const char* kShootAngBytes = "558BEC568BF18B06FF906C0200008B5508";
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kC_BlackMesaPlayer_GetShootAngles;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(p, &mbi, sizeof(mbi))
-            || !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            || !CodeBytesMatch(p, kShootAngBytes))
-            p = nullptr;
-        if (p)
-        {
-            if (hkClientGetShootAngles.createHook(p, &dClientGetShootAngles) == 0
-                && hkClientGetShootAngles.enableHook() == 0)
-                Game::logMsg("Hook enabled: client GetShootAngles rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("client GetShootAngles hook failed");
-        }
-        else
-        {
-            Game::logMsg("client GetShootAngles skipped (bytes/rva 0x%X)", Offsets::kC_BlackMesaPlayer_GetShootAngles);
-            Game::noteMissingOffset("client GetShootAngles");
-            hkClientGetShootAngles.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCBasePlayer_Weapon_ShootPosition;
-        }
-    }
+    // C_BlackMesaPlayer::GetShootAngles (vtable slot 0x9D): EyeAngles (client vtable +0x26C, not the
+    // server's +0x234) plus punch. C_BasePlayer has an identical copy (0x6C660), so no pattern fallback.
+    InstallCheckedHook(hkClientGetShootAngles, client, Offsets::kC_BlackMesaPlayer_GetShootAngles,
+        "558BEC568BF18B06FF906C0200008B5508",
+        &dClientGetShootAngles, "client GetShootAngles");
+    bmvr::VerifyGameOffsets();   // server.dll came in after the check above
     const bool vfxDone = EnsureWeaponVfxHooks();
     s_done = vfxDone
         && hkClientWeaponShootPosition.pTarget && hkGetAttachmentVec.pTarget
         && hkGetAttachmentMatrix.pTarget && hkServerWeaponShootPosition.pTarget
         && hkServerGrabHoldOrigin.pTarget && hkGrabSetTarget.pTarget && hkPlayerUse.pTarget
         && hkGetShootAngles.pTarget && hkClientGetShootAngles.pTarget
-        && hkGrenadeCreate.pTarget && hkGrenadeThrowPosition.pTarget;
+        && hkGrenadeCreate.pTarget && hkGrenadeThrowPosition.pTarget
+        && hkBmWeaponSoundClient.pTarget && hkBmWeaponSoundServer.pTarget;
 }
 
 void __fastcall Hooks::dGetShootAngles(void* ecx, void* edx, QAngle* out)
@@ -20179,6 +21058,13 @@ int __fastcall Hooks::dMomentaryObjectCaps(void* ecx, void* edx)
     return VR::ValveObjectCaps(ecx, caps);
 }
 
+int __fastcall Hooks::dPropDoorObjectCaps(void* ecx, void* edx)
+{
+    (void)edx;
+    const int caps = hkPropDoorObjectCaps.fOriginal ? hkPropDoorObjectCaps.fOriginal(ecx) : 0;
+    return VR::DoorObjectCaps(ecx, caps);
+}
+
 // Base CBasePlayer::PlayerUse (what CarryServerUseDrop calls directly) and
 // the CBlackMesaPlayer override the game runs (offsets.h): the same wrapper.
 void __fastcall Hooks::dPlayerUse(void* ecx, void* edx)
@@ -20217,7 +21103,8 @@ void Hooks::PlayerUseAround(void* ecx, tPlayerUse original)
     // without the press, then the press's Use (toggle, as PlayerUse sends it
     // for an impulse-use entity) on that prop.
     int pressedOff = -1, pressed = 0;
-    void* carryProp = (m_VR && m_Game && ecx) ? m_VR->PointedCarryBegin(ecx, pressedOff, pressed) : nullptr;
+    const bool slotsOk = BMVR_OFFSET_OK(kServerEntity_AcceptInputVtOff) && BMVR_OFFSET_OK(kServerEntity_ObjectCapsVtOff);
+    void* carryProp = (slotsOk && m_VR && m_Game && ecx) ? m_VR->PointedCarryBegin(ecx, pressedOff, pressed) : nullptr;
     if (original)
         original(ecx);
     if (carryProp)
@@ -20231,7 +21118,7 @@ void Hooks::PlayerUseAround(void* ecx, tPlayerUse original)
         __except (EXCEPTION_EXECUTE_HANDLER) { used = false; }
         m_VR->PointedCarryEnd(ecx, pressedOff, pressed, carryProp, used);
     }
-    if (!m_VR || !m_Game || !ecx)
+    if (!slotsOk || !m_VR || !m_Game || !ecx)
     {
         --s_depth;
         return;
@@ -20424,387 +21311,81 @@ bool Hooks::EnsureWeaponVfxHooks()
     if (!client)
         return false;
 
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!hkTauBeamView.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kCTauBeam_ViewMuzzle;
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC83EC60807D14008B550856578B"))
-        {
-            if (hkTauBeamView.createHook(p, &dTauBeamView) == 0 && hkTauBeamView.enableHook() == 0)
-                Game::logMsg("Hook enabled: TAU Fire02 beam rva=0x%X", Offsets::kCTauBeam_ViewMuzzle);
-            else
-                Game::logMsg("TAU Fire02 beam hook failed");
-        }
-        else
-        {
-            Game::logMsg("TAU Fire02 beam skipped (bytes/rva 0x%X)", Offsets::kCTauBeam_ViewMuzzle);
-            Game::noteMissingOffset("TAU Fire02 beam");
-            hkTauBeamView.pTarget = p;
-        }
-    }
-    if (!hkTauBeamWorld.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kCTauBeam_WorldBeam;
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC83EC788B45080F57C956578B7D"))
-        {
-            if (hkTauBeamWorld.createHook(p, &dTauBeamWorld) == 0 && hkTauBeamWorld.enableHook() == 0)
-                Game::logMsg("Hook enabled: TAU impact glow rva=0x%X", Offsets::kCTauBeam_WorldBeam);
-            else
-                Game::logMsg("TAU impact glow hook failed");
-        }
-        else
-        {
-            Game::logMsg("TAU impact glow skipped (bytes/rva 0x%X)", Offsets::kCTauBeam_WorldBeam);
-            Game::noteMissingOffset("TAU impact glow");
-            hkTauBeamWorld.pTarget = p;
-        }
-    }
-    if (!hkTauBeamFireTrace.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kCTauBeam_FireTrace;
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECEC000000"))
-        {
-            if (hkTauBeamFireTrace.createHook(p, &dTauBeamFireTrace) == 0 && hkTauBeamFireTrace.enableHook() == 0)
-                Game::logMsg("Hook enabled: TAU fire trace rva=0x%X", Offsets::kCTauBeam_FireTrace);
-            else
-                Game::logMsg("TAU fire trace hook failed");
-        }
-        else
-        {
-            Game::logMsg("TAU fire trace skipped (bytes/rva 0x%X)", Offsets::kCTauBeam_FireTrace);
-            Game::noteMissingOffset("TAU fire trace");
-            hkTauBeamFireTrace.pTarget = p;
-        }
-    }
+    InstallCheckedHook(hkTauBeamView, client, Offsets::kCTauBeam_ViewMuzzle,
+        "558BEC83EC60807D14008B550856578B",
+        &dTauBeamView, "TAU Fire02 beam");
+    InstallCheckedHook(hkTauBeamWorld, client, Offsets::kCTauBeam_WorldBeam,
+        "558BEC83EC788B45080F57C956578B7D",
+        &dTauBeamWorld, "TAU impact glow");
+    InstallCheckedHook(hkTauBeamFireTrace, client, Offsets::kCTauBeam_FireTrace,
+        "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECEC000000",
+        &dTauBeamFireTrace, "TAU fire trace");
     if (!hkBmBulletFireClient.pTarget)
     {
         // Predicted copy of the bullet routine (impact effects); same checks as the server one:
         // +0x10D = 0x2282BD `add eax, 768h`, +0x42C = 0x2285DC cone multiplies.
         auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kBmBulletFire_Client;
         auto* look = reinterpret_cast<unsigned char*>(client) + Offsets::kWeaponDataLookup_Client;
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECE8000000568BF18B")
-            && CodeBytesMatch(p + 0x10D, "0568070000") && CodeBytesMatch(p + 0x42C, "F30F594028F30F597024")
+        if (CodeBytesMatch(p + 0x10D, "0568070000") && CodeBytesMatch(p + 0x42C, "F30F594028F30F597024")
             && CodeBytesMatch(look, "558BEC803D????????005675??C605????????0133F65756"))
         {
             g_WeaponDataLookupClient = look;
-            if (hkBmBulletFireClient.createHook(p, &dBmBulletFireClient) == 0 && hkBmBulletFireClient.enableHook() == 0)
-                Game::logMsg("Hook enabled: client bullet spread rva=0x%X", Offsets::kBmBulletFire_Client);
-            else
-                Game::logMsg("client bullet spread hook failed");
+            InstallCheckedHook(hkBmBulletFireClient, client, Offsets::kBmBulletFire_Client,
+                "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECE8000000568BF18B",
+                &dBmBulletFireClient, "client bullet spread");
         }
         else
         {
-            Game::logMsg("client bullet spread skipped (bytes/rva 0x%X)", Offsets::kBmBulletFire_Client);
+            Game::logMsg("client bullet spread skipped (layout bytes, rva 0x%X)", Offsets::kBmBulletFire_Client);
             Game::noteMissingOffset("client bullet spread");
             hkBmBulletFireClient.pTarget = p;
         }
     }
-    if (!hkGluonImpactTrace.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kCWeaponGluon_ImpactTrace;
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECD8000000"))
-        {
-            if (hkGluonImpactTrace.createHook(p, &dGluonImpactTrace) == 0 && hkGluonImpactTrace.enableHook() == 0)
-                Game::logMsg("Hook enabled: gluon impact trace rva=0x%X", Offsets::kCWeaponGluon_ImpactTrace);
-            else
-                Game::logMsg("gluon impact trace hook failed");
-        }
-        else
-        {
-            Game::logMsg("gluon impact trace skipped (bytes/rva 0x%X)", Offsets::kCWeaponGluon_ImpactTrace);
-            Game::noteMissingOffset("gluon impact trace");
-            hkGluonImpactTrace.pTarget = p;
-        }
-    }
-    if (!hkGluonBeamUpdate.pTarget)
-    {
-        constexpr const char* kBytes =
-            "558BEC81ECD0000000A1????????33C58945FC56578BF9";
-        auto* p = ResolveCode(client, Offsets::kCWeaponGluon_BeamUpdate, kBytes);
-        if (p)
-        {
-            if (hkGluonBeamUpdate.createHook(p, &dGluonBeamUpdate) == 0
-                && hkGluonBeamUpdate.enableHook() == 0)
-                Game::logMsg("Hook enabled: gluon beam update rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("gluon beam update hook failed");
-        }
-        else
-        {
-            Game::logMsg("gluon beam update skipped (bytes/rva 0x%X)", Offsets::kCWeaponGluon_BeamUpdate);
-            Game::noteMissingOffset("gluon beam update");
-            hkGluonBeamUpdate.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCWeaponGluon_BeamUpdate;
-        }
-    }
-    if (!hkGluonBeamFxSet.pTarget)
-    {
-        constexpr const char* kBytes = "558BEC8B450C568BF1C6460C01";
-        auto* p = ResolveCode(client, Offsets::kCGluonBeamFx_SetBeam, kBytes);
-        if (p)
-        {
-            if (hkGluonBeamFxSet.createHook(p, &dGluonBeamFxSet) == 0
-                && hkGluonBeamFxSet.enableHook() == 0)
-                Game::logMsg("Hook enabled: gluon beam set rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("gluon beam set hook failed");
-        }
-        else
-        {
-            Game::logMsg("gluon beam set skipped (bytes/rva 0x%X)", Offsets::kCGluonBeamFx_SetBeam);
-            Game::noteMissingOffset("gluon beam set");
-            hkGluonBeamFxSet.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCGluonBeamFx_SetBeam;
-        }
-    }
-    if (!hkGluonBeamFxDraw.pTarget)
-    {
-        constexpr const char* kBytes =
-            "538BDC83EC0883E4F083C404558B6B04896C24048BEC81EC68050000";
-        auto* p = ResolveCode(client, Offsets::kCGluonBeamFx_Draw, kBytes);
-        if (p)
-        {
-            if (hkGluonBeamFxDraw.createHook(p, &dGluonBeamFxDraw) == 0
-                && hkGluonBeamFxDraw.enableHook() == 0)
-                Game::logMsg("Hook enabled: gluon beam draw rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("gluon beam draw hook failed");
-        }
-        else
-        {
-            Game::logMsg("gluon beam draw skipped (bytes/rva 0x%X)", Offsets::kCGluonBeamFx_Draw);
-            Game::noteMissingOffset("gluon beam draw");
-            hkGluonBeamFxDraw.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCGluonBeamFx_Draw;
-        }
-    }
-    if (!hkParticleSetControlPoint.pTarget)
-    {
-        constexpr const char* kBytes = "558BEC538B5D0C578BF983BF541B0000FF";
-        auto* p = ResolveCode(client, Offsets::kParticleSetControlPoint, kBytes);
-        if (p)
-        {
-            if (hkParticleSetControlPoint.createHook(p, &dParticleSetControlPoint) == 0
-                && hkParticleSetControlPoint.enableHook() == 0)
-                Game::logMsg("Hook enabled: particle SetControlPoint rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("particle SetControlPoint hook failed");
-        }
-        else
-        {
-            Game::logMsg("particle SetControlPoint skipped (bytes/rva 0x%X)",
-                Offsets::kParticleSetControlPoint);
-            Game::noteMissingOffset("particle SetControlPoint");
-            hkParticleSetControlPoint.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kParticleSetControlPoint;
-        }
-    }
-    if (!hkParticleMgrAddEffect.pTarget)
-    {
-        auto* p = reinterpret_cast<unsigned char*>(client) + Offsets::kParticleMgr_AddEffect;
-        if (VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-            && CodeBytesMatch(p, "558BEC8B414C53568B7508"))
-        {
-            if (hkParticleMgrAddEffect.createHook(p, &dParticleMgrAddEffect) == 0
-                && hkParticleMgrAddEffect.enableHook() == 0)
-                Game::logMsg("Hook enabled: particle AddEffect rva=0x%X",
-                    Offsets::kParticleMgr_AddEffect);
-            else
-                Game::logMsg("particle AddEffect hook failed");
-        }
-        else
-        {
-            Game::logMsg("particle AddEffect skipped (bytes/rva 0x%X)",
-                Offsets::kParticleMgr_AddEffect);
-            Game::noteMissingOffset("particle AddEffect");
-            hkParticleMgrAddEffect.pTarget = p;
-        }
-    }
-    if (!hkRpgUpdateLaser.pTarget)
-    {
-        constexpr const char* kRpgLaserBytes =
-            "558BEC83EC44A1????????33C58945FC8BC1568945D0";
-        auto* p = ResolveCode(client, Offsets::kCWeaponRpg_UpdateLaser, kRpgLaserBytes);
-        if (p)
-        {
-            if (hkRpgUpdateLaser.createHook(p, &dRpgUpdateLaser) == 0 && hkRpgUpdateLaser.enableHook() == 0)
-                Game::logMsg("Hook enabled: RPG laser rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("RPG laser hook failed");
-        }
-        else
-        {
-            Game::logMsg("RPG laser skipped (bytes/rva 0x%X)", Offsets::kCWeaponRpg_UpdateLaser);
-            Game::noteMissingOffset("RPG laser");
-            hkRpgUpdateLaser.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCWeaponRpg_UpdateLaser;
-        }
-    }
-    if (!hkHudCrosshairPaint.pTarget)
-    {
-        constexpr const char* kHudCrosshairBytes =
-            "558BEC5153568B35????????8BD9578BCE8B06FF5070";
-        auto* p = ResolveCode(client, Offsets::kCHudCrosshair_Paint, kHudCrosshairBytes);
-        if (p)
-        {
-            if (hkHudCrosshairPaint.createHook(p, &dHudCrosshairPaint) == 0
-                && hkHudCrosshairPaint.enableHook() == 0)
-                Game::logMsg("Hook enabled: HUD crosshair rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("HUD crosshair hook failed");
-        }
-        else
-        {
-            Game::logMsg("HUD crosshair skipped (bytes/rva 0x%X)", Offsets::kCHudCrosshair_Paint);
-            Game::noteMissingOffset("HUD crosshair");
-            hkHudCrosshairPaint.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCHudCrosshair_Paint;
-        }
-    }
-    if (!hkSpriteRendererDraw.pTarget)
-    {
-        constexpr const char* kDrawSpriteBytes =
-            "558BEC83EC48894DF88B0D????????FF15????????8845FF";
-        auto* p = ResolveCode(client, Offsets::kCSpriteRenderer_DrawSprite, kDrawSpriteBytes);
-        if (p)
-        {
-            if (hkSpriteRendererDraw.createHook(p, &dSpriteRendererDraw) == 0
-                && hkSpriteRendererDraw.enableHook() == 0)
-                Game::logMsg("Hook enabled: DrawSprite rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("DrawSprite hook failed");
-        }
-        else
-        {
-            Game::logMsg("DrawSprite skipped (bytes/rva 0x%X)", Offsets::kCSpriteRenderer_DrawSprite);
-            Game::noteMissingOffset("DrawSprite");
-            hkSpriteRendererDraw.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCSpriteRenderer_DrawSprite;
-        }
-    }
-    if (!hkViewRenderBeamsDraw.pTarget)
-    {
-        constexpr const char* kDrawBeamBytes =
-            "558BEC83EC2CA1????????33C58945FC894DE88B0D????????568B7508";
-        auto* p = ResolveCode(client, Offsets::kCViewRenderBeams_DrawBeam, kDrawBeamBytes);
-        if (p)
-        {
-            if (hkViewRenderBeamsDraw.createHook(p, &dViewRenderBeamsDraw) == 0
-                && hkViewRenderBeamsDraw.enableHook() == 0)
-                Game::logMsg("Hook enabled: DrawBeam rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("DrawBeam hook failed");
-        }
-        else
-        {
-            Game::logMsg("DrawBeam skipped (bytes/rva 0x%X)", Offsets::kCViewRenderBeams_DrawBeam);
-            Game::noteMissingOffset("DrawBeam");
-            hkViewRenderBeamsDraw.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCViewRenderBeams_DrawBeam;
-        }
-    }
-    if (!hkSpriteRenderableDraw.pTarget)
-    {
-        constexpr const char* kSprBytes =
-            "558BEC83EC64538B5D088BCB568B03FF5004";
-        auto* p = ResolveCode(client, Offsets::kCSpriteRenderable_Draw, kSprBytes);
-        if (p)
-        {
-            if (hkSpriteRenderableDraw.createHook(p, &dSpriteRenderableDraw) == 0
-                && hkSpriteRenderableDraw.enableHook() == 0)
-                Game::logMsg("Hook enabled: SpriteRenderableDraw rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("SpriteRenderableDraw hook failed");
-        }
-        else
-        {
-            Game::logMsg("SpriteRenderableDraw skipped (bytes/rva 0x%X)",
-                Offsets::kCSpriteRenderable_Draw);
-            Game::noteMissingOffset("SpriteRenderableDraw");
-            hkSpriteRenderableDraw.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCSpriteRenderable_Draw;
-        }
-    }
-    if (!hkEnvLaserDotDraw.pTarget)
-    {
-        constexpr const char* kDotBytes =
-            "558BEC81ECA0000000A1????????33C58945FCF745080000004E";
-        auto* p = ResolveCode(client, Offsets::kCEnvLaserDot_Draw, kDotBytes);
-        if (p)
-        {
-            if (hkEnvLaserDotDraw.createHook(p, &dEnvLaserDotDraw) == 0
-                && hkEnvLaserDotDraw.enableHook() == 0)
-                Game::logMsg("Hook enabled: EnvLaserDot draw rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("EnvLaserDot draw hook failed");
-        }
-        else
-        {
-            Game::logMsg("EnvLaserDot draw skipped (bytes/rva 0x%X)", Offsets::kCEnvLaserDot_Draw);
-            Game::noteMissingOffset("EnvLaserDot draw");
-            hkEnvLaserDotDraw.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kCEnvLaserDot_Draw;
-        }
-    }
-    if (!hkSpriteQuad.pTarget)
-    {
-        constexpr const char* kQuadBytes =
-            "538BDC83EC0883E4F083C404558B6B04896C24048BEC81EC58020000";
-        auto* p = ResolveCode(client, Offsets::kSpriteQuad, kQuadBytes);
-        if (p)
-        {
-            if (hkSpriteQuad.createHook(p, &dSpriteQuad) == 0
-                && hkSpriteQuad.enableHook() == 0)
-                Game::logMsg("Hook enabled: sprite quad rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("sprite quad hook failed");
-        }
-        else
-        {
-            Game::logMsg("sprite quad skipped (bytes/rva 0x%X)", Offsets::kSpriteQuad);
-            Game::noteMissingOffset("sprite quad");
-            hkSpriteQuad.pTarget = reinterpret_cast<unsigned char*>(client)
-                + Offsets::kSpriteQuad;
-        }
-    }
-    if (!hkSpriteAxes.pTarget)
-    {
-        constexpr const char* kAxesBytes =
-            "538BDC83EC0883E4F083C404558B6B04896C24048BEC83EC388B4B10F30F100D";
-        auto* p = ResolveCode(client, Offsets::kGetSpriteAxes, kAxesBytes);
-        if (p)
-        {
-            g_ClientViewOrigin = reinterpret_cast<const float*>(
-                reinterpret_cast<unsigned char*>(client) + Offsets::kCurrentViewOriginGlobal);
-            if (hkSpriteAxes.createHook(p, &dSpriteAxes) == 0 && hkSpriteAxes.enableHook() == 0)
-                Game::logMsg("Hook enabled: sprite axes rva=0x%X",
-                    static_cast<unsigned>(p - reinterpret_cast<unsigned char*>(client)));
-            else
-                Game::logMsg("sprite axes hook failed");
-        }
-        else
-        {
-            Game::logMsg("sprite axes skipped (bytes/rva 0x%X)", Offsets::kGetSpriteAxes);
-            Game::noteMissingOffset("sprite axes");
-            hkSpriteAxes.pTarget = reinterpret_cast<unsigned char*>(client) + Offsets::kGetSpriteAxes;
-        }
-    }
+    InstallCheckedHook(hkGluonImpactTrace, client, Offsets::kCWeaponGluon_ImpactTrace,
+        "538BDC83EC0883E4F083C404558B6B04896C24048BEC81ECD8000000",
+        &dGluonImpactTrace, "gluon impact trace");
+    InstallCheckedHook(hkGluonBeamUpdate, client, Offsets::kCWeaponGluon_BeamUpdate,
+        "558BEC81ECD0000000A1????????33C58945FC56578BF9",
+        &dGluonBeamUpdate, "gluon beam update", IfMoved::FindUnique);
+    InstallCheckedHook(hkGluonBeamFxSet, client, Offsets::kCGluonBeamFx_SetBeam,
+        "558BEC8B450C568BF1C6460C01",
+        &dGluonBeamFxSet, "gluon beam set", IfMoved::FindUnique);
+    InstallCheckedHook(hkGluonBeamFxDraw, client, Offsets::kCGluonBeamFx_Draw,
+        "538BDC83EC0883E4F083C404558B6B04896C24048BEC81EC68050000",
+        &dGluonBeamFxDraw, "gluon beam draw", IfMoved::FindUnique);
+    InstallCheckedHook(hkParticleSetControlPoint, client, Offsets::kParticleSetControlPoint,
+        "558BEC538B5D0C578BF983BF541B0000FF",
+        &dParticleSetControlPoint, "particle SetControlPoint", IfMoved::FindUnique);
+    InstallCheckedHook(hkParticleMgrAddEffect, client, Offsets::kParticleMgr_AddEffect,
+        "558BEC8B414C53568B7508",
+        &dParticleMgrAddEffect, "particle AddEffect");
+    InstallCheckedHook(hkRpgUpdateLaser, client, Offsets::kCWeaponRpg_UpdateLaser,
+        "558BEC83EC44A1????????33C58945FC8BC1568945D0",
+        &dRpgUpdateLaser, "RPG laser", IfMoved::FindUnique);
+    InstallCheckedHook(hkHudCrosshairPaint, client, Offsets::kCHudCrosshair_Paint,
+        "558BEC5153568B35????????8BD9578BCE8B06FF5070",
+        &dHudCrosshairPaint, "HUD crosshair", IfMoved::FindUnique);
+    InstallCheckedHook(hkSpriteRendererDraw, client, Offsets::kCSpriteRenderer_DrawSprite,
+        "558BEC83EC48894DF88B0D????????FF15????????8845FF",
+        &dSpriteRendererDraw, "DrawSprite", IfMoved::FindUnique);
+    InstallCheckedHook(hkViewRenderBeamsDraw, client, Offsets::kCViewRenderBeams_DrawBeam,
+        "558BEC83EC2CA1????????33C58945FC894DE88B0D????????568B7508",
+        &dViewRenderBeamsDraw, "DrawBeam", IfMoved::FindUnique);
+    InstallCheckedHook(hkSpriteRenderableDraw, client, Offsets::kCSpriteRenderable_Draw,
+        "558BEC83EC64538B5D088BCB568B03FF5004",
+        &dSpriteRenderableDraw, "SpriteRenderableDraw", IfMoved::FindUnique);
+    InstallCheckedHook(hkEnvLaserDotDraw, client, Offsets::kCEnvLaserDot_Draw,
+        "558BEC81ECA0000000A1????????33C58945FCF745080000004E",
+        &dEnvLaserDotDraw, "EnvLaserDot draw", IfMoved::FindUnique);
+    InstallCheckedHook(hkSpriteQuad, client, Offsets::kSpriteQuad,
+        "538BDC83EC0883E4F083C404558B6B04896C24048BEC81EC58020000",
+        &dSpriteQuad, "sprite quad", IfMoved::FindUnique);
+    if (InstallCheckedHook(hkSpriteAxes, client, Offsets::kGetSpriteAxes,
+            "538BDC83EC0883E4F083C404558B6B04896C24048BEC83EC388B4B10F30F100D", &dSpriteAxes, "sprite axes",
+            IfMoved::FindUnique)
+        && BMVR_OFFSET_OK(kCurrentViewOriginGlobal))
+        g_ClientViewOrigin = reinterpret_cast<const float*>(
+            reinterpret_cast<unsigned char*>(client) + Offsets::kCurrentViewOriginGlobal);
     s_done = hkTauBeamView.pTarget && hkTauBeamWorld.pTarget && hkTauBeamFireTrace.pTarget
         && hkGluonImpactTrace.pTarget && hkGluonBeamUpdate.pTarget && hkGluonBeamFxSet.pTarget
         && hkBmBulletFireClient.pTarget
@@ -21280,23 +21861,38 @@ int __fastcall Hooks::dEnvLaserDotDraw(void* ecx, void* edx, unsigned flags)
         && (flags & 0x4E000000u) == 0;
     // The local player's dot is not drawn at the entity origin: this draw
     // traces from the main view origin along the view forward, so in VR it
-    // follows the head while the gun (aim marker, guidance lines) points
-    // elsewhere. Moving the entity cannot change that; skip it while the
-    // RPG is held. The aim marker and the guidance lines mark the gun aim.
-    if (retarget && RpgWeaponHeld())
-    {
-        static int s_hideLog;
-        if (s_hideLog < 2)
-        {
-            Game::logMsg("EnvLaserDot hidden in VR (view-traced dot)");
-            ++s_hideLog;
-        }
-        return 0;
-    }
+    // would follow the head. Moving the entity cannot change that; its
+    // sprite quad is moved instead (dSpriteQuad, g_EnvLaserDotQuad): the
+    // game's own dot at the gun's laser point, the only RPG mark while the
+    // laser guides (user 2026-12-18: the mod's own marks instead of the
+    // game's dot, at times two dots or none). It was skipped here since
+    // ee8e670 (view-traced dot).
     if (retarget)
     {
-        m_VR->SetRpgLaserActive(true);
-        g_EnvLaserDotQuad = true;
+        // The RPG in hand (not RpgWeaponHeld: the line below makes that true).
+        g_EnvLaserDotQuad = m_VR->ViewmodelIsRpg() || RefreshHeldWeaponCache().rpg;
+        // The game's laser state (m_bLaserOn, UpdateRpgLaserPoint / dRpgUpdateLaser)
+        // decides, never this draw: setting the laser on here kept it on after
+        // guidance was switched off (SnapRpgLaserDot cleared the dot's NODRAW
+        // again each frame, and the dot sat at the last laser point while the
+        // gun pointed elsewhere, user 2026-12-20). A dot of a laser that is
+        // off is not drawn.
+        if ((g_EnvLaserDotQuad && !m_VR->RpgLaserActive()) || m_VR->GunOutOfSight())
+        {
+            g_EnvLaserDotQuad = false;
+            return 0;
+        }
+        if (!g_EnvLaserDotQuad)
+            m_VR->SetRpgLaserActive(true);
+        // No quad hook (game update): the dot would follow the head, skip it.
+        if (g_EnvLaserDotQuad && !hkSpriteQuad.fOriginal)
+        {
+            g_EnvLaserDotQuad = false;
+            static int s_hideLog;
+            if (s_hideLog++ < 2)
+                Game::logMsg("EnvLaserDot hidden in VR (no sprite quad hook: it would follow the head)");
+            return 0;
+        }
     }
     int result = 0;
     if (hkEnvLaserDotDraw.fOriginal)
@@ -21343,7 +21939,51 @@ void __cdecl Hooks::dSpriteQuad(float* origin, float width, float height, unsign
 {
     BMVR_PROF("hook SpriteQuad");
     Vector parked{};
-    const bool rpg = m_VR && m_VR->m_IsVREnabled && m_VR->RpgLaserActive();
+    // The RPG laser dot's own quad (dEnvLaserDotDraw): always to the gun's
+    // laser point, sized for its distance as the game sized it for the head
+    // ray's (it keeps the dot's size on screen). No point (gun out of sight,
+    // menu): not drawn, never at the head ray.
+    if (g_EnvLaserDotQuad && m_VR && m_VR->m_IsVREnabled && origin)
+    {
+        if (NestedRenderView() || !m_VR->TryGetRpgLaserWorld(parked))
+            return;
+        // Steady dot: C_EnvLaserDot::Draw (client 0x218490) gives every draw
+        // a random alpha (RandomInt 128..255) and size (RandomFloat 0.9..1.1).
+        // Drawn once per eye, each eye got its own pick every frame: a
+        // flickering, pulsing dot (user 2026-12-20; the mod's old dot was
+        // steady). Full alpha, and the game's size per distance averaged
+        // over ~0.3 s (the ratio to distance does not depend on where the dot is).
+        float w = width;
+        float h = height;
+        if (g_ClientViewOrigin)
+        {
+            const Vector eye(g_ClientViewOrigin[0], g_ClientViewOrigin[1], g_ClientViewOrigin[2]);
+            const float was = (Vector(origin[0], origin[1], origin[2]) - eye).Length();
+            const float now = (parked - eye).Length();
+            if (was > 1.f && now > 1.f)
+            {
+                static float s_perDist = 0.f;
+                static DWORD s_last = 0;
+                const DWORD tick = GetTickCount();
+                const float perDist = width / was;
+                if (s_perDist <= 0.f || tick - s_last > 500)
+                    s_perDist = perDist;
+                else
+                    s_perDist += (perDist - s_perDist) * 0.02f;
+                s_last = tick;
+                const float aspect = width > 0.f ? height / width : 1.f;
+                w = s_perDist * now;
+                h = w * aspect;
+            }
+        }
+        float at[3] = { parked.x, parked.y, parked.z };
+        if (hkSpriteQuad.fOriginal)
+            hkSpriteQuad.fOriginal(at, w, h, color | 0xFF000000u);
+        return;
+    }
+    // RPG: only its own dot moves (above). Quads that merely lay on the head
+    // ray while the laser was on were moved to the gun too (a second dot).
+    const bool rpg = false;
     const bool gluon = GluonFxLive();
     if (!rpg && !gluon)
     {
@@ -21478,9 +22118,12 @@ namespace
         int fbW = 0, fbH = 0;
         BMVR_TRY
         {
+            if (BMVR_OFFSET_OK(kIMaterialSystem_GetRTFBDimensionsVt))
+            {
             using GetFn = void(__thiscall*)(void*, int&, int&);
             void** vt = *reinterpret_cast<void***>(materialSystem);
             reinterpret_cast<GetFn>(vt[Offsets::kIMaterialSystem_GetRTFBDimensionsVt])(materialSystem, fbW, fbH);
+            }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -21663,10 +22306,33 @@ void __fastcall Hooks::dComputeViewMatrices(void* ecx, void* edx, void* worldToV
     if (ecx)
     {
         const auto* view = static_cast<const CViewSetup*>(ecx);
-        float roll = std::fmod(view->angles.z, 360.f);
-        if (roll > 180.f) roll -= 360.f;
-        if (roll < -180.f) roll += 360.f;
-        if (view->m_bOffCenter && std::fabs(roll) > 90.f)
+        const MirrorRefView& passEye = g_MirrorRef.eye;
+        g_LastViewIsPassEye = passEye.valid
+            && std::fabs(view->origin.x - passEye.x) < 0.01f && std::fabs(view->origin.y - passEye.y) < 0.01f
+            && std::fabs(view->origin.z - passEye.z) < 0.01f
+            && std::fabs(NormAngle180(NormAngle180(view->angles.x) - passEye.pitch)) < 0.01f
+            && std::fabs(NormAngle180(NormAngle180(view->angles.y) - passEye.yaw)) < 0.01f
+            && std::fabs(NormAngle180(NormAngle180(view->angles.z) - passEye.roll)) < 0.01f;
+    }
+    if (ecx)
+    {
+        const auto* view = static_cast<const CViewSetup*>(ecx);
+        const float roll = NormAngle180(view->angles.z);
+        // The head itself passes 90 degrees of roll when it tilts back past straight up (lying down, the
+        // drag scene in Apprehension: pitch -95 = pitch -85, yaw + 180, roll 180). Each eye then got the
+        // other eye's window (2026-12-17). So with the pass's eye upside down, a mirror is a view with the
+        // pitch negated and the roll half a turn away from the view it mirrors.
+        bool rollMirror = std::fabs(roll) > 90.f;
+        if (g_MirrorRef.eye.valid && std::fabs(g_MirrorRef.eye.roll) > 90.f)
+        {
+            const MirrorRefView& ref = g_MirrorRef.last;
+            const float pitch = NormAngle180(view->angles.x);
+            rollMirror = std::fabs(pitch + ref.pitch) < 0.01f
+                && std::fabs(NormAngle180(view->angles.y - ref.yaw)) < 0.01f
+                && (std::fabs(NormAngle180(roll - ref.roll)) > 179.95f || std::fabs(NormAngle180(roll + ref.roll)) > 179.95f)
+                && std::fabs(view->origin.z - ref.z) > 0.01f;
+        }
+        if (view->m_bOffCenter && rollMirror)
         {
             CViewSetup mirrored = *view;
             mirrored.m_flOffCenterLeft = 1.f - view->m_flOffCenterRight;
@@ -21690,24 +22356,31 @@ void __fastcall Hooks::dComputeViewMatrices(void* ecx, void* edx, void* worldToV
         const int eye = m_VR ? m_VR->m_StereoEye : 0;
         if (view->m_bOffCenter && eye >= 0 && eye <= 2)
         {
-            struct EyeView { bool valid; float x, y, z, pitch, yaw, roll; };
-            static EyeView s_eyeView[3];
-            const auto norm180 = [](float a) {
-                a = std::fmod(a, 360.f);
-                if (a > 180.f) a -= 360.f;
-                if (a < -180.f) a += 360.f;
-                return a;
-            };
-            const float pitch = norm180(view->angles.x);
-            const float yaw = norm180(view->angles.y);
-            EyeView& last = s_eyeView[eye];
+            const float pitch = NormAngle180(view->angles.x);
+            const float yaw = NormAngle180(view->angles.y);
+            MirrorRefView& last = g_MirrorRef.last;
             constexpr float kAngleEps = 0.01f;
-            const bool sameXY = std::fabs(view->origin.x - last.x) < 0.01f && std::fabs(view->origin.y - last.y) < 0.01f;
-            const bool mirrored = last.valid
-                && std::fabs(pitch + last.pitch) < kAngleEps
-                && std::fabs(norm180(yaw - last.yaw)) < kAngleEps
-                && std::fabs(roll + last.roll) < kAngleEps
-                && (std::fabs(pitch) > kAngleEps || (sameXY && std::fabs(view->origin.z - last.z) > 1.f));
+            // The eye's own view is never a mirror, whatever was computed before it.
+            const MirrorRefView& own = g_MirrorRef.eye;
+            const bool isEye = own.valid
+                && std::fabs(view->origin.x - own.x) < 0.01f && std::fabs(view->origin.y - own.y) < 0.01f
+                && std::fabs(view->origin.z - own.z) < 0.01f && std::fabs(NormAngle180(pitch - own.pitch)) < kAngleEps
+                && std::fabs(NormAngle180(yaw - own.yaw)) < kAngleEps && std::fabs(NormAngle180(roll - own.roll)) < kAngleEps;
+            // With the head level (|pitch| < kAngleEps) the negated pitch says nothing, so the camera must also
+            // sit straight below/above the view it mirrors. `last` is then often the 3D skybox view (drawn after
+            // the eye, same angles, origin in skybox space), and the world's water reflection failed the XY test:
+            // its window was not flipped and the reflection jumped / the water flashed white for as long as the
+            // head stayed within 0.01 degrees of level (more often when tilting slowly, 2026-12-19). So the pass's
+            // own eye view counts as a reference too.
+            const auto mirrors = [&](const MirrorRefView& ref) {
+                const bool sameXY = std::fabs(view->origin.x - ref.x) < 0.01f && std::fabs(view->origin.y - ref.y) < 0.01f;
+                return ref.valid
+                    && std::fabs(pitch + ref.pitch) < kAngleEps
+                    && std::fabs(NormAngle180(yaw - ref.yaw)) < kAngleEps
+                    && std::fabs(roll + ref.roll) < kAngleEps
+                    && (std::fabs(pitch) > kAngleEps || (sameXY && std::fabs(view->origin.z - ref.z) > 1.f));
+            };
+            const bool mirrored = !isEye && (mirrors(last) || mirrors(own));
             // Reflective glass (any plane, e.g. Blue Shift's tram windows reflectives/reflect_window):
             // the camera is the eye's camera reflected about the glass plane (origin, forward and up
             // reflected). The right vector is then the negated reflected right, so the rendered image
@@ -21715,7 +22388,7 @@ void __fastcall Hooks::dComputeViewMatrices(void* ecx, void* edx, void* worldToV
             // case with a horizontal plane). Vertical glass has roll ~0, so the floor test missed it
             // and each eye read its reflection from the wrong part of the window (double, sliding
             // reflections in the bs_c0m0c tram, 2026-11-30). Plane normal = eye origin - view origin.
-            if (!mirrored && last.valid)
+            if (!mirrored && !isEye && last.valid)
             {
                 const auto dirs = [](float p, float y, float r, float* f, float* u) {
                     constexpr float d2r = 3.14159265f / 180.f;
@@ -21838,7 +22511,9 @@ void __fastcall Hooks::dOcclusionBeginView(void* ecx, void* edx, int viewId, int
     (void)edx;
     constexpr int kRightEyeViewIdOffset = 0x100;
     const int id = viewId & 0xFFFF;
-    if (m_VR && m_VR->m_StereoEye == 2 && id != 0xFFFF && id != 3 && id != 4 && id < kRightEyeViewIdOffset)
+    if (m_VR && m_VR->m_ScopePipPass && id != 0xFFFF && id != 3 && id != 4 && id < kRightEyeViewIdOffset)
+        viewId = (viewId & ~0xFFFF) | (id + 2 * kRightEyeViewIdOffset);
+    else if (m_VR && m_VR->m_StereoEye == 2 && id != 0xFFFF && id != 3 && id != 4 && id < kRightEyeViewIdOffset)
     {
         static int s_log;
         if (s_log < 4)
@@ -21900,7 +22575,7 @@ namespace
         float viewToProjection[16];
         float nearPlane[4];
     };
-    OccluderView g_OccluderViews[3];
+    OccluderView g_OccluderViews[4];   // 3 = scope picture
     void* g_OccluderSystem = nullptr;
 }
 
@@ -21957,7 +22632,7 @@ void __fastcall Hooks::dOccluderSetView(void* ecx, void* edx, const float* origi
     }
     if (bmvr::g_OccluderViewPerEye && (eye == 1 || eye == 2) && origin && worldToView && viewToProjection && nearPlane)
     {
-        OccluderView& v = g_OccluderViews[eye];
+        OccluderView& v = g_OccluderViews[m_VR->m_ScopePipPass ? 3 : eye];
         std::memcpy(v.origin, origin, sizeof(v.origin));
         v.fov = fov;
         std::memcpy(v.worldToView, worldToView, sizeof(v.worldToView));
@@ -21975,7 +22650,7 @@ void Hooks::ReplayOccluderView(int eye)
 {
     if ((eye != 1 && eye != 2) || !hkOccluderSetView.fOriginal || !g_OccluderSystem)
         return;
-    const OccluderView& v = g_OccluderViews[eye];
+    const OccluderView& v = g_OccluderViews[m_VR && m_VR->m_ScopePipPass ? 3 : eye];
     if (!v.valid)
         return;
     static int s_log;
@@ -22053,7 +22728,10 @@ void __fastcall Hooks::dNewRendererUpdatePerCamera(void* ecx, void* edx, void* a
         }
         if (s_generate)
         {
-            const auto* v = static_cast<const CViewSetup*>(view);
+            // Scope picture: lights tested against its few degrees would fade
+            // out for the eyes too (the fade is shared between views).
+            const auto* v = static_cast<const CViewSetup*>(m_VR->m_ScopePipPass && m_VR->m_ScopePipLightView
+                ? m_VR->m_ScopePipLightView : view);
             s_generate(&v->origin, &v->angles, v->zNear, v->zFar, v->fov, v->m_flAspectRatio, s_frustum);
         }
     }
@@ -22457,10 +23135,17 @@ void bmvr::InstallEarlyFramebufferHook()
     if (!TryHmdFramebuffer())
         return;
 
-    int off = SigScanner::VerifyOffset("materialsystem.dll", 0x53EF0,
+    // The addresses in the newest build, mapped to the running one (as Offset{} does).
+    const int gbdRva = bmvr::BuildRva("materialsystem.dll", 0x53EF0);
+    // -1 = not found, or found more than once (the nearest one would be a guess).
+    auto findOne = [](const char* dll, int rva, const char* sig) {
+        const int at = SigScanner::VerifyOffset(dll, rva, sig);
+        return at > 0 && SigScanner::s_LastScanHits > 1 ? -1 : at;
+    };
+    int off = findOne("materialsystem.dll", gbdRva,
         "55 8B EC 8B 0D ? ? ? ? 8B 01 8B 80 58 04 00 00 5D FF E0");
     if (off < 0)
-        off = SigScanner::VerifyOffset("MaterialSystem.dll", 0x53EF0,
+        off = findOne("MaterialSystem.dll", gbdRva,
             "55 8B EC 8B 0D ? ? ? ? 8B 01 8B 80 58 04 00 00 5D FF E0");
     if (off == -1)
     {
@@ -22468,7 +23153,7 @@ void bmvr::InstallEarlyFramebufferHook()
         return;
     }
     if (off == 0)
-        off = 0x53EF0;
+        off = gbdRva;
     void* target = reinterpret_cast<uint8_t*>(mat) + off;
     if (Hooks::hkGetBackBufferDimensions.createHook(target, &Hooks::dGetBackBufferDimensions) != 0
         || Hooks::hkGetBackBufferDimensions.enableHook() != 0)
@@ -22485,7 +23170,9 @@ void bmvr::InstallEarlyFramebufferHook()
         Log("GetScreenSize: engine.dll not loaded yet");
         return;
     }
-    int screenOff = SigScanner::VerifyOffset("engine.dll", 0xA6DC0,
+    const int screenRva = bmvr::BuildRva("engine.dll", 0xA6E00);
+    const int aspectRva = bmvr::BuildRva("engine.dll", 0x1016B0);
+    int screenOff = findOne("engine.dll", screenRva,
         "55 8B EC 8B 0D ? ? ? ? 56 8B 01 FF 90 9C 01 00 00");
     if (screenOff == -1)
     {
@@ -22493,7 +23180,7 @@ void bmvr::InstallEarlyFramebufferHook()
         return;
     }
     if (screenOff == 0)
-        screenOff = 0xA6DC0;
+        screenOff = screenRva;
     void* screenTarget = reinterpret_cast<uint8_t*>(eng) + screenOff;
     if (!Hooks::hkGetScreenSize.pTarget)
     {
@@ -22507,14 +23194,14 @@ void bmvr::InstallEarlyFramebufferHook()
     }
     if (!Hooks::hkGetScreenAspectRatio.pTarget)
     {
-        int aspectOff = SigScanner::VerifyOffset("engine.dll", 0x101670,
+        int aspectOff = findOne("engine.dll", aspectRva,
             "55 8B EC 8B 0D ? ? ? ? 83 EC 0C 81 F9 ? ? ? ? 75 16 F3 0F 10 0D");
         if (aspectOff == -1)
             Log("GetScreenAspectRatio signature not found");
         else
         {
             if (aspectOff == 0)
-                aspectOff = 0x101670;
+                aspectOff = aspectRva;
             void* aspectTarget = reinterpret_cast<uint8_t*>(eng) + aspectOff;
             if (Hooks::hkGetScreenAspectRatio.createHook(aspectTarget, &Hooks::dGetScreenAspectRatio) != 0
                 || Hooks::hkGetScreenAspectRatio.enableHook() != 0)
@@ -22813,6 +23500,45 @@ void* __fastcall Hooks::dBmBulletFireClient(void* ecx, void* edx, void* a1, void
     return hkBmBulletFireClient.fOriginal(ecx, a1, angles, weaponId, attack, a5);
 }
 
+namespace
+{
+    // The crossbow's reload sound, played from code by every reload the game
+    // runs (weapon_crossbow.Reload, reload_short.wav; offsets.h
+    // kBmWeaponSound_*). Gone while the hands reload the crossbow: the game's
+    // reload is then only the refill behind the hands' magazine (user
+    // 2026-12-18: a whole reload sound on a part-full magazine's eject, also
+    // with its rounds moved to the reserve first).
+    bool MuteHandsReloadSound(void* weapon, int type, bool server)
+    {
+        if (type != Offsets::kWeaponSoundReload || !weapon || !Hooks::m_Game
+            || !MagReload::HandsReload(MagReload::kWeaponCrossbow))
+            return false;
+        void* active = server ? Hooks::m_Game->ServerActiveWeapon()
+                              : static_cast<void*>(Hooks::m_Game->GetActiveWeaponEntity());
+        if (weapon != active)
+            return false;
+        return true;
+    }
+}
+
+void __fastcall Hooks::dBmWeaponSoundClient(void* ecx, void* edx, int type, float soundtime, int extra)
+{
+    (void)edx;
+    if (MuteHandsReloadSound(ecx, type, false))
+        return;
+    if (hkBmWeaponSoundClient.fOriginal)
+        hkBmWeaponSoundClient.fOriginal(ecx, type, soundtime, extra);
+}
+
+void __fastcall Hooks::dBmWeaponSoundServer(void* ecx, void* edx, int type, float soundtime, int extra)
+{
+    (void)edx;
+    if (MuteHandsReloadSound(ecx, type, true))
+        return;
+    if (hkBmWeaponSoundServer.fOriginal)
+        hkBmWeaponSoundServer.fOriginal(ecx, type, soundtime, extra);
+}
+
 void __fastcall Hooks::dSnarkThrow(void* weapon, void* edx, void* owner, float fspeed, float uspeed)
 {
     if (!hkSnarkThrow.fOriginal)
@@ -22917,6 +23643,53 @@ bool __fastcall Hooks::dShouldSwitchWeapon(void* rules, void* edx, void* player,
     return game;
 }
 
+// Guns with no ammo at all can be drawn (user 2026-12-16). The ammo check inside Weapon_CanSwitchTo
+// is patched out; this hook asks it instead for every switch the player did not ask for (the game's
+// next best weapon has no other ammo check).
+bool Hooks::CanDrawEmptyGuns()
+{
+    return !bmvr::g_AutoSwitchEmpty && hkWeaponCanSwitchTo.pTarget && hkWeaponCanSwitchTo.fOriginal
+        && s_CanSwitchAmmoInsn && s_DeployAmmoInsn;
+}
+
+void Hooks::RequestWeapon(int entityIndex)
+{
+    // Empty throwables have nothing to hold: the game keeps refusing those.
+    const bool throwable = m_VR && m_VR->IsThrowableEntity(entityIndex);
+    s_RequestedWeapon.store(throwable ? 0 : entityIndex, std::memory_order_relaxed);
+    s_RequestedWeaponTick.store(GetTickCount(), std::memory_order_release);
+}
+
+bool __fastcall Hooks::dWeaponCanSwitchTo(void* player, void* edx, void* weapon)
+{
+    if (!hkWeaponCanSwitchTo.fOriginal)
+        return false;
+    if (player && weapon && BMVR_OFFSET_OK(kServerWeapon_HasAnyAmmoVt) && BMVR_OFFSET_OK(kServerPlayer_GetAmmoCountVt))
+    {
+        typedef bool(__thiscall* tHasAnyAmmo)(void* weapon);
+        typedef int(__thiscall* tGetAmmoCount)(void* player, int type);
+        auto vfunc = [](void* obj, int off) {
+            return *reinterpret_cast<void**>(*reinterpret_cast<char**>(obj) + off);
+        };
+        const bool ammo = reinterpret_cast<tHasAnyAmmo>(vfunc(weapon, Offsets::kServerWeapon_HasAnyAmmoVt))(weapon)
+            || reinterpret_cast<tGetAmmoCount>(vfunc(player, Offsets::kServerPlayer_GetAmmoCountVt))(player,
+                *reinterpret_cast<int*>(static_cast<char*>(weapon) + Offsets::kServerWeapon_PrimaryAmmoType)) != 0;
+        if (!ammo)
+        {
+            const int want = s_RequestedWeapon.load(std::memory_order_relaxed);
+            const bool asked = want > 0 && CanDrawEmptyGuns()
+                && GetTickCount() - s_RequestedWeaponTick.load(std::memory_order_acquire) < 1000
+                && m_Game && m_Game->ServerEntityByIndex(want) == weapon;
+            if (!asked)
+                return false;
+            const bool ok = hkWeaponCanSwitchTo.fOriginal(player, edx, weapon);
+            Game::logMsg("Empty gun entity=%d: drawn on request, game says %d", want, ok ? 1 : 0);
+            return ok;
+        }
+    }
+    return hkWeaponCanSwitchTo.fOriginal(player, edx, weapon);
+}
+
 // Empty weapons that switch on their own, without the no-autoswitch flag (user 2026-12-11):
 // - the RPG and the throwables, from one shared ItemPostFrame (kExhaustibleEmptySwitchReturn_Server),
 //   whose HEV "ammo depleted" plays only after a switch;
@@ -22933,7 +23706,7 @@ namespace
         static uintptr_t s_base = 0;
         if (!s_base)
             s_base = reinterpret_cast<uintptr_t>(GetModuleHandleA("server.dll"));
-        if (!s_base)
+        if (!s_base || !BMVR_OFFSET_OK(kServerGpGlobalsPtr_Server))
             return false;
         bool ok = false;
         BMVR_TRY
@@ -23095,6 +23868,11 @@ void Hooks::ApplyAutoSwitchPatches()
     const Toggle toggles[] = {
         { s_AutoSwitchEmptyInsn, 0xA8, 0x0C, bmvr::g_AutoSwitchEmpty, "Empty-weapon" },
         { s_AutoSwitchEquipInsn, 0x74, 0xEB, bmvr::g_AutoSwitchPickup, "Pickup (weapon Equip)" },
+        // Ammo checks before drawing a gun, only lifted with dWeaponCanSwitchTo in place.
+        { CanDrawEmptyGuns() || bmvr::g_AutoSwitchEmpty ? s_CanSwitchAmmoInsn : nullptr,
+            0x75, 0xEB, bmvr::g_AutoSwitchEmpty, "Empty guns drawable (switch), empty-weapon" },
+        { CanDrawEmptyGuns() || bmvr::g_AutoSwitchEmpty ? s_DeployAmmoInsn : nullptr,
+            0x75, 0xEB, bmvr::g_AutoSwitchEmpty, "Empty guns drawable (deploy), empty-weapon" },
     };
     // Shotgun: the game's HEV call before its empty switch is skipped once (2 bytes, never undone),
     // only with the hook in place that plays the line instead.

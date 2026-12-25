@@ -11,8 +11,42 @@
 // read from the server only when a hand reaches a ladder (RefreshMovingRungs).
 #include "sdk.h"
 #include <string>
+#include <vector>
 
 class Game;
+
+namespace bmvr::staticprops
+{
+    // Static props whose collision is turned 90 degrees against what is drawn
+    // (the lever cabinet's cover door and handle): an invisible slab in empty
+    // air, no wall for the hands and the gun. Found with the ladder props,
+    // in the same read of the map's static prop lump.
+    bool HasMisplaced();
+    // True for such a prop's handle entity, as the engine gives it to a trace
+    // filter of type TRACE_EVERYTHING_FILTER_PROPS. Any other entity: false.
+    bool IsMisplaced(const void* handleEntity);
+
+    // Static props with a known button model (bmvr::buttonmodels::kModels,
+    // e.g. bm_c2a5c's shutter switches), from the same read of the lump.
+    struct ButtonProp
+    {
+        int model = -1;   // index into kModels
+        Vector origin{};
+        QAngle angles{};
+    };
+    // A copy of the current map's (empty before the first map load).
+    void ButtonProps(std::vector<ButtonProp>& out);
+
+    // Static props with "lever" in the model's file name, same read: handles
+    // that are only drawn (bm_c1a2c's dummy freezer levers).
+    struct LeverProp
+    {
+        std::string model;   // path, lower case
+        Vector origin{};
+        QAngle angles{};
+    };
+    void LeverProps(std::vector<LeverProp>& out);
+}
 
 namespace bmvr::ladders
 {
@@ -42,4 +76,10 @@ namespace bmvr::ladders
     // depth below p up to a little above it. False = the hand is below all
     // the rung props there (rungs that only cover a ladder's top part).
     bool RungAtOrBelow(const char* map, const Vector& p, float flatDist, float depth);
+    // World pose of a server entity from its own and its move parents' local
+    // poses (a child's m_vecAbsOrigin / m_angAbsRotation stay stale after its
+    // parent moves). False when a link is unreadable or a parent holds it by
+    // an attachment. depth = entities in the chain (1 = no parent).
+    bool ServerWorldPose(Game* game, void* ent, Vector& origin, Vector& fwd, Vector& right, Vector& up,
+        int* depth = nullptr);
 }

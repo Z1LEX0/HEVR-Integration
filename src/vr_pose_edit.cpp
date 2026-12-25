@@ -187,6 +187,8 @@ v_squeak@03589e92 grip R_Thumb3 0 0 -4.5
             {
                 if (!line.empty() && line[0] == '#')
                     continue;
+                if (line.rfind("flare ", 0) == 0)
+                    continue;   // LoadFlareLines
                 std::istringstream ls(line);
                 std::string key, slot, bone;
                 float r[3]{};
@@ -286,9 +288,57 @@ v_squeak@03589e92 grip R_Thumb3 0 0 -4.5
             }
         }
 
+        // "flare <name> <value>": the carried flare in the fist (the FLARE IN
+        // HAND developer rows, bmvr::g_CarryFlare*), set by the editor's flare
+        // page (user 2026-12-18). A value in the file replaces the row's.
+        struct FlareRow { const char* name; float* value; float lo, hi; };
+        const FlareRow kFlareRows[] = {
+            { "scale", &bmvr::g_CarryFlareScale, 0.3f, 1.5f },
+            { "tilt", &bmvr::g_CarryFlareTilt, -30.f, 90.f },
+            { "side_tilt", &bmvr::g_CarryFlareSideTilt, -90.f, 90.f },
+            { "grip", &bmvr::g_CarryFlareGrip, -6.f, 6.f },
+            { "forward", &bmvr::g_CarryFlareForward, -6.f, 6.f },
+            { "up", &bmvr::g_CarryFlareUp, -6.f, 6.f },
+            { "left", &bmvr::g_CarryFlareLeft, -6.f, 6.f },
+            { "finger_curl", &bmvr::g_CarryFlareFingerCurl, -0.5f, 1.f },
+            { "index_curl", &bmvr::g_CarryFlareIndexCurl, -0.5f, 1.f },
+            { "thumb_curl", &bmvr::g_CarryFlareThumbCurl, -0.5f, 1.f },
+            { "thumb_swing", &bmvr::g_CarryFlareThumbSwing, -60.f, 60.f },
+        };
+
+        void LoadFlareLines(const std::string& path)
+        {
+            std::ifstream in(path);
+            std::string line;
+            int n = 0;
+            bool fingers = false, index = false;
+            while (in && std::getline(in, line))
+            {
+                std::istringstream ss(line);
+                std::string word, name;
+                float v = 0.f;
+                if (!(ss >> word >> name >> v) || Lower(word) != "flare")
+                    continue;
+                for (const FlareRow& r : kFlareRows)
+                    if (Lower(name) == r.name && v >= r.lo && v <= r.hi)
+                    {
+                        *r.value = v;
+                        ++n;
+                        fingers |= r.value == &bmvr::g_CarryFlareFingerCurl;
+                        index |= r.value == &bmvr::g_CarryFlareIndexCurl;
+                    }
+            }
+            // Saved before the index finger had its own row: it curls with the others.
+            if (fingers && !index)
+                bmvr::g_CarryFlareIndexCurl = bmvr::g_CarryFlareFingerCurl;
+            if (n)
+                Game::logMsg("Hand pose edits: flare in hand, %d values from %s", n, path.c_str());
+        }
+
         void LoadFile(const std::string& path)
         {
             LoadDefaults();
+            LoadFlareLines(path);
             std::ifstream in(path);
             std::map<std::string, Entry> file;
             int n = 0, bad = 0;
@@ -450,7 +500,13 @@ v_squeak@03589e92 grip R_Thumb3 0 0 -4.5
         }
     }
 
-    void NoteControllers(uint32_t family, const char* systemName, bool aimPose, float indexRoll);
+    void NoteControllers(uint32_t family, const char* systemName, bool aimPose);
+
+    void Poll()
+    {
+        std::lock_guard<std::mutex> lock(g_Lock);
+        CheckFile();
+    }
 
     void NoteViewmodel(const char* modelPath, int checksum)
     {
@@ -601,19 +657,17 @@ v_squeak@03589e92 grip R_Thumb3 0 0 -4.5
         return true;
     }
 
-    void NoteControllers(uint32_t family, const char* systemName, bool aimPose, float indexRoll)
+    void NoteControllers(uint32_t family, const char* systemName, bool aimPose)
     {
         static uint32_t s_family = 0xFFFFFFFFu;
         static std::string s_sys;
         static bool s_aim = false;
-        static float s_roll = 0.f;
         const std::string sys = systemName ? systemName : "";
-        if (family == s_family && sys == s_sys && aimPose == s_aim && indexRoll == s_roll)
+        if (family == s_family && sys == s_sys && aimPose == s_aim)
             return;
         s_family = family;
         s_sys = sys;
         s_aim = aimPose;
-        s_roll = indexRoll;
         std::string dir[2];
         for (int h = 0; h < 2; ++h)
             bmvr::ctlmodel::FindModelDir(family, sys.c_str(), h, dir[h]);
@@ -622,11 +676,10 @@ v_squeak@03589e92 grip R_Thumb3 0 0 -4.5
         for (int h = 0; h < 2; ++h)
         {
             // Left: the glove follows the hand pose (grip origin, aim turn on
-            // Touch / Index; Index rolled). Right: the gun follows the aim
+            // Touch / Index). Right: the gun follows the aim
             // pose (grip without an aim preference).
             const char* pose = h == 0 ? (aimPose ? "grip_aim" : "grip") : (aimPose ? "aim" : "grip");
-            std::snprintf(buf, sizeof(buf), "controller %s %s %g ", h ? "right" : "left", pose,
-                h == 0 ? -indexRoll : 0.f);
+            std::snprintf(buf, sizeof(buf), "controller %s %s 0 ", h ? "right" : "left", pose);
             g_CtlLine[h] = dir[h].empty() ? std::string() : buf + dir[h];
         }
         g_FramesDirty = true;
