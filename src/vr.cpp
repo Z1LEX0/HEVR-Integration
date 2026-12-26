@@ -1,4 +1,6 @@
 #include "vr.h"
+#include "hevr_gibs.h"
+#include "vr_bm_hands.h"
 #include "vr_engine_offhand.h"
 #include "bmvr_session_log.h"
 #include "vr_pose_edit.h"
@@ -7,6 +9,9 @@
 #include "vr_mag_reload.h"
 #include "vr_grab_zones.h"
 #include "vr_clip_hand_poses_bshift.h"
+#include "vr_glock_mag_pose.h"
+#include "vr_mp5_mag_pose.h"
+#include "vr_pack_grips.h"
 #include "vm_autopose.h"
 #include "bmvr_seh.h"
 #include "bmvr_prof.h"
@@ -26,10 +31,13 @@
 #include "trace.h"
 #include "texture.h"
 #include "vr_hands.h"
+#include "vr_wrist_hud.h"
+#include "vr_held_water.h"
 #include "vr_hud_icons.h"
 #include "vr_hud_font.h"
 #include "openxr_helper_bridge.h"
 
+#include <thread>
 #include <d3dcompiler.h>
 #include <intrin.h>
 #include <algorithm>
@@ -3645,6 +3653,105 @@ void VR::QueueViewmodelDraws(bool begin)
     QueueMcMatFunctor(functor, "QueueViewmodelDraws");
 }
 
+struct HeldWaterFrame { HeldWater::View view; };
+
+class HeldWaterFunctor : public RefCountedFunctor
+{
+public:
+    HeldWaterFunctor(VR* vr, int eye, const HeldWaterFrame& frame) : m_vr(vr), m_eye(eye), m_frame(frame) {}
+    void operator()() override { m_vr->LiftHeldWaterNow(m_eye, m_frame); }
+
+private:
+    VR* m_vr;
+    int m_eye;
+    HeldWaterFrame m_frame;
+};
+
+// Game thread: a water surface below the eye with a hand, the gun or the player body below it.
+bool VR::HeldThingUnderWater(const Vector& eye, float& z) const
+{
+    const Vector body = BodyOrigin();
+    auto below = [&](const Vector& p, float reach) {
+        float at = 0.f;
+        const Vector end(p.x, p.y, p.z - reach);
+        return eye.z > end.z && WaterOnTheWay(Vector(p.x, p.y, eye.z), end, at, z) && eye.z > z + 1.f;
+    };
+    if (bmvr::g_HevrNativeBody && below(Vector(eye.x, eye.y, body.z), 0.f))
+        return true;
+    constexpr float kHand = 8.f, kGun = 30.f;   // units
+    for (int side = 0; side < 2; ++side)
+    {
+        const bool ok = side ? m_StereoFrameRightCtrlValid : m_StereoFrameLeftCtrlValid;
+        if (!ok)
+            continue;
+        const Vector hand = ControllerTrackingToWorld(body, side ? m_StereoFrameRightCtrlPos : m_StereoFrameLeftCtrlPos);
+        if (below(hand, kHand))
+            return true;
+        Vector ahead;
+        QAngle::AngleVectors(side ? m_StereoFrameRightCtrlAng : m_StereoFrameLeftCtrlAng, &ahead, nullptr, nullptr);
+        if (!m_EmptyHands && (side == 1) != bmvr::g_LeftHanded && below(hand + ahead * kGun, kHand))
+            return true;
+    }
+    return false;
+}
+
+void VR::QueueHeldWaterLift()
+{
+    const int eye = m_StereoEye;
+    if (!bmvr::g_HeldInWater || !m_IsVREnabled || (eye != 1 && eye != 2) || m_ScopePipPass || !m_StereoFramePoseActive || IsMenuUp())
+        return;
+    BMVR_PROF("held water: look (game thread)");
+    static int s_pair = -1;   // main thread: one look per pair of eyes
+    static bool s_on = false;
+    static float s_z = 0.f;
+    const Vector body = BodyOrigin();
+    const Vector origin = eye == 1 ? GetViewOriginLeft(body) : GetViewOriginRight(body);
+    if (s_pair != bmvr::g_StereoPairSeq)
+    {
+        s_pair = bmvr::g_StereoPairSeq;
+        s_on = HeldThingUnderWater(origin, s_z);
+    }
+    if (!s_on || origin.z < s_z + 1.f)
+        return;
+    EyeProjection ep;
+    Vector fwd, right, up;
+    GetViewBasis(&fwd, &right, &up);
+    if (!MakeEyeProjection(eye, m_RenderWidth, m_RenderHeight, origin, fwd, right, up, ep))
+        return;
+    HeldWaterFrame frame;
+    frame.view.eye = origin;
+    frame.view.z = s_z;
+    VrHands_EyeMatrixRows(eye, origin, GetViewAngle(), ep.fov, ep.aspect, m_StereoZNear, m_StereoZFar, frame.view.rows.data());
+    if (!McPipelineEnabled())
+    {
+        LiftHeldWaterNow(eye, frame);
+        return;
+    }
+    auto* functor = new (std::nothrow) HeldWaterFunctor(this, eye, frame);
+    if (!functor)
+        return;
+    functor->AddRef();
+    QueueMcMatFunctor(functor, "QueueHeldWaterLift");
+}
+
+// Render thread. The viewmodel list is drawn once into the G-buffer too: only the eye's own picture counts.
+void VR::LiftHeldWaterNow(int eye, const HeldWaterFrame& frame)
+{
+    IDirect3DDevice9* device = nullptr;
+    if (!g_D3DVR9 || FAILED(g_D3DVR9->GetD3DDevice(&device)) || !device)
+        return;
+    IDirect3DSurface9* depth = nullptr;
+    device->GetDepthStencilSurface(&depth);
+    if (depth && depth == (eye == 1 ? m_D9LeftEyeDepthSurface : m_D9RightEyeDepthSurface))
+    {
+        GpuTimerScope gpuScope(device, "held water: lift");
+        HeldWater::Lift(device, eye, frame.view);
+    }
+    if (depth)
+        depth->Release();
+    device->Release();
+}
+
 class McMatFunctor : public RefCountedFunctor
 {
 public:
@@ -3898,6 +4005,7 @@ void VR::PollMapFromEngine()
 
 void VR::OnLevelInit(const char* newmap)
 {
+    hevr::deathGibs.reset();
     m_CurrentMapName = newmap ? newmap : "";
     Hooks::ForgetViewmodelStudioHdr();
     g_EyeRtReset = true;   // RTs may be recreated with the map: drop the per-eye copies (SkyWaterPerEye)
@@ -3943,6 +4051,12 @@ void VR::OnLevelInit(const char* newmap)
     m_EngineFovStableValue = 0.f;
     m_EngineFovStableSinceMs = 0;
     m_EngineZoomAltFireMs = 0;
+    static bool s_archives = false;
+    if (m_GameplayEligible && !s_archives)
+    {
+        s_archives = true;
+        std::thread([] { BmHands::OpenPickupArchives(); }).detach();
+    }
     Game::logMsg("LevelInit map=%s eligible=%d", m_CurrentMapName.c_str(), m_GameplayEligible ? 1 : 0);
     bmvr::session::Line("level").Str("map", m_CurrentMapName.c_str()).Bool("gameplay", m_GameplayEligible);
     ResetDevCheatRows();
@@ -4148,6 +4262,7 @@ void VR::TickPhaseDump()
 
 void VR::OnLevelShutdown()
 {
+    hevr::deathGibs.reset();
     RestoreGodRaySamples();
     m_GameplayEligible = false;
     bmvr::SetGameplayWorldRts(false);
@@ -7470,6 +7585,8 @@ void VR::FollowRideYaw(float engineYaw)
         || m_FirstCmdYawPending || m_ScriptedCamActive || !std::isfinite(engineYaw))
         return;
     const float delta = WrapYaw(engineYaw - m_LastGameplayCmdYaw);
+    if (bmvr::g_TramTrace >= 1.f)
+        Game::logMsg("TramTrace cmd engine %.3f sent %.3f delta %.3f", engineYaw, m_LastGameplayCmdYaw, delta);
     if (fabsf(delta) < 0.01f || fabsf(delta) > 10.f || (m_YawSyncTicks > 0 && fabsf(delta) >= 1.f))
         return;
     // Smoothed: the next commands send the view yaw without the part still
@@ -7905,6 +8022,8 @@ void VR::ProcessInput()
     DrainRideYaw(deltaMs);
 
     const bool paused = SehIsPaused(m_Game->m_EngineClient);
+    if (paused || PauseUiActive())
+        m_Roomscale.pauseSeen.store(true);
 
     RefreshActiveWeaponModel();
     // Off the game thread (MulticoreMode Present): the game thread's
@@ -8038,7 +8157,9 @@ void VR::ProcessInput()
         if (satchelHands)
         {
             satchelThrow = leftUse;
-            leftUse = LeftSupportGripValue() > 0.6f;
+            // (The grip itself: with a prop in that hand it is what holds it. The bag waits meanwhile.)
+            leftUse = PhysicalGripValue(GunHandIsLeft() ? 1 : 0) > 0.6f;
+            satchelThrow = satchelThrow && !HandHoldsProp(!bmvr::g_LeftHanded);
         }
         // The settings panel takes trigger, Cross and Circle (reload / alt-fire).
         // They stay blocked after it (or the weapon menu) closes until they
@@ -8054,15 +8175,15 @@ void VR::ProcessInput()
         else if (!menuButtonHeld)
             s_menuButtonsLatched = false;
         const bool menuOwnsButtons = s_menuButtonsLatched;
-        // On a mounted gun (or reaching for one with the right hand) R2 holds
-        // the handles like L2, and secondary fire shoots the gun: the game
-        // fires it on IN_ATTACK only.
+        // A mounted gun is gripped by its handles; the triggers fire it.
         UpdateMountedGun();
-        // Gripped by its handles (PhysicalMountedGuns): the triggers fire it.
         const int gunPins = m_GunPins.load(std::memory_order_acquire);
-        const bool gunGripRight = m_OnGun || m_GunRightNear || gunPins != 0;
+        const bool gunGripRight = m_OnGun || gunPins != 0;
+        // A trigger that was a grip (empty hands) does not fire the weapon that comes out meanwhile.
+        static bool s_gripTrigger = false;
+        s_gripTrigger = primaryHeld && (emptyHands || s_gripTrigger);
         static bool s_detWas = false;
-        if (!menuOwnsButtons && primaryHeld && !emptyHands && !IsCrowbarEquipped() && !gunGripRight)
+        if (!menuOwnsButtons && primaryHeld && !emptyHands && !IsCrowbarEquipped() && !gunGripRight && !s_gripTrigger)
         {
             buttons |= satchelHands ? IN_ATTACK2 : IN_ATTACK;
             if (satchelHands)
@@ -8087,7 +8208,8 @@ void VR::ProcessInput()
         // the gun filters); never IN_ATTACK2 there, that drops the prop.
         // The grab controller ticking = a prop is carried, whatever FL_ONTRAIN says: real
         // train controls carry nothing, and Blue Shift sets that bit away from trains.
-        const bool carrying = m_GrabLatched && GrabControllerRecentlyActive() && !m_OnGun;
+        // With the weapon out, alt-fire is the weapon's.
+        const bool carrying = m_GrabLatched && GrabControllerRecentlyActive() && !m_OnGun && !GunInHand();
         static bool s_carryAltWas = false;
         const bool carryAlt = !menuOwnsButtons && carrying && PressedDigitalAction(m_ActionSecondaryAttack);
         if (carryAlt && !s_carryAltWas)
@@ -8100,28 +8222,19 @@ void VR::ProcessInput()
         }
         // Held on after the throw: no alt-fire for the gun until released.
         s_carryAltWas = carryAlt || (s_carryAltWas && PressedDigitalAction(m_ActionSecondaryAttack));
-        // First mounted gun of a game start: name the player's alt-fire button
-        // (user 2026-11-26: players miss gun fire). The carried-prop "ALT-FIRE =
+        // First mounted gun of a game start: name the fire button (user
+        // 2026-11-26: players miss gun fire). The carried-prop "ALT-FIRE =
         // THROW" hint is gone (user 2026-12-08: props are thrown by hand now);
-        // UsageHint::CarryThrow stays for the hint memory file's order.
         static bool s_gunHintWas = false;
-        static constexpr const char* kAltFireUnbound = "Set alt-fire in the VR menu, CONTROLS tab.";
-        if (m_OnGun && !s_gunHintWas)
+        const bool gunHeld = m_OnGun && gunPins != 0;
+        if (gunHeld && !s_gunHintWas)
         {
-            char hint[32]{};
-            const bool bound = BoundButtonHint(gunPins ? bmvr::BindAction::Fire : bmvr::BindAction::AltFire,
-                gunPins ? "TRIGGER" : "ALT-FIRE", "FIRE", hint, sizeof(hint)) || gunPins != 0;
-            if (!bound)
-                strncpy_s(hint, "FIRE = UNBOUND", _TRUNCATE);
-            ShowUsageHint(UsageHint::MountedFire, hint, 2, bound ? nullptr : kAltFireUnbound);
+            char hint[64]{};
+            BoundButtonPhrase(bmvr::BindAction::Fire, "TRIGGER", "FIRE", hint, sizeof(hint));
+            ShowUsageHint(UsageHint::MountedFire, hint, 2, nullptr);
         }
-        s_gunHintWas = m_OnGun;
-        if (!menuOwnsButtons && m_OnGun)
-        {
-            if (PressedDigitalAction(m_ActionSecondaryAttack))
-                buttons |= IN_ATTACK;
-        }
-        else if (!menuOwnsButtons && !emptyHands && !gunPins && !s_carryAltWas && PressedDigitalAction(m_ActionSecondaryAttack))
+        s_gunHintWas = gunHeld;
+        if (!menuOwnsButtons && !m_OnGun && !emptyHands && !gunPins && !s_carryAltWas && PressedDigitalAction(m_ActionSecondaryAttack))
             buttons |= IN_ATTACK2;
         // Held by the handles: either trigger fires. One already down when the
         // hand closed on the handle counts from its next pull.
@@ -8201,6 +8314,9 @@ void VR::ProcessInput()
         // Hold to hold a pickup; release pulses a second Use to drop.
         m_UseFireHeld = (buttons & (IN_ATTACK | IN_ATTACK2)) != 0;
         bool rightUse = !menuOwnsButtons && (emptyHands || gunGripRight) && primaryHeld;
+        // From here on left and right are the real hands. The satchel's Use is the off hand's grip.
+        if (satchelHands ? bmvr::g_LeftHanded : UseFireSwapped())
+            std::swap(leftUse, rightUse);
         // Hands-only ladders: on / climbing / mounting a ladder the triggers
         // are no Use at all. A whole-hand squeeze on a rung also pulls the
         // trigger; f05009d dropped that IN_USE for the game, but the Use grab
@@ -8208,7 +8324,7 @@ void VR::ProcessInput()
         // instead of the ladder's vertical view, and HL2's ladder move then
         // floated the player off toward a dismount (user 2026-11-20: pushed
         // off after a couple of rungs, the hand left its rung).
-        if (bmvr::g_PhysicalLadders && !bmvr::g_LadderStickClimb
+        if (bmvr::LaddersByHand() && !bmvr::LaddersByStick()
             && (m_LadderActive.load(std::memory_order_acquire)
                 || (m_Game && m_Game->LocalPlayerMoveType() == 9)))
         {
@@ -8218,14 +8334,25 @@ void VR::ProcessInput()
             s_ladderUseLogged = leftUse || rightUse;
             leftUse = rightUse = false;
         }
-        // Hands gripping a mounted gun are its Use, not the triggers.
+        // Hands gripping a mounted gun are its Use, not the triggers. A trigger
+        // never takes the gun (hands only, user 2026-12-23), and one still down
+        // as the hands let go does not keep it.
+        static bool s_gunUseOff = false;
         if (gunPins)
         {
             leftUse = (gunPins & 1) != 0;
             rightUse = (gunPins & 2) != 0;
+            s_gunUseOff = true;
         }
-        m_GunHeldLeft = leftUse;
-        m_GunHeldRight = rightUse;
+        else if (leftUse || rightUse)
+        {
+            if (m_OnGun || (leftUse && HandAtMountedGun(0)) || (rightUse && HandAtMountedGun(1)))
+                s_gunUseOff = true;
+            if (s_gunUseOff)
+                leftUse = rightUse = false;
+        }
+        else
+            s_gunUseOff = false;
         // Any hand on the gun is one Use hold, on the hand that latched it: as
         // a "free hand" the second one sent the gun its own Use, and letting go
         // of the first got off with the other still holding.
@@ -8234,7 +8361,12 @@ void VR::ProcessInput()
             leftUse = m_GrabHandLeft;
             rightUse = !m_GrabHandLeft;
         }
-        UpdateUseGrab(buttons, leftUse, rightUse);
+        {
+            bool leftFree = leftUse, rightFree = rightUse;
+            UpdateSecondProp(leftFree, rightFree);
+            if (!UpdateHeavyProps(leftFree, rightFree))
+                UpdateUseGrab(buttons, leftFree, rightFree);
+        }
         if (!menuOwnsButtons && PressedDigitalAction(m_ActionReload))
             buttons |= IN_RELOAD;
         {
@@ -8315,6 +8447,7 @@ void VR::ProcessInput()
     m_TriggerBeforeMagFilter.store((buttons & IN_ATTACK) != 0, std::memory_order_release);
     UpdateMagReload(buttons);
     UpdateGrenadePin(buttons);
+    UpdateWorldHint();
     UpdateSnarkThrow(buttons);
     m_HeldButtons.store(buttons, std::memory_order_release);
 
@@ -8388,7 +8521,7 @@ void VR::ProcessInput()
             // time; the touch flag alone missed those presses).
             constexpr DWORD kLadderFlashWaitMs = 100;
             const unsigned long long nearMs = m_LadderNearMs.load(std::memory_order_relaxed);
-            const bool nearLadder = !squareFlash && bmvr::g_PhysicalLadders && nearMs != 0
+            const bool nearLadder = !squareFlash && bmvr::LaddersByHand() && nearMs != 0
                 && GetTickCount64() - nearMs < 1500;
             bool flashGo = !paused && !m_GameUiVisible && !s_flashLatched && !rightGripGrab && (nowTick - s_flashImpulseMs) > 300;
             if (rightGripGrab)
@@ -9122,6 +9255,36 @@ Vector VR::GunHandPointAbs(const Vector& body) const
     return GetRightControllerAbsPos(body);
 }
 
+Vector VR::UseHandPointAbs(bool left, const Vector& body) const
+{
+    if (left)
+        return GetLeftControllerAbsPos(body);
+    if (!bmvr::g_LeftHanded)
+        return GunHandPointAbs(body);
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    return ControllerTrackingToWorld(body, m_PhysicalRightPosAbs);
+}
+
+QAngle VR::UseHandAngle(bool left) const
+{
+    if (left)
+        return GetLeftControllerAbsAngle();
+    if (!bmvr::g_LeftHanded)
+        return GetRightControllerAbsAngle();
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    return m_PhysicalRightAngAbs;
+}
+
+bool VR::UseHandTracked(bool left) const
+{
+    return left ? m_LeftControllerTrackingValid : bmvr::g_LeftHanded ? m_PhysicalRightTrackingValid : m_RightControllerTrackingValid;
+}
+
+bool VR::UseFireSwapped() const
+{
+    return m_ButtonMapper.ActionHand(bmvr::BindAction::Use) == 1 && m_ButtonMapper.ActionHand(bmvr::BindAction::Fire) == 0;
+}
+
 Vector VR::GetLeftControllerAbsPos(const Vector& eyePosition) const
 {
     std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
@@ -9284,7 +9447,7 @@ QAngle VR::GetAimAngles() const
 
 QAngle VR::GetUseAimAngles() const
 {
-    QAngle aim = UseFollowsLeftHand() ? GetLeftControllerAbsAngle() : GetRightControllerAbsAngle();
+    QAngle aim = UseHandAngle(UseFollowsLeftHand());
     if (aim.x > 180.f) aim.x -= 360.f;
     if (aim.x < -180.f) aim.x += 360.f;
     if (aim.x > 89.f) aim.x = 89.f;
@@ -9481,7 +9644,7 @@ bool VR::PhysicalLadderStep(PhysicalLadderCmd& out)
         m_LadderTouch[0].store(false, std::memory_order_release);
         m_LadderTouch[1].store(false, std::memory_order_release);
     };
-    if (!bmvr::g_PhysicalLadders || !m_Game)
+    if (!bmvr::LaddersByHand() || !m_Game)
     {
         s_climbHand = -1;
         s_mountUntil = 0;
@@ -9944,7 +10107,7 @@ bool VR::PhysicalLadderStep(PhysicalLadderCmd& out)
     // within kTopHu of the top mount point, a moved stick (not back) runs
     // stick ladder mode for that tick: it climbs the rest and LadderMove's
     // auto-dismount takes the info_ladder_dismount the head faces, as with
-    // LadderStickClimb. Letting go up there steps off (one IN_USE with the
+    // LaddersBy. Letting go up there steps off (one IN_USE with the
     // level head view: dismount faced, else the nearest) instead of
     // dropping.
     constexpr float kTopHu = 40.f;
@@ -10167,12 +10330,12 @@ bool VR::PhysicalLadderStep(PhysicalLadderCmd& out)
     // On the ladder with no hand holding and nothing pending (a step-off
     // or Use exit the engine did not take, a mount some other way): hands
     // only, nothing holds the player there, so fall off once after 300 ms.
-    // Stick ladder mode (LadderStickClimb) keeps
+    // Stick ladder mode (LaddersBy 1 / 2) keeps
     // hand-less climbing with the stick.
     {
         static ULONGLONG s_handlessSince = 0;
         static bool s_handlessTried = false;
-        if (onLadder && s_climbHand < 0 && !bmvr::g_LadderStickClimb)
+        if (onLadder && s_climbHand < 0 && !bmvr::LaddersByStick())
         {
             if (!s_handlessSince)
             {
@@ -10321,6 +10484,8 @@ bool VR::RoomscaleWish(Vector& wish, bool onLadder)
             why = "in the air";
         else if (TramLever::Pinned())          // a hand on a tram's lever: the body stays put
             why = "tram lever";
+        else if (RoomscaleGamePaused())
+            why = "game paused";
     }
     if (quiet != r.paused)
     {
@@ -10374,7 +10539,92 @@ bool VR::RoomscaleWish(Vector& wish, bool onLadder)
     return true;
 }
 
+bool VR::RoomscaleGamePaused() const
+{
+    // The menu does not set the engine's paused bit (WantPause3d), the settings panel's setpause does.
+    return PauseUiActive() || (m_Game && SehIsPaused(m_Game->m_EngineClient));
+}
+
+// Paused, the body cannot walk after the head, but the view hold went on moving the recenter point: a player who walked
+// off and came back stood beside their spot, and the body set out for it (user 2026-12-24). Now the hold's moves are
+// taken back on resuming; someone who comes back to another place in the room stands where they paused.
+void VR::RoomscalePauseBegin(bool paused)
+{
+    RoomscaleState& r = m_Roomscale;
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    if (!m_HmdOriginLatched || !m_HmdPoseValid || m_VRScale <= 0.f)
+    {
+        r.haveLast = r.inPause = false;
+        return;
+    }
+    auto offset = [&]() { return Vector(m_HmdPosAbs.x - m_HmdPosAbsZero.x, m_HmdPosAbs.y - m_HmdPosAbsZero.y, 0.f); };
+    // Recentered since the last frame (by the player, on resuming, a load): that is where they stand now.
+    const bool recentered = !r.haveLast || fabsf(m_HmdPosAbsZero.x - r.lastZero.x) + fabsf(m_HmdPosAbsZero.y - r.lastZero.y) > 0.01f;
+    if (recentered)
+    {
+        r.pauseShift = Vector(0.f, 0.f, 0.f);
+        r.lastOffset = r.pauseOffset = offset();
+    }
+    // A pause without a frame in between counts too.
+    if (!r.inPause && (paused || r.pauseSeen.exchange(false)))
+    {
+        r.inPause = true;
+        r.pauseOffset = r.lastOffset;
+        r.pauseShift = Vector(0.f, 0.f, 0.f);
+    }
+    if (r.inPause && !paused)
+    {
+        r.inPause = false;
+        r.pauseSeen.store(false);
+        const Vector held = offset();
+        m_HmdPosAbsZero.x -= r.pauseShift.x;
+        m_HmdPosAbsZero.y -= r.pauseShift.y;
+        const float room = bmvr::g_RoomscaleDeadzoneCm * 0.01f * m_VRScale;
+        const float was = r.pauseOffset.Length();
+        const bool elsewhere = offset().Length() > (was > room ? was : room);
+        if (elsewhere)
+        {
+            m_HmdPosAbsZero.x = m_HmdPosAbs.x - r.pauseOffset.x;
+            m_HmdPosAbsZero.y = m_HmdPosAbs.y - r.pauseOffset.y;
+        }
+        const float moved = (offset() - held).Length();
+        if (moved > 0.5f)
+            Game::logMsg("Roomscale: game resumed, view put back %.1f u (%s)", moved,
+                elsewhere ? "head at another place than at the pause" : "the hold's moves during the pause");
+    }
+    r.lastZero = m_HmdPosAbsZero;
+}
+
+void VR::RoomscalePauseEnd()
+{
+    RoomscaleState& r = m_Roomscale;
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    if (!m_HmdOriginLatched || !m_HmdPoseValid)
+        return;
+    if (r.inPause)
+    {
+        r.pauseShift.x += m_HmdPosAbsZero.x - r.lastZero.x;
+        r.pauseShift.y += m_HmdPosAbsZero.y - r.lastZero.y;
+    }
+    r.lastZero = m_HmdPosAbsZero;
+    r.lastOffset = Vector(m_HmdPosAbs.x - m_HmdPosAbsZero.x, m_HmdPosAbs.y - m_HmdPosAbsZero.y, 0.f);
+    r.haveLast = true;
+}
+
 void VR::RoomscaleFollow(const Vector& viewOrigin)
+{
+    if (!bmvr::g_Roomscale)
+    {
+        m_Roomscale.haveLast = m_Roomscale.inPause = false;
+        RoomscaleFollowBody(viewOrigin);
+        return;
+    }
+    RoomscalePauseBegin(RoomscaleGamePaused());
+    RoomscaleFollowBody(viewOrigin);
+    RoomscalePauseEnd();
+}
+
+void VR::RoomscaleFollowBody(const Vector& viewOrigin)
 {
     RoomscaleState& r = m_Roomscale;
     // The player's own (render-interpolated) origin: the view origin passed
@@ -10495,6 +10745,7 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
         if (add.x != 0.f || add.y != 0.f)
         {
             shiftZero(add * -1.f, "closer");
+            r.viewHeld += add * -1.f;
             h = headOffset();
         }
     }
@@ -10562,6 +10813,7 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
     if (hl > limit)
     {
         shiftZero(h * (1.f - limit / hl), "hold");
+        r.viewHeld += h * (1.f - limit / hl);
         r.clampedUnits += hl - limit;
     }
     if ((r.followedUnits + r.clampedUnits > 0.5f || r.leanUnits > 0.5f) && now - r.lastLogMs > 5000)
@@ -10576,6 +10828,23 @@ void VR::RoomscaleFollow(const Vector& viewOrigin)
         r.leanBlocked = false;
         r.lastLogMs = now;
     }
+}
+
+namespace
+{
+    // What stops a lean toward a control: not a lever's or plunger's invisible box, which can be far larger
+    // than what is drawn (bm_c4a2b's plungers: 63 u tall, to the eyes; user 2026-12-24: could not get close).
+    class CloserFilter : public CTraceFilterSkipSelf
+    {
+    public:
+        CloserFilter(C_BaseEntity* player, const VR* vr) : CTraceFilterSkipSelf(player, 0), m_Vr(vr) {}
+        bool ShouldHitEntity(IHandleEntity* ent, int mask) override
+        {
+            return CTraceFilterSkipSelf::ShouldHitEntity(ent, mask) && !m_Vr->IsLeverBox(ent);
+        }
+    private:
+        const VR* m_Vr;
+    };
 }
 
 Vector VR::RoomscaleCloserStep(const Vector& body, const Vector& viewOrigin, const Vector& h, const Vector& vel, bool haveVel, float yaw)
@@ -10606,10 +10875,11 @@ Vector VR::RoomscaleCloserStep(const Vector& body, const Vector& viewOrigin, con
     {
         dir = dir * (1.f / push);
         C_BaseEntity* player = m_Game->GetClientEntity(m_Game->m_EngineClient->GetLocalPlayer());
-        CTraceFilterSkipSelf filter(player, 0);
+        CTraceFilterSkipSelf all(player, 0);
+        CloserFilter noBoxes(player, this);
         // A thin box at desk height (18..42 u up) from the middle of the body.
         const Vector start(body.x, body.y, body.z + 30.f);
-        auto trace = [&](const Vector& d, float dist, CGameTrace& tr) {
+        auto trace = [&](const Vector& d, float dist, CGameTrace& tr, CTraceFilter& filter) {
             tr.fraction = 1.f;
             tr.startsolid = tr.allsolid = false;
             Ray_t ray;
@@ -10620,23 +10890,44 @@ Vector VR::RoomscaleCloserStep(const Vector& body, const Vector& viewOrigin, con
         // The player's box (16 u each way, never turned) touches within 23 u.
         constexpr float kReachHu = 27.f;
         CGameTrace hit{}, face{};
-        if (trace(dir, kReachHu, hit))
+        // A plunger's machine is a turned box: straight at its middle, not at the face the body touches.
+        Vector toPlunger{};
+        const bool plunger = PlungerAhead(body, dir, toPlunger);
+        if (plunger)
+            dir = toPlunger;
+        if (trace(dir, kReachHu, hit, all))
         {
-            Vector in(-hit.plane.normal.x, -hit.plane.normal.y, 0.f);
+            Vector in = plunger ? dir : Vector(-hit.plane.normal.x, -hit.plane.normal.y, 0.f);
             const float flat = in.Length();
             if (flat > 0.7f)
             {
                 in = in * (1.f / flat);
                 // Pushed at squarely enough. The body may still be walking: only the speed it loses is made up.
                 const float bodyIn = vel.x * in.x + vel.y * in.y;
-                if (in.Dot(dir) > 0.5f && bodyIn > -15.f && trace(in, kReachHu, face))
+                if (in.Dot(dir) > 0.5f && bodyIn > -15.f && trace(in, kReachHu, face, all))
                 {
                     // Closer with a control ahead to reach than at a plain railing or window (user 2026-12-22).
                     float usableDist = 0.f;
                     const int usable = bmvr::g_RoomscaleCloserUseM > 0.f
                         ? UsableAhead(body, in, bmvr::g_RoomscaleCloserUseM * m_VRScale, usableDist) : 0;
                     const float gap = (usable ? bmvr::g_RoomscaleCloserGapCm : bmvr::g_RoomscaleCloserPlainGapCm) * 0.01f * m_VRScale;
-                    const float want = face.fraction * kReachHu - gap;
+                    float reach = face.fraction * kReachHu;
+                    // A lever's or plunger's invisible box keeps the body off, not the head: up to the control in the
+                    // middle of it, or to what really stands in there.
+                    auto* faceEnt = reinterpret_cast<C_BaseEntity*>(face.m_pEnt);
+                    Vector middle{};
+                    if (IsLeverBox(faceEnt) && m_Game->GetEntityAbsOrigin(faceEnt, middle))
+                    {
+                        constexpr float kHandleHu = 4.f;   // half a plunger's bar
+                        constexpr float kDeepestHu = 45.f;
+                        CGameTrace inside{};
+                        float free = (middle.x - body.x) * in.x + (middle.y - body.y) * in.y - kHandleHu;
+                        free = (std::min)(free, kDeepestHu);
+                        if (free > reach && trace(in, free, inside, noBoxes))
+                            free *= inside.fraction;
+                        reach = (std::max)(reach, free);
+                    }
+                    const float want = reach - gap;
                     const float have = h.x * in.x + h.y * in.y;
                     // Low only: a head-sized box must get well past the face (a wall keeps its distance).
                     const Vector past = in * (want + gap + 8.f);   // from above the body: LeanFree starts at head - past
@@ -10659,8 +10950,9 @@ Vector VR::RoomscaleCloserStep(const Vector& body, const Vector& viewOrigin, con
                         {
                             static int s_logs = 0;
                             if (s_logs++ < 60)
-                                Game::logMsg("Roomscale: closer to a low obstacle %.1f u from the body: view %.1f -> %.1f u ahead of it (control %d, %.0f u away)",
-                                    want + gap, have, want, usable, usableDist);
+                                Game::logMsg("Roomscale: closer to a low obstacle %.1f u from the body: view %.1f -> %.1f u ahead of it (control %d, %.0f u away) body (%.0f %.0f %.0f) hit %s",
+                                    want + gap, have, want, usable, usableDist, body.x, body.y, body.z,
+                                    face.m_pEnt ? m_Game->GetEntityClientClassName(reinterpret_cast<C_BaseEntity*>(face.m_pEnt)) : "?");
                         }
                     }
                 }
@@ -10705,7 +10997,7 @@ float VR::RoomscaleLeanFree(const Vector& headWorld, const Vector& h, float want
     Vector start = headWorld - h;
     const Vector end = start + dir * want;
     C_BaseEntity* player = m_Game->GetClientEntity(m_Game->m_EngineClient->GetLocalPlayer());
-    CTraceFilterSkipSelf filter(player, 0);
+    CloserFilter filter(player, this);
     CGameTrace tr{};
     tr.fraction = 1.f;
     tr.startsolid = false;
@@ -10802,6 +11094,11 @@ float VR::PhysicalCrouchViewOffset(float eyeZ)
     // Standing eye height (BM: 64), learnt while nothing asks for a duck.
     if (onGround && !ducked && !c.active && !c.otherDuck && eye > 40.f && eye < 80.f)
         c.standEye = eye;
+    if (onGround && ducked && eye >= 18.f && eye <= 35.f)
+    {
+        c.duckEye = c.duckEyeLearned ? std::min(c.duckEye, eye) : eye;
+        c.duckEyeLearned = true;
+    }
     float target = 0.f;
     if (c.owned)
     {
@@ -10927,7 +11224,7 @@ void VR::PhysicalLadderCentreHead(const Vector& body, ULONGLONG now, float dt)
         }
     }
     v.lastActiveMs = now;
-    if (!v.centreStartMs || !bmvr::g_PhysicalLadders || !bmvr::g_LadderCentreHead || body.LengthSqr() <= 1.f)
+    if (!v.centreStartMs || !bmvr::LaddersByHand() || !bmvr::g_LadderCentreHead || body.LengthSqr() <= 1.f)
         return;
     constexpr ULONGLONG kWindowMs = 700;
     const bool last = now - v.centreStartMs >= kWindowMs;
@@ -11005,7 +11302,7 @@ Vector VR::PhysicalLadderViewShift(const Vector& body)
     constexpr float kBaseMax = 8.f;
     constexpr float kStdRungHu = 24.f;
     float maxShift = kBaseMax;
-    if (v.active && bmvr::g_PhysicalLadders && bmvr::g_LadderBodyFollowsArms && body.LengthSqr() > 1.f)
+    if (v.active && bmvr::LaddersByHand() && bmvr::g_LadderBodyFollowsArms && body.LengthSqr() > 1.f)
     {
         Vector eye{};
         {
@@ -11461,12 +11758,10 @@ void VR::ShootOriginBackToHand(Vector& origin) const
 bool VR::TryGetVrUseOrigin(Vector& origin) const
 {
     const bool left = UseFollowsLeftHand();
-    if (left && !m_LeftControllerTrackingValid)
-        return false;
-    if (!left && !m_RightControllerTrackingValid)
+    if (!UseHandTracked(left))
         return false;
     Vector body = BodyOrigin();
-    origin = left ? GetLeftControllerAbsPos(body) : GetRightControllerAbsPos(body);
+    origin = left || bmvr::g_LeftHanded ? UseHandPointAbs(left, body) : GetRightControllerAbsPos(body);
     return origin.LengthSqr() > 1.f;
 }
 
@@ -11506,7 +11801,6 @@ void VR::UpdateMountedGun()
 {
     const bool wasOnGun = m_OnGun;
     m_OnGun = false;
-    m_GunRightNear = false;
     if (!m_Game || !m_GameplayEligible)
     {
         m_GunAimBaseValid = false;
@@ -11527,13 +11821,7 @@ void VR::UpdateMountedGun()
     const char* useModel = useEnt ? m_Game->GetEntityModelName(useEnt) : nullptr;
     Vector useOrigin{};
     const bool useIsBrush = useModel && useModel[0] == '*' && m_Game->LocalPlayerAbsOrigin(useOrigin);
-    Vector hand{};
-    Vector body = BodyOrigin();
-    const bool haveHand = m_RightControllerTrackingValid && body.LengthSqr() > 1.f
-        && (hand = GunHandPointAbs(body)).LengthSqr() > 1.f;
-    // Mount to hand: the handles sit about 20 units behind it.
     constexpr float kUseNearProp = 128.f;
-    constexpr float kHandReach = 30.f;
     for (int i = 0; i < n; ++i)
     {
         C_BaseEntity* prop = m_Game->GetClientEntity(props[i]);
@@ -11548,11 +11836,7 @@ void VR::UpdateMountedGun()
             m_GunPropIndex = props[i];
             break;
         }
-        if (haveHand && (hand - pivot).LengthSqr() < kHandReach * kHandReach)
-            m_GunRightNear = true;
     }
-    if (m_OnGun)
-        m_GunRightNear = false;
     if (m_OnGun != wasOnGun)
     {
         static int s_gunLog;
@@ -11568,16 +11852,26 @@ void VR::UpdateMountedGun()
 
 void VR::MountedGunFrame()
 {
-    if (m_Game && bmvr::g_PhysicalMountedGuns)
+    if (m_Game)
         MountedGun::Frame(m_Game, BodyOrigin(), m_GameplayEligible);
+}
+
+// A hand (0 left, 1 right) where a gun's handles can be gripped.
+bool VR::HandAtMountedGun(int hand)
+{
+    MountedGun::Pose gun;
+    const Vector body = BodyOrigin();
+    if (!MountedGun::Now(gun) || body.LengthSqr() <= 1.f)
+        return false;
+    return gun.Near(UseHandPointAbs(hand == 0, body), 16.f);
 }
 
 bool VR::MountedGunAim(QAngle& out)
 {
     if (!m_Game)
         return false;
-    // Held by its handles (PhysicalMountedGuns): the gun as drawn gives the
-    // real pivot and barrel, so the handles go with the hands one to one.
+    // Held by its handles: the gun as drawn gives the real pivot and barrel,
+    // so the handles go with the hands one to one.
     const int pins = m_GunPins.load(std::memory_order_acquire);
     MountedGun::Pose held;
     const bool byHandles = pins != 0 && MountedGun::Now(held);
@@ -11601,19 +11895,12 @@ bool VR::MountedGunAim(QAngle& out)
     if (!m_OnGun)
         return false;
     C_BaseEntity* prop = m_Game->GetClientEntity(m_GunPropIndex);
-    Vector pivot{};
-    QAngle pivotAngles{};
-    const bool haveAttach = !byHandles && prop && m_Game->GetEntityAttachment(prop, "aimrotation", pivot, pivotAngles);
-    if (byHandles)
-        pivot = held.pivot;
-    else if (!haveAttach && !(prop && m_Game->GetEntityAbsOrigin(prop, pivot)))
-        return false;
-    // The hands on the handles: those holding a trigger, both = their midpoint.
+    // The hands on the handles, both = their midpoint.
     Vector body = BodyOrigin();
     if (body.LengthSqr() <= 1.f)
         return false;
-    const bool left = (byHandles ? (pins & 1) != 0 : m_GunHeldLeft) && m_LeftControllerTrackingValid;
-    const bool right = byHandles ? (pins & 2) != 0 && m_PhysicalRightTrackingValid : m_GunHeldRight && m_RightControllerTrackingValid;
+    const bool left = byHandles && (pins & 1) != 0 && m_LeftControllerTrackingValid;
+    const bool right = byHandles && (pins & 2) != 0 && m_PhysicalRightTrackingValid;
     if (!left && !right)
     {
         // Between letting go and the game taking the player off the gun.
@@ -11622,8 +11909,8 @@ bool VR::MountedGunAim(QAngle& out)
         out = m_GunLastAim;
         return true;
     }
+    const Vector pivot = held.pivot;
     Vector hands{};
-    if (byHandles)
     {
         // The controllers themselves, as the grab and the gloves go by them.
         std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
@@ -11635,58 +11922,32 @@ bool VR::MountedGunAim(QAngle& out)
             hands = left ? (hands + r) * 0.5f : r;
         }
     }
-    else if (left)
-        hands = GetLeftControllerAbsPos(body);
-    if (right && !byHandles)
-        hands = left ? (hands + GunHandPointAbs(body)) * 0.5f : GunHandPointAbs(body);
     Vector push = pivot - hands;
     if (VectorNormalize(push) <= 0.01f)
         return false;
     QAngle handAngles{};
     QAngle::VectorAngles(push, handAngles);
-    const int handMask = (left ? 1 : 0) | (right ? 2 : 0) | (byHandles ? 4 : 0);
+    const int handMask = (left ? 1 : 0) | (right ? 2 : 0);
     if (!m_GunAimBaseValid || handMask != m_GunAimHands)
     {
         // A new hold (or a hand added / let go): the barrel stays where it
         // points, only hand movement from here on turns it.
-        Vector muzzle{};
-        QAngle unused{};
-        Vector barrel{};
-        if (byHandles)
-            QAngle::VectorAngles(held.back * -1.f, m_GunBarrelBase);
-        else if (prop && m_Game->GetEntityAttachment(prop, "muzzle", muzzle, unused)
-            && (barrel = muzzle - pivot, VectorNormalize(barrel) > 0.01f))
-            QAngle::VectorAngles(barrel, m_GunBarrelBase);
-        else if (m_GunAimBaseValid)
-            m_GunBarrelBase = m_GunLastAim;
-        else
-        {
-            // No muzzle attachment on the client (50cal prop, 2026-11-01):
-            // the barrel points away from the hands, level. The hands are
-            // above the mount, so their own pitch would tip it ~25 deg down.
-            m_GunBarrelBase = handAngles;
-            m_GunBarrelBase.x = 0.f;
-        }
+        QAngle::VectorAngles(held.back * -1.f, m_GunBarrelBase);
         m_GunHandBase = handAngles;
         m_GunAimHands = handMask;
         m_GunAimBaseValid = true;
-        Game::logMsg("Mounted gun hold: hands %s, pivot (%.0f,%.0f,%.0f)%s, barrel yaw %.1f pitch %.1f",
+        Game::logMsg("Mounted gun hold: hands %s, pivot (%.0f,%.0f,%.0f), barrel yaw %.1f pitch %.1f",
             left && right ? "both" : (left ? "left" : "right"), pivot.x, pivot.y, pivot.z,
-            byHandles ? " by the handles" : haveAttach ? "" : " (prop origin)", m_GunBarrelBase.y, m_GunBarrelBase.x);
+            m_GunBarrelBase.y, m_GunBarrelBase.x);
     }
     auto wrap = [](float a) {
         while (a > 180.f) a -= 360.f;
         while (a < -180.f) a += 360.f;
         return a;
     };
-    // MountedGunGain > 1: the barrel turns further than the hands swing, so
-    // aiming low/high or far sideways needs less reach (the handle leads the
-    // hand instead of staying in it).
-    // By the handles: one to one, the handle is in the hand.
-    const float gain = byHandles ? 1.f : std::clamp(bmvr::g_MountedGunGain, 0.5f, 4.f);
     QAngle wanted{};
-    wanted.x = wrap(m_GunBarrelBase.x) + gain * wrap(handAngles.x - m_GunHandBase.x);
-    wanted.y = wrap(m_GunBarrelBase.y + gain * wrap(handAngles.y - m_GunHandBase.y));
+    wanted.x = wrap(m_GunBarrelBase.x) + wrap(handAngles.x - m_GunHandBase.x);
+    wanted.y = wrap(m_GunBarrelBase.y + wrap(handAngles.y - m_GunHandBase.y));
     wanted.z = 0.f;
     if (wanted.x > 89.f) wanted.x = 89.f;
     if (wanted.x < -89.f) wanted.x = -89.f;
@@ -11721,19 +11982,9 @@ bool VR::MountedGunAim(QAngle& out)
     {
         s_aimLogMs = now;
         ++s_aimLog;
-        Vector muzzle{};
-        QAngle unused{};
-        float barrelYaw = 0.f, barrelPitch = 0.f;
-        Vector barrel{};
-        if (byHandles ? (barrel = held.back * -1.f, true)
-            : prop && m_Game->GetEntityAttachment(prop, "muzzle", muzzle, unused)
-                && (barrel = muzzle - pivot, VectorNormalize(barrel) > 0.01f))
-        {
-            QAngle b{};
-            QAngle::VectorAngles(barrel, b);
-            barrelYaw = wrap(b.y);
-            barrelPitch = wrap(b.x);
-        }
+        QAngle b{};
+        QAngle::VectorAngles(held.back * -1.f, b);
+        const float barrelYaw = wrap(b.y), barrelPitch = wrap(b.x);
         Game::logMsg("Mounted gun aim: hands yaw %.1f pitch %.1f (hold %.1f %.1f) -> wanted yaw %.1f pitch %.1f, sent yaw %.1f pitch %.1f, barrel now yaw %.1f pitch %.1f",
             wrap(handAngles.y), wrap(handAngles.x), wrap(m_GunHandBase.y), wrap(m_GunHandBase.x),
             wanted.y, wanted.x, wrap(aim.y), aim.x, barrelYaw, barrelPitch);
@@ -11797,12 +12048,12 @@ int VR::HandAimEntityIndex(bool left, C_BaseEntity** outEnt)
     if (outEnt)
         *outEnt = nullptr;
     if (!m_Game || !m_Game->m_EngineTrace || !m_Game->m_EngineClient || !m_Game->m_ClientEntityList
-        || !(left ? m_LeftControllerTrackingValid : m_RightControllerTrackingValid))
+        || !UseHandTracked(left))
         return 0;
     Vector body = BodyOrigin();
-    const Vector hand = left ? GetLeftControllerAbsPos(body) : GunHandPointAbs(body);
+    const Vector hand = UseHandPointAbs(left, body);
     Vector fwd{};
-    QAngle::AngleVectors(left ? GetLeftControllerAbsAngle() : GetRightControllerAbsAngle(), &fwd, nullptr, nullptr);
+    QAngle::AngleVectors(UseHandAngle(left), &fwd, nullptr, nullptr);
     if (hand.LengthSqr() <= 1.f || VectorNormalize(fwd) <= 0.01f)
         return 0;
     constexpr float kBehind = 8.f, kReach = 64.f, kHull = 3.f;
@@ -11912,7 +12163,7 @@ void VR::UpdateChargerHaptics()
         if (!tick[h])
             continue;
         Buzz(bmvr::haptics::Ev::ChargerTick, h == 0 ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
-        if (s_log < 6)
+        if (s_log < 60)
         {
             ++s_log;
             Game::logMsg("Charger haptic: %s hand, health %+d armor %+d", h == 0 ? "left" : "right", gainH, gainA);
@@ -11948,7 +12199,8 @@ void VR::UpdateUseGrab(uint32_t& buttons, bool leftUse, bool rightUse)
         {
             if (!pressed[s])
                 s_pickLock[s] = false;
-            else if (!s_was[s] && PickupOnUsePress(s == 0))
+            else if (!s_was[s] && !(m_GrabLatched && m_UseWasHeld && m_GrabHandLeft == (s == 0))   // that hand has a prop already (vr_heavy_props.cpp)
+                && m_SecondPassOn != s && PickupOnUsePress(s == 0))
                 s_pickLock[s] = true;
             s_was[s] = pressed[s];
         }
@@ -12061,6 +12313,8 @@ void VR::UpdateUseGrab(uint32_t& buttons, bool leftUse, bool rightUse)
 
     if (useHeld)
     {
+        if (!m_UseWasHeld)
+            m_UseDropRetries = 0;   // pressed again before the drop went through: quick presses used the tries up, the prop stayed
         m_UseDropGapUntilMs = 0.0;
         m_UseDropPulseUntilMs = 0.0;
         m_UseDropClassifyUntilMs = 0.0;
@@ -12160,6 +12414,14 @@ void VR::UpdateUseGrab(uint32_t& buttons, bool leftUse, bool rightUse)
         if (heldProp || GrabControllerActiveAfter(m_UseDropPulseEndTick + kGrabLagMs))
         {
             Game::logMsg("Use drop pulse missed, retry %d", m_UseDropRetries + 1);
+            // The press does not get through here: the server is asked directly.
+            if (m_UseDropRetries < 3 && AskServerDrop())
+            {
+                ++m_UseDropRetries;
+                m_UseDropPulseEndTick = GetTickCount64();
+                m_UseDropSettleUntilMs = now + 220.0;
+                return;
+            }
             startDropPulse();
             if (m_UseDropPulseUntilMs <= 0.0)
                 m_UseDropSettleUntilMs = 0.0;
@@ -12669,7 +12931,7 @@ void VR::SyncLadderUseOnly()
     // During a hand mount: 0, so walking in (the mount push) mounts like the
     // stick does, with one use press instead of repeated ones (each press
     // that finds nothing plays the deny sound, user 2026-11-19).
-    const int want = (bmvr::g_PhysicalLadders && !bmvr::g_LadderStickClimb
+    const int want = (bmvr::LaddersByHand() && !bmvr::LaddersByStick()
         && !m_LadderMountActive.load(std::memory_order_relaxed)) ? 1 : 0;
     if (want == s_sent && s_map == m_CurrentMapName)
         return;
@@ -12701,7 +12963,7 @@ void VR::FlushPendingGameUi()
         char cmd[512];
         while (L4D2VR_FakeHelperPopCommand(cmd, sizeof(cmd)))
         {
-            if (HandleRestoreCommand(cmd) || HandleAimCommand(cmd) || HandlePropWatchCommand(cmd))
+            if (HandleRestoreCommand(cmd) || HandleAimCommand(cmd) || HandleDoorCommand(cmd) || HandlePropWatchCommand(cmd))
                 continue;
             const bool ok = m_Game->ClientCmd_Unrestricted(cmd);
             Game::logMsg("fakehelper cmd '%s' ok=%d", cmd, ok ? 1 : 0);
@@ -15076,6 +15338,55 @@ bool VR::TryGetMeleeAim(Vector& origin, QAngle& angles) const
     return true;
 }
 
+// The first surface before maxDist that shots pass but eyes do not: terrain flagged "no ray collision" (only rays
+// skip it, so a thin box finds it) or a solid-looking prop with grate contents. Real grates and chain link do not count.
+bool VR::AimStopsAtSolidLooking(const Vector& origin, const Vector& dir, CTraceFilter* filter, float maxDist, Vector& hitPos) const
+{
+    const Vector half(0.1f, 0.1f, 0.1f);
+    float from = 0.f;
+    for (int step = 0; step < 4 && from < maxDist; ++step)
+    {
+        Ray_t ray;
+        ray.Init(origin + dir * from, origin + dir * maxDist, half * -1.f, half);
+        CGameTrace tr{};
+        m_Game->m_EngineTrace->TraceRay(ray, MASK_SHOT | CONTENTS_GRATE, filter, &tr);
+        if (tr.fraction >= 1.f)
+            return false;
+        const float dist = (tr.endpos - origin).Length();
+        bool terrain = false, prop = false;
+        BMVR_TRY
+        {
+            const char* name = tr.surface.name;
+            terrain = name && std::strcmp(name, "**displacement**") == 0;
+            prop = name && std::strcmp(name, "**studio**") == 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+        const bool grate = (tr.contents & CONTENTS_GRATE) != 0;
+        if (!tr.startsolid && (terrain || (prop && grate && bmvr::staticprops::IsSolidLookingGrate(tr.hitbox))))
+        {
+            // Ordinary terrain: the shot stops there too, its own trace is the exact one.
+            if (dist > maxDist - 2.f)
+                return false;
+            hitPos = tr.endpos;
+            static int s_log = 0;
+            if (s_log < 8)
+            {
+                ++s_log;
+                Game::logMsg("Aim marker: on %s that shots pass, at (%.0f %.0f %.0f), %.0f u from the muzzle (shot ends at %.0f u)",
+                    terrain ? "terrain" : "a prop", hitPos.x, hitPos.y, hitPos.z, dist, maxDist);
+            }
+            return true;
+        }
+        if (!grate)
+            return false;   // the shot stops here too
+        from = dist + 8.f;   // a see-through grate: look on behind it
+    }
+    return false;
+}
+
 void VR::UpdateAimCrosshair()
 {
     BMVR_PROF("vr UpdateAimCrosshair");
@@ -15171,7 +15482,11 @@ void VR::UpdateAimCrosshair()
     // The sky is a surface too: outdoors the dot hung in the air (user 2026-12-21). Counts as no hit,
     // the beam then fades out as it does into nothing.
     constexpr unsigned short kSurfSky = 0x2 | 0x4;   // SURF_SKY2D | SURF_SKY
-    const bool hit = tr.fraction < 1.f && !(tr.surface.flags & kSurfSky);
+    bool hit = tr.fraction < 1.f && !(tr.surface.flags & kSurfSky);
+    Vector hitPos = tr.endpos;
+    // Some terrain and the concrete fences let shots through although nobody can see through them: the hit is then
+    // behind them and the depth-tested dot was hidden (bm_c2a5f, user 2026-12-22). The marker stops there; the shot does not.
+    hit = AimStopsAtSolidLooking(origin, dir, &filter, hit ? (tr.endpos - origin).Length() : kMaxRangeHu, hitPos) || hit;
     if (bmvr::g_AimHitLog)
         LogAimHit(weaponKey, origin, dir, tr, player);
 
@@ -15183,7 +15498,7 @@ void VR::UpdateAimCrosshair()
         return;
     commit.stage = 9;
     m_AimShootAlong = (origin - pivot).Dot(f);
-    m_AimHitDist = hit ? (tr.endpos - origin).Length() - 1.5f : 0.f;
+    m_AimHitDist = hit ? (hitPos - origin).Length() - 1.5f : 0.f;
 
     if (wantBeam || bmvr::g_VrShootFromMuzzle)
     {
@@ -15210,7 +15525,7 @@ void VR::UpdateAimCrosshair()
     // Pull the reticle a hair off the surface it landed on. The overlay pass
     // draws without depth testing, so this is only to keep it from sinking into
     // geometry the glove pass does depth-test against.
-    m_AimCrosshairWorld = tr.endpos - dir * 1.5f;
+    m_AimCrosshairWorld = hitPos - dir * 1.5f;
     commit.cross = true;
 }
 
@@ -15610,9 +15925,7 @@ bool VR::AimDotWorldSprite(const Vector& viewOrigin, Vector& dot, float& halfSiz
     Vector beamA{}, beamB{};
     if (!AimOverlayPointsNow(beamA, beamB, dot))
         dot = m_AimCrosshairWorld;
-    float scale = bmvr::g_VrCrosshairScale;
-    if (!(scale > 0.05f) || scale > 8.f)
-        scale = 1.f;
+    const float scale = bmvr::AimDotScale(true);
     const float dist = (std::max)(4.f, (dot - viewOrigin).Length());
     // The overlay's radius: 0.25 u x scale, floored at 1.25 px per 1440 px of eye
     // height x scale, here as the angle that many pixels cover.
@@ -15622,6 +15935,23 @@ bool VR::AimDotWorldSprite(const Vector& viewOrigin, Vector& dot, float& halfSiz
     // x2.5: the glow texture's bright core is well inside the quad.
     halfSize = (std::max)(floorHu, 0.25f * scale) * 2.5f;
     return std::isfinite(dot.x) && std::isfinite(dot.y) && std::isfinite(dot.z) && std::isfinite(halfSize);
+}
+
+bool VR::AimBeamWorld(Vector& start, Vector& end, bool& hit, float& pixelAngle) const
+{
+    // Same hides as the overlay strip and the world dot.
+    if (!m_IsVREnabled || !bmvr::g_VrBeamWorld || !bmvr::AimLaserBeamOn() || !IsGameplayEligible() || !m_AimBeamValid
+        || m_ViewmodelBeamHidden.load(std::memory_order_relaxed) || SettingsPanelOpen() || WeaponMenuOpen() || GameArmsShown()
+        || (ViewmodelIsRpg() && RpgLaserActive()) || IsMenuUp())
+        return false;
+    Vector dot{};
+    if (!AimOverlayPointsNow(start, end, dot))
+        return false;
+    hit = m_AimBeamHit;
+    const float aspect = m_Aspect > 0.1f ? m_Aspect : 1.f;
+    const float tanHalfV = tanf(HorizontalFovForAspect(aspect) * 0.5f * 3.14159265f / 180.f) / aspect;
+    pixelAngle = 2.f * tanHalfV / (m_RenderHeight > 8 ? static_cast<float>(m_RenderHeight) : 1440.f);
+    return std::isfinite(start.x + start.y + start.z + end.x + end.y + end.z) && (end - start).LengthSqr() > 1.f;
 }
 
 // Four short red lines rotating around the laser point, about the size of
@@ -15901,6 +16231,25 @@ void VR::UpdateControllerTracking(const vr::TrackedDevicePose_t& hmdPose)
                     aimLeftHand ? L4D2VR_OPENXR_HAND_LEFT : L4D2VR_OPENXR_HAND_RIGHT].displayTime;
             RecordThrowPose(throwHand.pos, poseNs);
         }
+        // The second prop's hand (vr_second_prop.cpp).
+        if (const int second = SecondPropHand(); second >= 0 && (second == 0 ? physLeft : physRight).valid)
+            NoteSecondPropHand((second == 0 ? physLeft : physRight).pos, m_OpenXrHelperBridgeActive
+                ? m_OpenXrLastInputState.controllerPoses[second == 0 ? L4D2VR_OPENXR_HAND_LEFT : L4D2VR_OPENXR_HAND_RIGHT].displayTime : 0);
+    }
+    for (int h = 0; h < 2; ++h)
+    {
+        const Sample& hand = h == 0 ? physLeft : physRight;
+        if (!hand.valid)
+            continue;
+        Vector hf, hr, hu;
+        QAngle::AngleVectors(hand.ang, &hf, &hr, &hu);
+        const auto& m = hand.pose.mDeviceToAbsoluteTracking.m;
+        for (int k = 0; k < 3; ++k)
+        {
+            Vector axis(-m[2][k], -m[0][k], m[1][k]);   // as HmdMatrixToSourcePos
+            PivotYaw(axis, turnYaw);
+            m_CtrlGripAxes[h][k] = Vector(axis.Dot(hf), axis.Dot(hr), axis.Dot(hu));
+        }
     }
     m_LeftControllerTrackingValid = physLeft.valid;
     m_LeftControllerDevice = physLeft.idx;
@@ -16141,10 +16490,16 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
         ApplyGunLowerToHandPoses(s.leftPos, s.leftAng, s.rightPos, s.rightAng);
         CheckGunLowerLock(gunHandPosRaw, gunHandAngRaw,
             bmvr::g_LeftHanded ? s.leftPos : s.rightPos, bmvr::g_LeftHanded ? s.leftAng : s.rightAng);
+        LoadedHandPose(true, s.body, s.leftPos, s.leftAng);
+        LoadedHandPose(false, s.body, s.rightPos, s.rightAng);
         s.pinned[0] = PinnedHandDrawPos(true, s.body, s.leftPos, &s.pinShift[0]);
         s.pinned[1] = PinnedHandDrawPos(false, s.body, s.rightPos, &s.pinShift[1]);
         for (int h = 0; h < 2; ++h)
+        {
             s.doorOk[h] = HeldDoorForDraw(h, s.door[h]);
+            s.valvePin[h] = m_ValvePin[h];
+            s.ladderPin[h] = m_LadderPin[h];
+        }
         s.gunHudTwoHand = TwoHandGunHudAngles(
             bmvr::g_LeftHanded ? s.leftAng : s.rightAng, s.gunHudAng, s.gunHudShift);
     }
@@ -16217,6 +16572,7 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
         }
     }
     s.ghostOk = ReloadGhost::ReadLatest(s.ghost);
+    CaptureWorldHint(s.worldHint);
     // HEVR Route B: capture every body input on the game thread, in the
     // immutable hand snapshot. No live engine state reads by the body solver.
     if (bmvr::g_HevrNativeBody && bmvr::g_McHandSnapshot && bmvr::g_MulticoreMode
@@ -16226,13 +16582,14 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
         && !bmvr::IsBlueShift() && !bmvr::IsAzureSheep() && !bmvr::IsBmMilitary()
         && !bmvr::ModArmRig() && !(s.hudOk && s.hud[0] <= 0))
     {
+        BMVR_PROF("hevr: body input (game thread)");
         auto vec = [](const Vector& v) { return hevr::V{v.x, v.y, v.z}; };
         auto& b = s.nativeBody;
         Vector origin{}, velocity{};
         const int flags = m_Game->LocalPlayerFlags(), move = m_Game->LocalPlayerMoveType();
         const int ground = m_Game->LocalPlayerGroundIndex();
         const int water = m_Game->LocalPlayerWaterLevel();
-        if (flags >= 0 && ground >= 0 && water >= 0 && water < 2 && (move == 2 || move == 9)
+        if (flags >= 0 && ground >= 0 && water >= 0 && (move == 2 || move == 9)
             && m_Game->LocalPlayerAbsOrigin(origin) && m_Game->LocalPlayerVelocity(velocity))
         {
             static uint64_t serial = 0;
@@ -16244,9 +16601,11 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
             b.root = vec(origin);
             b.velocity = vec(velocity);
             b.suit = WearingHevSuit();
+            b.suitModel = bmvr::g_HevrSuitModel >= 0.5f ? 1 : 0;
             b.grounded = (flags & 1) != 0;
             b.crouch = (flags & 2) != 0 || m_CrouchView.active;
             b.ladder = move == 9 || m_LadderView.active;
+            b.swim = water >= 2 && !b.grounded && !b.ladder;
             b.carrier = b.grounded ? ground : 0;
             b.lefty = bmvr::g_LeftHanded;
             b.head = vec(s.eyeOrig[0]);
@@ -16304,12 +16663,26 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
             b.tracking22=b.motion22=b.fix23=b.fix24=b.fix26=bmvr::g_HevrBodyTracking;
             if(b.fix26 && !b.ladder && bmvr::g_Roomscale && !m_MirrorCamActive && s.track.valid && s.track.originLatched){
                 // Same post-RoomscaleFollow stereo sample and world transform as the gloves.
-                b.roomHead=hevr::xy(vec(ControllerTrackingToWorld(s.body,s.track.hmdPos,&s.track)));
+                // The neck, not the headset: looking down swings the headset 4-5 cm forward about it, and the
+                // body went along into view (user 2026-12-25). Same pivot as UpdateBodyFrame.
+                const float neckAhead=.09f*m_VRScale,neckBelow=.10f*m_VRScale;
+                Vector neck=s.fwd*-neckAhead-s.up*neckBelow;
+                const hevr::V neckWorld=hevr::xy(vec(neck));
+                PivotYaw(neck,-s.track.yaw);
+                const Vector neckTrack=s.track.hmdPos+neck;
+                b.roomHead=hevr::xy(vec(ControllerTrackingToWorld(s.body,s.track.hmdPos,&s.track)))+neckWorld;
                 // Absolute tracking XY is independent of the moving BMVR zero.
                 if(std::isfinite(m_VRScale)&&m_VRScale>0.f){
-                    b.roomCm=hevr::xy(vec(s.track.hmdPos))*(100.f/m_VRScale);
+                    b.roomCm=hevr::xy(vec(neckTrack))*(100.f/m_VRScale);
                     b.roomOn=hevr::finite(b.roomHead)&&hevr::finite(b.roomCm);
+                    // The room's zero in the world. RoomscaleFollow moves the hull and the recenter
+                    // point together, so this stands still while the hull walks after the head.
+                    Vector head=neckTrack;
+                    PivotYaw(head,s.track.yaw);
+                    b.roomOrigin=b.roomHead-hevr::xy(vec(head))+hevr::xy(vec(m_Roomscale.viewHeld));
+                    b.roomOriginOk=b.roomOn&&hevr::finite(b.roomOrigin);
                 }
+                b.roomFollow=GetTickCount64()<m_Roomscale.wishUntilMs;
                 b.stickMove=std::fabs(m_WalkForward.load(std::memory_order_acquire))+
                     std::fabs(m_WalkSide.load(std::memory_order_acquire))>.05f;
             }
@@ -16337,10 +16710,9 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
             b.neutral=bmvr::g_HevrNeutral;
             b.stains=bmvr::g_HevrStains;
             if(s.track.valid&&s.track.originLatched&&m_VRScale>0.f){
-                float cm=bmvr::g_HevrHeightCm;
-                if(cm==0)cm=s.track.zero.z*100.f/m_VRScale;
-                if(bmvr::g_HevrScale)
-                    b.scale=hevr::fittedBodyScale(cm,s.track.heightUnits*100.f/m_VRScale);
+                // Recentering puts everyone's eyes at the game's own standing height, so the player's real height is
+                // not in the view: only the menu's height offset makes the eyes higher or lower than the model's.
+                b.scale=hevr::fittedBodyScale(s.track.heightUnits*100.f/m_VRScale);
                 if(bmvr::g_HevrTiptoe)b.rise=s.track.hmdPos.z-s.track.zero.z;
             }
             b.showArms=bmvr::g_HevrShowArms;
@@ -16349,10 +16721,8 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
             b.adaptiveReach=bmvr::g_HevrAdaptiveReach;
             b.showChestInAir=bmvr::g_HevrShowChestInAir;
             b.refineBend=bmvr::g_HevrRefineBend;
-            // Scaling already accounts for the offset. Avoid a second pelvis correction.
-            if(!bmvr::g_HevrScale&&bmvr::g_HevrCalibrateHeight&&s.track.valid&&std::isfinite(s.track.heightUnits)&&std::isfinite(m_VRScale)&&m_VRScale>0.f)
-                b.heightReferenceCorrection=std::clamp(.12f*m_VRScale-s.track.heightUnits,-24.f,24.f);
-            b.backset=bmvr::g_HevrBodyBackset;
+            // From the eyes looking straight ahead; with roomscale the solver counts from the neck.
+            b.backset=bmvr::g_HevrBodyBackset-(b.roomOn?.09f*m_VRScale:0.f);
             b.sideTrim=bmvr::g_HevrBodySide;
             b.heightTrim=bmvr::g_HevrBodyHeight;
             b.legacyCrouch=bmvr::g_HevrLegacyCrouch;
@@ -16363,6 +16733,10 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
                 Vector engineEye{};
                 if (m_Game->LocalPlayerEyePosition(engineEye))
                 {
+                    b.standEye=m_CrouchView.standEye;
+                    b.duckEye=m_CrouchView.duckEye;
+                    b.viewHeightOffset=s.track.heightUnits;
+                    b.buttonDuck=m_CrouchView.otherDuck||!m_CrouchView.owned;
                     b.eyeHeight=engineEye.z-origin.z;
                     b.eyeHeightValid=std::isfinite(b.eyeHeight)&&b.eyeHeight>=8.f&&b.eyeHeight<=100.f;
                 }
@@ -16371,6 +16745,8 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
                 if (s.track.valid && s.track.originLatched && m_VRScale>0.f)
                 {
                     b.physicalDropCm=(s.track.zero.z-s.track.hmdPos.z)/m_VRScale*100.f;
+                    b.calibratedCm=std::clamp(s.track.zero.z/m_VRScale*100.f,100.f,230.f);
+                    b.unitsPerCm=m_VRScale*.01f;
                     b.crouchThresholdCm=bmvr::g_PhysicalCrouchDropCm;
                     b.physicalDropValid=std::isfinite(b.physicalDropCm);
                 }
@@ -16394,7 +16770,10 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
                 if (model && model[0])
                 {
                     std::snprintf(b.engineWalk.model, sizeof(b.engineWalk.model), "%.127s", model);
-                    b.engineWalk.captured = m_Game->ClientSetupBones(player, b.engineWalk.bone);
+                    // The campaign's own player model is Half-Life 2's placeholder: no walk in it, other
+                    // bone names. No bone setup for it; the solver's own steps are used.
+                    if (_stricmp(model, "models/player.mdl") != 0)
+                        b.engineWalk.captured = m_Game->ClientSetupBones(player, b.engineWalk.bone);
                 }
             }
             // Two conservative support-plane probes. The solver uses these
@@ -16406,7 +16785,9 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
                 const hevr::V lateral = hevr::cross({0,0,1},b.forward);
                 for (int side = 0; side < 2; ++side)
                 {
-                    const hevr::V at = b.root + lateral * (side ? -5.f : 5.f)
+                    // Roomscale: the body stands under the head, not at the hull.
+                    const hevr::V under = b.roomOn ? hevr::V{b.roomHead.x,b.roomHead.y,b.root.z} : b.root;
+                    const hevr::V at = under + lateral * (side ? -5.f : 5.f)
                         + hevr::clampLen(hevr::xy(b.velocity)*.08f,12.f);
                     Ray_t ray;
                     ray.Init(Vector(at.x,at.y,at.z+22.f), Vector(at.x,at.y,at.z-32.f));
@@ -16422,6 +16803,22 @@ void VR::CaptureHandDrawSnap(HandDrawSnap& s)
             }
         }
     }
+    // Diagnostic preflight; actual entity creation is intentionally not called
+    // without a checked server factory. Preserve the last live rendered pose.
+    static bool gibWasEnabled=false;
+    const bool gibEnabled=bmvr::g_HevrNativeBody&&bmvr::g_HevrGibs;
+    if(gibEnabled){
+        if(!gibWasEnabled)Game::logMsg("HEVR gibs: stock physics factory unavailable; no entities will be spawned");
+        hevr::GibPlan plan;
+        s.nativeBody.gibEpoch=hevr::deathGibs.observe(m_GameplayEligible&&m_VrPhase==VrPhase::Gameplay&&!IsMenuUp(),
+            s.hudOk,s.hud[0],s.nativeBody.valid,GetTickCount64(),plan);
+        if(bmvr::g_HevrGibDiagnostics&&plan.pose.family!=hevr::GibFamily::None){
+            const auto& p=plan.pose;
+            Game::logMsg("HEVR gib preflight: %s lethal damage candidate 0x%08x, head %.1f %.1f %.1f, pelvis %.1f %.1f %.1f; stock physics factory not implemented",
+                hevr::gibModel(p.family,0).c_str(),plan.damage,p.head.x,p.head.y,p.head.z,p.origin.x,p.origin.y,p.origin.z);
+        }
+    }else if(gibWasEnabled)hevr::deathGibs.reset();
+    gibWasEnabled=gibEnabled;
     if (bmvr::g_HevrNativeBody && m_GameplayEligible && !s.nativeBody.valid)
     {
         static bool warned = false;
@@ -16533,6 +16930,33 @@ void VR::NoteViewmodelDrawsForSync(int vmLeft, int vmRight, double pairMs)
     }
 }
 
+const VR::ValvePin& VR::ValvePinForDraw(int h) const
+{
+    return t_HandSnap ? t_HandSnap->valvePin[h] : m_ValvePin[h];
+}
+
+const VR::LadderPin& VR::LadderPinForDraw(int h) const
+{
+    return t_HandSnap ? t_HandSnap->ladderPin[h] : m_LadderPin[h];
+}
+
+bool VR::TramHandleNow(int h, int index, HeldDoorPose& p) const
+{
+    TramLever::Pose t;
+    if (!TramLever::Now(m_Game, t) || t.index != index)
+        return false;
+    p.index = t.index;
+    p.hinge = t.pivot;
+    p.ang = t.ang;
+    p.grip = t.grip;
+    p.out = t.out;
+    // Palm down (user 2026-12-22): the bar runs toward the thumb, so toward the player's
+    // middle. The tilt round the bar stays the controller's, as on rungs and the power
+    // switch. Both hands on it: LeverPairShift.
+    p.bar = h == 0 ? t.bar * -1.f : t.bar;
+    return true;
+}
+
 bool VR::HeldDoorForDraw(int h, HeldDoorPose& p) const
 {
     if (h < 0 || h > 1)
@@ -16545,23 +16969,7 @@ bool VR::HeldDoorForDraw(int h, HeldDoorPose& p) const
         return true;
     }
     if (m_ValvePin[h].valid && m_ValvePin[h].tram)
-    {
-        TramLever::Pose t;
-        if (!TramLever::Now(m_Game, t) || t.index != m_ValvePin[h].index)
-            return false;
-        p.index = t.index;
-        p.hinge = t.pivot;
-        p.ang = t.ang;
-        p.grip = t.grip;
-        p.out = t.out;
-        // Palm down (user 2026-12-22): the bar runs toward the thumb, so toward the player's
-        // middle. The tilt round the bar stays the controller's, as on rungs and the power
-        // switch. Both hands on it: side by side.
-        p.bar = h == 0 ? t.bar * -1.f : t.bar;
-        if (m_ValvePin[1 - h].valid && m_ValvePin[1 - h].tram)
-            p.grip = p.grip - p.bar * 2.f;
-        return true;
-    }
+        return TramHandleNow(h, m_ValvePin[h].index, p);
     if (m_ValvePin[h].valid && m_ValvePin[h].gun)
     {
         MountedGun::Pose g;
@@ -16834,6 +17242,8 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             rightAng = snapAng;
         }
         ApplyGunLowerToHandPoses(leftPos, leftAng, rightPos, rightAng);
+        LoadedHandPose(true, body, leftPos, leftAng);
+        LoadedHandPose(false, body, rightPos, rightAng);
         pinned[0] = PinnedHandDrawPos(true, body, leftPos, &pinShift[0]);
         pinned[1] = PinnedHandDrawPos(false, body, rightPos, &pinShift[1]);
     }
@@ -16841,6 +17251,8 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
     // Set again by this eye's glove draw (no gloves drawn = no rung turn).
     g_VrGloveRungXform[0].valid = g_VrGloveRungXform[1].valid = false;
     g_VrOffHandHudXform.valid = false;
+    g_VrHandOnController[0].valid = g_VrHandOnController[1].valid = false;
+    g_VrDrawnWrist[0].valid = g_VrDrawnWrist[1].valid = false;
     if (snap)
     {
         leftOk = snap->leftOk;
@@ -17119,6 +17531,12 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
 
     const bool drawBoxes = drawOverlays && bmvr::g_VrHandsDebugBoxes && m_HasHevSuit;
     bool wantHandHud = drawOverlays && bmvr::g_HandHud && m_Game && m_HasHevSuit && !m_ScopeZoomActive && !gameArms;
+    // Without a snapshot: taken with the first eye, the same for both.
+    static WorldHints::Frame s_liveHint;
+    if (!snap && stereoEye != 2)
+        CaptureWorldHint(s_liveHint);
+    const WorldHints::Frame& hint = snap ? snap->worldHint : s_liveHint;
+    bool wantHint = drawOverlays && hint.on && !m_ScopeZoomActive && !gameArms;
     bool wantOverlay = drawOverlays && (drawBoxes
         || WeaponMenuOpen()
         || SettingsPanelOpen()
@@ -17127,7 +17545,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
         || bmvr::g_DebugGripZones
         || bmvr::g_DebugCollisionShapes
         || bmvr::g_DebugBlankEye >= 0.5f); // keep the blanked eye after the panel closes
-    if ((wantOverlay || wantHandHud) && !bmvr::TryHandOverlay())
+    if ((wantOverlay || wantHandHud || wantHint) && !bmvr::TryHandOverlay())
     {
         static int s_skipOverlayLog;
         if (s_skipOverlayLog < 2)
@@ -17137,6 +17555,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
         }
         wantOverlay = false;
         wantHandHud = false;
+        wantHint = false;
     }
 
     // Weapon menu / debug boxes on the post-RenderView device, then gloves.
@@ -17502,7 +17921,10 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             };
             bool beamDrawn = false;
             float dropZa = 0.f, dropZb = 0.f, dropLen = -1.f;
-            if (aimBeamValid && !beamHidden && havePoints && (beamB - beamA).LengthSqr() > 1.f)
+            const DWORD worldBeamMs = m_AimBeamWorldDrawnMs.load(std::memory_order_relaxed);
+            if (bmvr::g_VrBeamWorld && bmvr::StampFresh(worldBeamMs, 1000))   // long: after a hitch the solid strip flashed for a frame
+                beamDrawn = true;   // in the world already (hooks.cpp DrawWorldBeam)
+            else if (aimBeamValid && !beamHidden && havePoints && (beamB - beamA).LengthSqr() > 1.f)
             {
                 // Clip to just in front of the eye, then a quad whose width is
                 // a fixed world size at each end (perspective taper), never
@@ -17585,7 +18007,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             if (aimCrosshairValid && project(havePoints ? dotNow : aimCrosshairWorld, cx, cy))
             {
                 const DWORD worldDotMs = m_AimDotWorldDrawnMs.load(std::memory_order_relaxed);
-                const bool worldDot = bmvr::g_VrAimDotWorld && worldDotMs && GetTickCount() - worldDotMs < 250;
+                const bool worldDot = bmvr::g_VrAimDotWorld && bmvr::StampFresh(worldDotMs, 250);
                 if (worldDot && bmvr::g_AimDebug && (stereoEye == 1 || stereoEye == 2))
                 {
                     // Lag check: the world dot (game thread, translucent pass) vs the
@@ -17612,9 +18034,7 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                 }
                 else if (bmvr::g_VrCrosshairDot)
                 {
-                    float scale = bmvr::g_VrCrosshairScale;
-                    if (!(scale > 0.05f) || scale > 8.f)
-                        scale = 1.f;
+                    const float scale = bmvr::AimDotScale(worldDot);   // on top of the world dot: its size
                     // World radius 0.25 u (~6 mm) x scale; floor 1.25 px per
                     // 1440 px of eye height x scale.
                     const Vector dotWorld = havePoints ? dotNow : aimCrosshairWorld;
@@ -17741,6 +18161,11 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
             (snap && snap->nativeBody.valid && (stereoEye == 1 || stereoEye == 2)) ? &snap->nativeBody : nullptr,
             nativeDepthBound && gloveDepth && ((stereoEye == 1 && gloveDepth == m_D9LeftEyeDepthSurface)
                 || (stereoEye == 2 && gloveDepth == m_D9RightEyeDepthSurface)));
+        if (nativeDepthBound && (stereoEye == 1 || stereoEye == 2))
+        {
+            GpuTimerScope waterScope(device, "held water: finish");
+            HeldWater::Finish(device, stereoEye);
+        }
         BmvrSetWaitPipelines(device, false);
         static int s_gloveDepthLog;
         if (s_gloveDepthLog < 4)
@@ -17828,10 +18253,46 @@ bool VR::DrawIndependentHandMarkers(IDirect3DSurface9* eyeSurf, int stereoEye, b
                     snap ? snap->viewAngles.y : GetViewAngle().y, capYaw, rightAng.y, GetCurrentThreadId());
             }
         }
+        // Inside the wrists (vr_wrist_hud.h); what it does not show stays where it was.
+        bool healthOnWrist = false, ammoOnWrist = false;
+        EyeProjection wristEp;
+        if (bmvr::g_VrWristHud && MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, wristEp))
+        {
+            if (bmvr::g_FoveatedAtStart)
+                bmvr::FoveationSelect(device, 0, m_RenderWidth, m_RenderHeight, 0.5f, 0.5f);
+            const bool scene = gloveDepth == oldDepth || (stereoEye == 1 && gloveDepth == m_D9LeftEyeDepthSurface)
+                || (stereoEye == 2 && gloveDepth == m_D9RightEyeDepthSurface);
+            DrawWristHud(device, wristEp, scene ? gloveDepth : nullptr, eyeZNear, eyeZFar, healthOnWrist, ammoOnWrist);
+            restoreEngineDrawState();
+            applyHandOverlayState();
+        }
         DrawHandHud(device, stereoEye, w, h,
             leftOk, toWorld(leftPos), leftAng,
             rightOk, toWorld(rightPos), rightAng,
-            eyeOrig, fwd, right, up);
+            eyeOrig, fwd, right, up, !healthOnWrist, !ammoOnWrist);
+        device->SetFVF(0);
+        restoreEngineDrawState();
+        if (stereoEye == 2)
+            bmvr::EndRisky(L"hand_overlay");
+    }
+
+    if (wantHint)
+    {
+        BMVR_PROF("hands: usage hint");
+        restoreEngineDrawState();
+        device->SetViewport(&eyeVp);
+        static bool s_hintFlag;
+        if (!s_hintFlag)
+        {
+            s_hintFlag = true;
+            bmvr::BeginRisky(L"hand_overlay");
+        }
+        applyHandOverlayState();
+        // Sharp text, as the panel and the wheel above.
+        if (bmvr::g_FoveatedAtStart)
+            bmvr::FoveationSelect(device, 0, m_RenderWidth, m_RenderHeight, 0.5f, 0.5f);
+        const HintHands hands{ { leftOk, rightOk }, { toWorld(leftPos), toWorld(rightPos) }, { leftAng, rightAng }, body, track };
+        DrawWorldHint(device, ep, hint, hands, gloveDepth, eyeVp);
         device->SetFVF(0);
         restoreEngineDrawState();
         if (stereoEye == 2)
@@ -18101,7 +18562,7 @@ void VR::UpdateDamageFlash(int stereoEye)
             m_DmgFlashLevel = std::min(1.f, current + 0.4f + static_cast<float>(lost) / 40.f);
             m_DmgFlashStartMs = now;
             static int s_log;
-            if (s_log < 8)
+            if (s_log < 60)
             {
                 Game::logMsg("Damage flash: health %d -> %d, armor %d -> %d, level %.2f",
                     m_DmgLastHealth, health, m_DmgLastArmor, armor, m_DmgFlashLevel);
@@ -18182,7 +18643,7 @@ void VR::DrawDamageFlash(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h
 void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
     bool leftOk, const Vector& leftOrigin, const QAngle& leftAng,
     bool rightOk, const Vector& rightOrigin, const QAngle& rightAng,
-    const Vector& eyeOrig, const Vector& fwd, const Vector& right, const Vector& up)
+    const Vector& eyeOrig, const Vector& fwd, const Vector& right, const Vector& up, bool showHealth, bool showAmmo)
 {
     if (!m_Game || !device)
         return;
@@ -18376,7 +18837,6 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
         : D3DCOLOR_RGBA(255, 176, 0, 55);
     const D3DCOLOR red = D3DCOLOR_RGBA(255, 48, 32, 240);
     const D3DCOLOR redBack = D3DCOLOR_RGBA(255, 48, 32, 60);
-    constexpr int kLowHealth = 25;
     const bool rightDominant = !bmvr::g_LeftHanded;
     // Ammo panel orientation: the gun hand, or the two-hand aim (long guns).
     const QAngle gunCtrlAng = rightDominant ? rightAng : leftAng;
@@ -18458,33 +18918,19 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
     };
 
     // Hazard icons (fire, freezing, shock, poison, radiation) as the flat HUD's damage
-    // icons, while the player was hurt by one in the last seconds. They share the air
-    // reading's row (user 2026-12-22): air first, then the icons; on land the icons alone.
-    struct HazardIcon { int bit; const char* vtf; };
-    static constexpr HazardIcon kHazardIcons[] = {
-        { Game::kHazardBurn, "damage_burn.vtf" }, { Game::kHazardFreeze, "damage_paralyze.vtf" },
-        { Game::kHazardShock, "damage_shock.vtf" }, { Game::kHazardPoison, "damage_poison.vtf" },
-        { Game::kHazardRadiation, "damage_radiation.vtf" },
-    };
+    // icons, while the player was hurt by one in the last seconds. Right of the health and armor
+    // rows, as tall as those together, so the numbers keep their size (user 2026-12-24).
     const int hazards = HudHazardsForDraw();
     int hazardCount = 0;
-    for (const HazardIcon& hz : kHazardIcons)
+    for (const bmvr::HazardIcon& hz : bmvr::kHazardIcons)
         hazardCount += (hazards & hz.bit) ? 1 : 0;
-    // Rows of the health panel: health, armor, air + hazards.
+    // Rows of the health panel: health, armor, air.
     const bool showArmor = armor >= 0 && armor <= 200;
     const bool showAir = air >= 0 && air <= 100;
-    const bool showStatusRow = showAir || hazardCount > 0;
-    const int healthRows = 1 + (showArmor ? 1 : 0) + (showStatusRow ? 1 : 0);
-    // Width of that air + hazards line for a row height and panel width (the panel's own
-    // gaps: 0.04 W icon gap, 0.06 W between air and the icons); like the number rows it may
-    // run wider than the square panel.
-    auto statusLineWidth = [&](float rowH, float W) {
-        const float airW = showAir ? rowH * (18.f / 7.f) + 0.04f * W + rowH : 0.f;
-        return airW + (showAir && hazardCount ? 0.06f * W : 0.f)
-            + hazardCount * rowH + (hazardCount > 1 ? (hazardCount - 1) * 0.04f * W : 0.f);
-    };
+    const int healthRows = 1 + (showArmor ? 1 : 0) + (showAir ? 1 : 0);
+    bool hazardsLeft = false;   // the ammo panel is on the right: the icons go on the other side
 
-    if (health >= 0 && health <= 200)
+    if (showHealth && health >= 0 && health <= 200)
     {
         const bool offOk = rightDominant ? leftOk : rightOk;
         if (offOk)
@@ -18527,8 +18973,8 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
                     {
                         const int rows = healthRows;
                         const float hRowH = (W - 0.16f * W - 0.06f * W * static_cast<float>(rows - 1)) / static_cast<float>(rows);
-                        const float healthW = (std::max)(hRowH * (18.f / 7.f) + 0.04f * W + hRowH,
-                            showStatusRow ? statusLineWidth(hRowH, W) : 0.f);
+                        const float healthW = hRowH * (18.f / 7.f) + 0.04f * W + hRowH;
+                        hazardsLeft = side == 1;
                         const float primaryH = (W - 0.16f * W - 0.06f * W) * 0.62f;
                         const float lowerH = (W - 0.16f * W - 0.06f * W) - primaryH;
                         const float ammoPrimaryW = primaryH * (18.f / 7.f) + 0.04f * W + primaryH;
@@ -18576,7 +19022,7 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
                     / static_cast<float>(rows);
                 const float cell = rowH / 7.f;
                 float y = pad;
-                const bool low = health <= kLowHealth;
+                const bool low = health <= bmvr::kHudLowHealth;
                 layoutRow(handPanel, pad, y, rowH, cell, health,
                     low ? red : theme, healthZeros ? (low ? redBack : themeBack) : 0,
                     bmvr::AcquireHudIcon(device, "hud_health_overlay.vtf"));
@@ -18588,33 +19034,36 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
                         bmvr::AcquireHudIcon(device, "hud_hev_overlay.vtf"));
                     y += rowH + gap;
                 }
-                if (showStatusRow)
+                if (showAir)
                 {
-                    // Air (digits + drown icon) and the hazard icons, centred as one line.
+                    const bool lowAir = air <= 25;
+                    layoutRow(handPanel, pad, y, rowH, cell, air,
+                        lowAir ? red : theme, healthZeros ? (lowAir ? redBack : themeBack) : 0,
+                        bmvr::AcquireHudIcon(device, "damage_drown.vtf"));
+                }
+                if (hazardCount > 0)
+                {
+                    const float iconS = showArmor ? 2.f * rowH + gap : rowH;
                     const float iconGap = handPanel.width * 0.04f;
-                    const float airFieldW = 3.f * 6.f * cell;
-                    float x = pad + (handPanel.width - 2.f * pad - statusLineWidth(rowH, handPanel.width)) * 0.5f;
-                    if (showAir)
-                    {
-                        const bool lowAir = air <= 25;
-                        drawValueIcon(handPanel, x, y, cell, airFieldW, rowH, rowH, air,
-                            lowAir ? red : theme, healthZeros ? (lowAir ? redBack : themeBack) : 0,
-                            bmvr::AcquireHudIcon(device, "damage_drown.vtf"));
-                        x += airFieldW + iconGap + rowH + gap;
-                    }
-                    for (const HazardIcon& hz : kHazardIcons)
+                    // The rows are centred on the panel (layoutRow) and can be wider than it.
+                    const float rowsHalf = 0.5f * (3.f * 6.f * cell + iconGap + rowH);
+                    const float mid = handPanel.width * 0.5f;
+                    float x = hazardsLeft ? mid - rowsHalf - gap - iconS : mid + rowsHalf + gap;
+                    const float pulse = bmvr::HazardPulse();
+                    const D3DCOLOR iconRed = D3DCOLOR_RGBA(255, 48, 32, static_cast<int>(240.f * pulse));
+                    for (const bmvr::HazardIcon& hz : bmvr::kHazardIcons)
                     {
                         if (!(hazards & hz.bit))
                             continue;
-                        panelIcon(handPanel, bmvr::AcquireHudIcon(device, hz.vtf), x, y, rowH, rowH, red);
-                        x += rowH + iconGap;
+                        panelIcon(handPanel, bmvr::AcquireHudIcon(device, hz.vtf), x, pad, iconS, iconS, iconRed);
+                        x += hazardsLeft ? -(iconS + iconGap) : iconS + iconGap;
                     }
                 }
             }
         }
     }
 
-    const bool hasAmmoHud = !GunOutOfSight()
+    const bool hasAmmoHud = showAmmo && !GunOutOfSight()
         && ((clip >= 0 && clip <= 999) || (reserve >= 0 && reserve <= 999)
             || (secondary >= 0 && secondary <= 999));
     const bool gunOk = rightDominant ? rightOk : leftOk;
@@ -18633,16 +19082,8 @@ void VR::DrawHandHud(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
             IDirect3DTexture9* ammoIcon =
                 bmvr::AcquireHudIcon(device, bmvr::PrimaryAmmoIconVtf(model, nullptr));
             // Two-digit fields (leading zeros "05", not "005") where the count
-            // never reaches 100: crossbow, RPG and the grenades (user
-            // 2026-11-30); three everywhere else.
-            std::string lowerModel = weaponModel;
-            for (char& ch : lowerModel)
-                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            auto modelHas = [&](const char* s) { return lowerModel.find(s) != std::string::npos; };
-            // The .357 too (6 + 12 at most; user 2026-12-01).
-            const bool twoDigits = modelHas("crossbow") || modelHas("rpg") || modelHas("grenade")
-                || modelHas("satchel") || modelHas("tripmine") || modelHas("squeak") || modelHas("357");
-            const int ammoDigits = twoDigits ? 2 : 3;
+            // never reaches 100 (user 2026-11-30).
+            const int ammoDigits = bmvr::AmmoHudDigits(model);
 
             const float pad = weaponPanel.width * 0.08f;
             const float gap = weaponPanel.width * 0.06f;
@@ -18898,6 +19339,13 @@ namespace
     };
     std::mutex g_AutoPoseMutex;
     std::unordered_map<std::string, AutoPoseEntry> g_AutoPoses;
+    // Weapon model name -> the model actually drawn for it, when they differ.
+    // Juniez's Classic Weapons Pack (Workshop 2332773947) swaps the view
+    // model to v_<gun>_classic.mdl while the weapon still reports
+    // v_<gun>.mdl (the name the pose table classifies), so the auto pose
+    // looked up Black Mesa's own (precached) model and never corrected the
+    // pack's guns (user 2026-12-06: shotgun, .357 a hand ahead).
+    std::unordered_map<std::string, std::string> g_AutoPoseAlias;
 
     std::string AutoPoseName(const char* modelName)
     {
@@ -18910,10 +19358,22 @@ namespace
         return s;
     }
 
+    // The weapon pack's gun is drawn for this weapon (or named itself).
+    bool DrawnAsPackGun(const char* modelName)
+    {
+        std::lock_guard<std::mutex> lock(g_AutoPoseMutex);
+        const std::string name = AutoPoseName(modelName);
+        return name.find("_classic.mdl") != std::string::npos || g_AutoPoseAlias.count(name) != 0;
+    }
+
     bool FindAutoPose(const char* modelName, AutoPoseEntry& out)
     {
         std::lock_guard<std::mutex> lock(g_AutoPoseMutex);
-        const auto it = g_AutoPoses.find(AutoPoseName(modelName));
+        std::string name = AutoPoseName(modelName);
+        const auto alias = g_AutoPoseAlias.find(name);
+        if (alias != g_AutoPoseAlias.end())
+            name = alias->second;
+        const auto it = g_AutoPoses.find(name);
         if (it == g_AutoPoses.end())
             return false;
         out = it->second;
@@ -18928,6 +19388,30 @@ void VR::NoteViewmodelIdlePose(const char* modelName, const unsigned char* hdr)
     const std::string name = AutoPoseName(modelName);
     if (name.compare(0, 2, "v_") != 0)
         return;
+    // A pack's swapped model ("v_mp5_classic.mdl" drawn for "v_mp5.mdl"):
+    // the weapon's name looks up this one from now on.
+    bool aliasChanged = false;
+    std::string aliasOf;
+    static const char kClassic[] = "_classic.mdl";
+    constexpr size_t kClassicLen = sizeof(kClassic) - 1;
+    if (name.size() > kClassicLen + 2 && name.compare(name.size() - kClassicLen, kClassicLen, kClassic) == 0)
+    {
+        aliasOf = name.substr(0, name.size() - kClassicLen) + ".mdl";
+        std::lock_guard<std::mutex> lock(g_AutoPoseMutex);
+        std::string& to = g_AutoPoseAlias[aliasOf];
+        if (to != name)
+        {
+            to = name;
+            aliasChanged = true;
+        }
+    }
+    if (aliasChanged)
+    {
+        Game::logMsg("Gun idle pose: %s drawn for %s (auto pose measures the drawn model)", name.c_str(), aliasOf.c_str());
+        std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+        if (AutoPoseName(m_LastViewmodelModel.c_str()) == aliasOf)
+            m_LastViewmodelModel.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(g_AutoPoseMutex);
         if (g_AutoPoses.count(name))
@@ -18957,7 +19441,8 @@ void VR::NoteViewmodelIdlePose(const char* modelName, const unsigned char* hdr)
         Game::logMsg("Gun idle pose %s: not measured (%s), no auto pose", name.c_str(), why ? why : "?");
     // The held gun was classified before its pose was known: classify again.
     std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
-    if (m_VmClass.autoPosePending && AutoPoseName(m_LastViewmodelModel.c_str()) == name)
+    const std::string held = AutoPoseName(m_LastViewmodelModel.c_str());
+    if (m_VmClass.autoPosePending && (held == name || (!aliasOf.empty() && held == aliasOf)))
         m_LastViewmodelModel.clear();
 }
 
@@ -19213,6 +19698,8 @@ void VR::ClassifyViewmodel(const char* modelName, ViewmodelClass& out)
         // in play (2026-11-09 log: 0 of 23 squeezes, hand 1-4 cm off it or
         // further along the stock).
         setTwoHand(0.24f, 0.00f, 0.02f, true, false, 0.25f, 0.08f);
+    else if (out.rpg && DrawnAsPackGun(modelName))
+        ;   // Classic Weapons Pack: held with one hand, its left hand hangs far below the tube (user 2026-12-25)
     else if (out.rpg)
         // Fallback point; the stock left hand's L_Wrist (just ahead of the
         // right hand, flat bottom) is used once sampled. Crossbow-like radius
@@ -19350,6 +19837,7 @@ void VR::ApplyViewmodelBasisOffsets()
     }
     ApplyTwoHandWeaponAim();
     ApplyGunWeight();
+    StepPropWeight();
     // VR recoil: muzzle up around the gun hand (after the two-hand aim, so it
     // shows with both hands too; GetAimAngles' two-hand path reads this basis).
     if (const float kick = m_RecoilKickDeg.load(std::memory_order_relaxed) + m_RecoilClimbDeg.load(std::memory_order_relaxed);
@@ -19814,9 +20302,9 @@ void VR::ApplyTwoHandWeaponAim()
         m_GripZoneDbg.valid = false;
     }
 
-    if (!m_VmClass.twoHand || m_EmptyHands || !m_HasHeldWeapon || IsMenuUp() || WeaponMenuOpen())
+    if (!m_VmClass.twoHand || !GunInHand() || HandHoldsProp(!bmvr::g_LeftHanded) || IsMenuUp() || WeaponMenuOpen())
     {
-        clearTwoHand("weapon/menu");
+        clearTwoHand("weapon/menu/prop");
         return;
     }
 
@@ -21421,7 +21909,9 @@ bool VR::UpdateShoulderGestures(bool paused)
     };
     // Not while both hands hold the gun. Weapon zones arm at once (a buzz on
     // entry): the grip squeeze is needed anyway, and a wait lost hurried grabs.
-    const bool rightOk = GunHandPhysTrackingValid() && !m_TwoHandActive;
+    // Nor at a lever, valve or knob: the squeeze grabs that (a low one is at the hip: it drew the crowbar too).
+    const bool rightOk = GunHandPhysTrackingValid() && !m_TwoHandActive
+        && !m_ValveTouch[GunHandIsLeft() ? 0 : 1].load(std::memory_order_acquire);
     const float rightGrip = PhysicalGripValue(GunHandIsLeft() ? 0 : 1);
     bool anyRightIn = false;
     // Long grip (g_DynamicHolsterLongSwap, user 2026-12-18): in a Dynamic
@@ -21512,7 +22002,7 @@ float VR::OffHandTriggerValue() const
 float VR::LeftSupportGripValue() const
 {
     // The off hand's grip (the right hand in the left-handed mode).
-    return PhysicalGripValue(GunHandIsLeft() ? 1 : 0);
+    return m_OffGripSpent.load(std::memory_order_relaxed) ? 0.f : PhysicalGripValue(GunHandIsLeft() ? 1 : 0);
 }
 
 namespace vm_numpad { float SupportForwardCm(const std::string& key); }
@@ -21788,7 +22278,7 @@ bool VR::TryGetLadderPinDrawPos(bool physicalLeft, const Vector& body, Vector& t
     // deltas map 1:1 onto the world, rotated by the turn yaw).
     // Hand on a valve wheel (vr_valves.cpp): drawn on its rim.
     const ValvePin& valve = m_ValvePin[physicalLeft ? 0 : 1];
-    if (valve.valid && bmvr::PhysicalValvesOrLevers())
+    if (valve.valid)
     {
         const Vector handWorld = ControllerTrackingToWorld(body, trackingPos);
         Vector target = valve.world;
@@ -21804,7 +22294,7 @@ bool VR::TryGetLadderPinDrawPos(bool physicalLeft, const Vector& body, Vector& t
         return true;
     }
     const LadderPin& pin = m_LadderPin[physicalLeft ? 0 : 1];
-    if (!pin.valid || !bmvr::g_PhysicalLadders)
+    if (!pin.valid || !bmvr::LaddersByHand())
         return false;
     const Vector handWorld = ControllerTrackingToWorld(body, trackingPos);
     Vector d = pin.world - handWorld;
@@ -21820,7 +22310,8 @@ bool VR::PinnedHandDrawPos(bool physicalLeft, const Vector& body, Vector& tracki
 {
     const Vector before = trackingPos;
     const bool pinned = TryGetLadderPinDrawPos(physicalLeft, body, trackingPos);
-    ApplyFreeHandSolid(physicalLeft, trackingPos);
+    if (!HeavyPropInHand(physicalLeft))   // on the prop, wherever that is
+        ApplyFreeHandSolid(physicalLeft, trackingPos);
     if (shift)
         *shift = trackingPos - before;
     return pinned;
@@ -21915,22 +22406,24 @@ bool VR::LadderRungGrip(bool physicalLeft, Vector& point, Vector& axis, float* c
     // A valve rim is held like a rung: fist round it, along the rim, the
     // thumb whichever way the hand is turned (wheels; a lever's handle bar
     // too: both have no player side; Xen stick levers: round the stick).
-    const ValvePin& valve = m_ValvePin[physicalLeft ? 0 : 1];
+    const ValvePin& valve = ValvePinForDraw(physicalLeft ? 0 : 1);
     // A mounted gun with no handles on its model (TOW): the hand rests where it took hold.
     if (valve.valid && valve.gun && valve.gunHandle < 0)
         return false;
-    if (valve.valid && bmvr::PhysicalValvesOrLevers() && bmvr::g_LadderHandWrap)
+    if (valve.valid && bmvr::g_LadderHandWrap)
     {
         point = valve.rim;
         // Door: the handle as drawn this frame (client prediction, HeldDoorNow).
         Vector leverOut = valve.leverOut, leverBar = valve.leverBar;
         Vector line = valve.tangent;
+        const HeldDoorPose* drawn = nullptr;
+        HeldDoorPose door;
         if (valve.door || valve.tram || valve.gun || valve.leverDraw)
         {
             const int h = physicalLeft ? 0 : 1;
-            HeldDoorPose door;
             if (HeldDoorForDraw(h, door))
             {
+                drawn = &door;
                 point = door.grip;
                 leverOut = door.out;
                 leverBar = door.bar;
@@ -21938,6 +22431,7 @@ bool VR::LadderRungGrip(bool physicalLeft, Vector& point, Vector& axis, float* c
                     line = door.line;
             }
         }
+        point += LeverPairShift(physicalLeft ? 0 : 1, drawn);
         axis = line;
         if (curl)
             *curl = bmvr::g_LadderGripCurl;
@@ -21949,7 +22443,10 @@ bool VR::LadderRungGrip(bool physicalLeft, Vector& point, Vector& axis, float* c
             // frame (bar + face normal) for the whole hold, as on a wheel's rim
             // (user 2026-12-21: tilting the controller past square turned the
             // hand 180 degrees on the handle). It turns with handle and door.
-            *wheelAxis = valve.door ? leverOut : valve.wheelAxis;
+            // A locker, fridge or gate goes round the player: as a lever, the hand turns about the handle and the
+            // wrist stays with the controller (user 2026-12-24: it pointed off to the side with the door open).
+            Vector leaf;
+            *wheelAxis = !valve.door ? valve.wheelAxis : HeldLeafFace(physicalLeft, leaf) ? Vector(0.f, 0.f, 0.f) : leverOut;
         }
         if ((valve.tram || valve.gun) && eitherWay)
             *eitherWay = false;   // one way round only: the bar runs toward the thumb
@@ -22026,6 +22523,13 @@ bool VR::LadderRungGrip(bool physicalLeft, Vector& point, Vector& axis, float* c
                 if (VectorNormalize(a) > 0.5f)
                     axis = a;
             }
+            // The thumb side of a palm lying on the handle: right of the way into the door for the left hand.
+            if (HoldsDoorLever(physicalLeft))
+            {
+                const Vector right(-leverOut.y, leverOut.x, 0.f);   // into the door x up
+                if (axis.Dot(right) * (physicalLeft ? 1.f : -1.f) < 0.f)
+                    axis *= -1.f;
+            }
             if (shiftKnuckles)
                 *shiftKnuckles = g.out * u;
             if (shiftWrist)
@@ -22043,8 +22547,8 @@ bool VR::LadderRungGrip(bool physicalLeft, Vector& point, Vector& axis, float* c
         }
         return true;
     }
-    const LadderPin& pin = m_LadderPin[physicalLeft ? 0 : 1];
-    if (!pin.valid || !pin.hasAxis || !bmvr::g_PhysicalLadders || !bmvr::g_LadderHandWrap)
+    const LadderPin& pin = LadderPinForDraw(physicalLeft ? 0 : 1);
+    if (!pin.valid || !pin.hasAxis || !bmvr::LaddersByHand() || !bmvr::g_LadderHandWrap)
         return false;
     const ladder_tune::Grip g = ladder_tune::For(pin.model);
     const float u = (m_VRScale > 1.f ? m_VRScale : 39.37f) * 0.01f;   // units per cm
@@ -22165,16 +22669,16 @@ namespace ammo_hud
             { "snark", { 0.f, -1.25f, 1.25f, 0.f, 60.f, 0.f, 2.f, 0.f, 0.f } },
         };
         // Blue Shift Compact: starting point for the headset tuning (2026-12-22) = the
-        // Standard spots above at the Compact sizes; the glock's spot is the user's.
+        // Standard spots above at the Compact sizes; glock and shotgun are headset-tuned (2026-12-24).
         static const Row kRowsBlueShiftCompact[] = {
             { "357", { 2.25f, 0.25f, 0.5f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
             { "crossbow", { 0.f, 1.75f, 1.f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
-            { "glock", { -0.25f, -0.25f, 2.5f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
+            { "glock", { -0.25f, -0.25f, 2.5f, 0.f, 0.f, 0.f, 0.75f, 1.f, 0.f } },
             { "grenade", { -0.75f, 0.f, -0.5f, 0.f, 20.f, 10.f, 1.f, 0.f, 0.f } },
             { "mp5", { 0.25f, 0.f, 2.f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
             { "rpg", { 4.f, 0.75f, -0.5f, 20.f, 90.f, 0.f, 1.25f, 0.f, 0.f } },
             { "satchel", { -1.75f, 1.f, -0.75f, 0.f, 30.f, 0.f, 1.f, 0.f, 0.f } },
-            { "shotgun", { 3.25f, 1.f, 1.25f, -5.f, -5.f, 0.f, 1.f, 1.f, 0.f } },
+            { "shotgun", { 3.25f, 1.25f, 2.25f, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f } },
             { "snark", { 0.f, -1.25f, 1.25f, 0.f, 60.f, 0.f, 1.f, 0.f, 0.f } },
         };
         if (bmvr::IsBlueShift())
@@ -23686,6 +24190,7 @@ void VR::BeginStereoFramePose(const Vector* body)
         m_StereoFrameIpd = m_Ipd * m_IpdScale;
     }
     m_StereoFramePoseActive = true;
+    EngineOffHand::LatchPair();
     UpdateScopeZoomSmooth();
     UpdateScopeAimOffset();
     if (m_OpenXrHelperBridgeActive)
@@ -23713,6 +24218,7 @@ void VR::EndStereoFramePose()
 {
     BMVR_PROF("vr EndStereoFramePose");
     m_StereoFramePoseActive = false;
+    EngineOffHand::UnlatchPair();
 }
 
 void VR::TickOpenXrHelperWatchdog()
@@ -24189,7 +24695,7 @@ void VR::McCompositeEyesToRing(uint32_t band, const L4D2VROpenXrPoseDesc* pose, 
     if (!IsMenuUp()
         && (bmvr::g_VrHandsGlovesEnabled || bmvr::g_VrHandsDebugBoxes || bmvr::g_HandHud || bmvr::g_DamageFlash
             || WeaponMenuOpen() || SettingsPanelOpen() || AimCrosshairVisible()
-            || (hands && hands->valid && (hands->aimBeamValid || hands->aimCrosshairValid))
+            || (hands && hands->valid && (hands->aimBeamValid || hands->aimCrosshairValid || hands->worldHint.on))
             || ToastVisible() || bmvr::g_DebugBlankEye >= 0.5f || bmvr::g_DebugGripZones || bmvr::g_DebugCollisionShapes))
     {
         t_HandSnap = (hands && hands->valid && bmvr::g_McHandSnapshot) ? hands : nullptr;
@@ -24342,21 +24848,36 @@ bool VR::ScopePipWanted()
     return (m_ScopePipFrame++ % every) == 0;
 }
 
+namespace
+{
+    // The drawn crossbow's rear lens on its scope bone, a hair on the eye's side of the glass: x of its middle, z of its
+    // axis, radius, and how much further forward the rim is.
+    struct ScopeLens { float x, z, r, dome; };
+    ScopeLens ScopeLensShape()
+    {
+        // Classic Weapons Pack: x 0.146 in the middle, 0.163 at r 0.28, 0.214 at 0.52, 0.307 at its rim 0.69.
+        if (MagReload::RigFlags(MagReload::kWeaponCrossbow) & MagReload::kRigXbowSlider)
+            return { 0.125f, 0.f, 0.7f, 0.15f };
+        return { 0.13f, 0.01f, 0.87f, 0.213f * 0.87f * 0.87f };
+    }
+}
+
 bool VR::AimDotBehindScopeLens(const Vector& eye, const Vector& dot, float halfAngle) const
 {
     const unsigned ms = MagReload::g_ScopeBoneMs.load(std::memory_order_acquire);
     if (!ViewmodelIsCrossbow() || ms == 0 || GetTickCount() - ms > 250)
         return false;
-    // bone_scope as drawn last (a frame old), the lens as in DrawScopeLens; a margin for the frame.
+    // bone_scope as drawn last (a frame old), a margin for the frame.
+    const ScopeLens lens = ScopeLensShape();
     const auto& b = MagReload::g_ScopeBone;
     const Vector f(b[0].load(std::memory_order_relaxed), b[4].load(std::memory_order_relaxed), b[8].load(std::memory_order_relaxed));
-    const Vector centre = Vector(b[3].load(std::memory_order_relaxed), b[7].load(std::memory_order_relaxed), b[11].load(std::memory_order_relaxed)) + f * 0.13f;
+    const Vector centre = Vector(b[3].load(std::memory_order_relaxed), b[7].load(std::memory_order_relaxed), b[11].load(std::memory_order_relaxed)) + f * lens.x;
     Vector dir = dot - eye;
     const float dist = VectorNormalize(dir);
     const float along = (centre - eye).Dot(dir);
     if (along <= 0.f || along >= dist)
         return false;
-    const float radius = 0.87f * f.Length() * 1.2f + halfAngle * along;
+    const float radius = lens.r * f.Length() * 1.2f + halfAngle * along;
     return (eye + dir * along - centre).LengthSqr() < radius * radius;
 }
 
@@ -24393,7 +24914,7 @@ void VR::DrawScopeLens(IDirect3DDevice9* device, int stereoEye, const float bone
     // the eye, x 0.154 in the middle to 0.31 at the rim (0.154 + 0.213 r^2),
     // axis (0, 0.01), radius 0.86. The same dome just on the eye's side of it,
     // so it covers the glass and the tube round it still covers the picture.
-    constexpr float kLensX = 0.13f, kLensZ = 0.01f, kLensR = 0.87f, kLensDome = 0.213f * kLensR * kLensR;
+    const auto [kLensX, kLensZ, kLensR, kLensDome] = ScopeLensShape();
     Vector f(bone[0], bone[4], bone[8]);
     Vector u(bone[1], bone[5], bone[9]);
     const Vector bz(bone[2], bone[6], bone[10]);
@@ -25670,6 +26191,8 @@ void VR::ReleaseVRRenderTargetsForDeviceReset()
 {
     bmvr::InvalidateClientSizeCache();
     ReleasePauseLayerCopies();
+    ReleaseWorldHintGpu();
+    ReleaseWristHudGpu();
     GpuTimerReleaseAll();
     std::lock_guard<TextureStateMutex> lock(m_TextureMutex);
     // Reset rebinds RT0 / recreates the backbuffer behind the hooks.
@@ -25687,6 +26210,7 @@ void VR::ReleaseVRRenderTargetsForDeviceReset()
     ReleaseT(m_D9LeftEyeSubmitSurface);
     ReleaseT(m_D9RightEyeSubmitSurface);
     g_VrGloves.OnDeviceLost();
+    HeldWater::DeviceLost();
     if (m_SceneCubemap)
     {
         m_SceneCubemap->Release();
@@ -28828,6 +29352,7 @@ std::atomic<const char*> MagReload::g_ScrubSeq{ nullptr };
 std::atomic<float> MagReload::g_ScrubCycle{ 0.f };
 std::atomic<bool> MagReload::g_ScrubActive{ false };
 std::atomic<bool> MagReload::g_NearWell{ false };
+std::atomic<unsigned> MagReload::g_ShellGrabs{ 0 };
 std::atomic<float> MagReload::g_SeatDistCm{ 0.f };
 std::atomic<float> MagReload::g_SeatAngleDeg{ 0.f };
 std::atomic<bool> MagReload::g_NearBolt{ false };
@@ -28852,6 +29377,9 @@ std::atomic<unsigned> MagReload::g_KeptWristMs{ 0 };
 std::atomic<float> MagReload::g_SupportShift[3]{};
 std::atomic<unsigned> MagReload::g_SupportShiftMs{ 0 };
 std::atomic<bool> MagReload::g_XbowDart{ true };
+std::atomic<float> MagReload::g_PalmWrist[12]{};
+std::atomic<float> MagReload::g_PalmOpen{ 0.f };
+std::atomic<unsigned> MagReload::g_PalmMs{ 0 };
 std::atomic<float> MagReload::g_XenWrist[12]{};
 std::atomic<unsigned> MagReload::g_XenWristMs{ 0 };
 std::atomic<unsigned> MagReload::g_SatchelBagMs{ 0 };
@@ -28867,6 +29395,7 @@ std::atomic<unsigned> MagReload::g_LeftTunnelMs{ 0 };
 std::atomic<unsigned> MagReload::g_DetonateHeldMs{ 0 };
 std::atomic<unsigned> MagReload::g_EjectTick{ 0 };
 std::atomic<unsigned> MagReload::g_RoundEjectTick{ 0 };
+std::atomic<float> MagReload::g_RoundFloorZ{ MagReload::kNoRoundFloor };
 std::atomic<int> MagReload::g_DryClicks{ 0 };
 std::atomic<unsigned> MagReload::g_BoltGrabEndMs{ 0 };
 std::atomic<float> MagReload::g_RoundWorld[12]{};
@@ -28976,13 +29505,21 @@ void VR::UpdateGrenadePin(uint32_t& buttons)
         s_trigSeen = false;
     }
     g_PinWeapon.store(on);
+    auto throwHint = [&] {
+        const char* label = nullptr;
+        int hand = 0;
+        bool hold = false;
+        char text[64];
+        std::snprintf(text, sizeof(text), "HOLD %s, LET GO TO THROW", FindBoundButton(bmvr::BindAction::Fire, false, label, hand, hold) ? label : "TRIGGER");
+        ShowUsageHint(UsageHint::GrenadeThrow, _strupr(text));
+    };
     // Without the pin step (setting off, or physical weapons off) the throw
     // hint comes with the grenade itself.
     {
         static bool s_grenadeWas = false;
         const bool grenadeOut = isGrenade && m_HasHeldWeapon && !m_EmptyHands && m_GameplayEligible;
         if (grenadeOut && !s_grenadeWas && !on && bmvr::g_VrHandThrow)
-            ShowUsageHint(UsageHint::GrenadeThrow, "HOLD TRIGGER, LET GO TO THROW");
+            throwHint();
         s_grenadeWas = grenadeOut;
     }
     if (!on)
@@ -29037,7 +29574,7 @@ void VR::UpdateGrenadePin(uint32_t& buttons)
         else if (g_PinPull.load() >= 2.5f)
         {
             s_state = kPinPulledInHand;
-            ShowUsageHint(UsageHint::GrenadeThrow, "HOLD TRIGGER, LET GO TO THROW");
+            throwHint();
             s_trigSeen = false;
             if (m_Game)
                 m_Game->PlayUiSound("weapons/grenade/special1.wav");
@@ -29077,7 +29614,82 @@ bool MagReload::PumpFollowsSupportHand()
     return g_Weapon.load(std::memory_order_relaxed) == kWeaponShotgun;
 }
 
+std::atomic<unsigned> MagReload::g_RigFlags{ 0 };
+
 const MagReload::WeaponDef& MagReload::Def(int weapon)
+{
+    const int i = (weapon >= 0 && weapon < kWeaponCount) ? weapon : 0;
+    const unsigned rig = RigFlags(i);
+    if (!rig)
+        return BaseDef(i);
+    // Juniez's Classic Weapons Pack crossbow (v_crossbow_classic.mdl): Black
+    // Mesa's crossbow rig at about 1.2x (bow bones 1.2x further out, the
+    // slider's travel 14.73 vs the handle's 12.27 units; tools/mdl_anim.py),
+    // the knob on the slider's right side: vertices of slider_export_bone at
+    // x 3.35..4.14, y -5.07..-0.87 (the stem down), z 1.78..2.60 in its frame,
+    // Black Mesa's lever 1.2x larger in the same place. Grab point = its
+    // outer end as on Black Mesa's lever (0.5 of 3.9 from the end there, 0.6
+    // here). The magazine (clip_export_bone) box sits 1.36 lower and 0.33
+    // further back in its frame than Black Mesa's and is 1.05x taller.
+    // Travel and string draw as Black Mesa's (vr_xbow_cock_classic.h).
+    static const WeaponDef kXbowClassic = [] {
+        WeaponDef d = BaseDef(kWeaponCrossbow);
+        d.boltBone = "slider_export_bone";
+        d.boltTravel = 14.73f;
+        d.magCenter[0] = 0.07f;
+        d.magCenter[1] = -0.66f;
+        d.magCenter[2] = -1.16f;
+        d.boltCenter[0] = 3.74f;
+        d.boltCenter[1] = -4.47f;
+        d.boltCenter[2] = 2.19f;
+        d.magBelowCentre = 6.55f;
+        d.slideDepth = 2.2f;
+        return d;
+    }();
+    if ((rig & kRigXbowSlider) && i == kWeaponCrossbow && !BaseDef(i).singleShot)
+        return kXbowClassic;
+    // Juniez's Classic Weapons Pack shotgun (v_shotgun_classic.mdl): the
+    // loading port (the slot under the receiver, user 2026-12-06 screenshot)
+    // is 5.35 units further forward on bone_gun than Black Mesa's; the shell
+    // guide and the seat check sat behind it.
+    static const WeaponDef kShotgunClassic = [] {
+        WeaponDef d = BaseDef(kWeaponShotgun);
+        d.wellCenter[0] = 12.55f;
+        d.wellCenter[1] = -1.30f;
+        d.wellCenter[2] = 1.14f;
+        return d;
+    }();
+    if ((rig & kRigClassicShotgun) && i == kWeaponShotgun)
+        return kShotgunClassic;
+    // The pack's RPG (v_rpg_classic.mdl): its rocket is x 0..14.8 on RPG_Projectile, Black Mesa's -15.6..12.7, so it
+    // sat 9 units off in the hand (user 2026-12-25).
+    static const WeaponDef kRpgClassic = [] {
+        WeaponDef d = BaseDef(kWeaponRpg);
+        d.magCenter[0] = 7.38f;
+        d.objLength = 14.78f;
+        return d;
+    }();
+    if ((rig & kRigClassicRpg) && i == kWeaponRpg)
+        return kRpgClassic;
+    // No bolt / slide / handle on the model (the pack's MP5): as the RPG and
+    // the .357, nothing to rack (the gun is chambered with the magazine in).
+    if (rig & kRigNoBolt)
+    {
+        static const auto kNoBolt = [] {
+            std::array<WeaponDef, kWeaponCount> a{};
+            for (int k = 0; k < kWeaponCount; ++k)
+            {
+                a[k] = BaseDef(k);
+                a[k].boltBone = nullptr;
+            }
+            return a;
+        }();
+        return kNoBolt[i];
+    }
+    return BaseDef(i);
+}
+
+const MagReload::WeaponDef& MagReload::BaseDef(int weapon)
 {
     // Sounds: Black Mesa has one wav per whole reload, so the handling sounds
     // come from the Half-Life 2 sounds the game mounts itself (hl2/).
@@ -29158,7 +29770,7 @@ const MagReload::WeaponDef& MagReload::Def(int weapon)
         { "glock", "bone_clip", "Bone01", 17, 1.8f, true,
           "weapons/pistol/pistol_empty.wav", "weapons/glock/reload_roundchambered.wav",
           { 2.79f, -0.08f, 0.04f }, { 2.31f, -0.05f, 0.05f }, false, nullptr, { 0, 0, 0 }, nullptr,
-          0.f, 2.86f, 9.f, nullptr, nullptr, nullptr, nullptr, -1, false, nullptr, {}, 3.f, 6.4f },
+          0.f, 2.86f, 9.f, nullptr, nullptr, nullptr, nullptr, -1, false, nullptr, {}, 0.f, 6.4f },
         // Port: Black Mesa's tuned point moved with the receiver, which sits
         // ~0.35 lower and ~0.5 further right on bone_gun (tube axis and
         // ejection port in both models); shell 3.96 long; the action bar
@@ -29205,8 +29817,16 @@ const MagReload::WeaponDef& MagReload::Def(int weapon)
 const ClipHandPose::Pose& ClipHandPose::Get(int id)
 {
     const int i = (id >= 0 && id < kCount) ? id : 0;
+    // Both games: held by its base, not as in the reload clip (vr_glock_mag_pose.h).
+    if (i == kGlockMag)
+        return GlockMagPose::kPinch;
+    // MP5: the fingers fitted to the magazine (vr_mp5_mag_pose.h).
     if (!bmvr::IsBlueShift())
-        return kPoses[i];
+        return i == kMp5Mag ? Mp5MagPose::kGrip
+            : i == kXbowMag && (MagReload::RigFlags(MagReload::kWeaponCrossbow) & MagReload::kRigXbowSlider)
+            ? PackGrips::kXbowMag
+            : i == kRpgRocket && (MagReload::RigFlags(MagReload::kWeaponRpg) & MagReload::kRigClassicRpg)
+            ? PackGrips::kRpgRocket : kPoses[i];
     // MP5 magazine: Black Mesa's grip (user 2026-12-04: Blue Shift's own
     // reload frame looked strange). Blue Shift's magazine is Black Mesa's
     // mesh: Clip_New's rigid vertices of both v_mp5.mdl (tools/mdl_anim.py)
@@ -29223,63 +29843,13 @@ const ClipHandPose::Pose& ClipHandPose::Get(int id)
                 0.020163f, 0.980119f, 0.197384f, -8.668118f,
                 0.000485f, -0.197434f, 0.980316f, -9.139543f,
             };
-            Pose p = kPoses[kMp5Mag];
+            Pose p = Mp5MagPose::kGrip;
             float o[12];
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 4; ++c)
                     o[r * 4 + c] = p.object[r * 4 + 0] * T[c] + p.object[r * 4 + 1] * T[4 + c] + p.object[r * 4 + 2] * T[8 + c]
                         + (c == 3 ? p.object[r * 4 + 3] : 0.f);
             std::memcpy(p.object, o, sizeof(o));
-            // Fingers fitted to the magazine (user screenshots 2026-12-04):
-            // the thumb sank into its side (the magazine centre lands 0.19
-            // units nearer the thumb than in Black Mesa); turned 12 deg away
-            // it stood clear off it, so 5 deg. The four fingers curled past
-            // its far edge with a gap to it: turned 8 deg towards it. Each
-            // chain turns as a whole about its base joint, in the plane of
-            // base -> third joint and base -> magazine centre.
-            {
-                const float mc[3] = { 0.00f, -0.39f, 0.94f }; // WeaponDef magCenter, Blue Shift mp5
-                float c[3];
-                for (int r = 0; r < 3; ++r)
-                    c[r] = o[r * 4 + 0] * mc[0] + o[r * 4 + 1] * mc[1] + o[r * 4 + 2] * mc[2] + o[r * 4 + 3];
-                // deg > 0: towards the magazine centre.
-                auto turnChain = [&](int first, float deg) {
-                    float b[3], v[3], w[3];
-                    for (int r = 0; r < 3; ++r)
-                    {
-                        b[r] = p.fingers[first][r * 4 + 3];
-                        v[r] = p.fingers[first + 2][r * 4 + 3] - b[r];
-                        w[r] = c[r] - b[r];
-                    }
-                    float k[3] = { v[1] * w[2] - v[2] * w[1], v[2] * w[0] - v[0] * w[2], v[0] * w[1] - v[1] * w[0] };
-                    const float kl = std::sqrt(k[0] * k[0] + k[1] * k[1] + k[2] * k[2]);
-                    if (kl < 1e-4f)
-                        return;
-                    for (float& x : k)
-                        x /= kl;
-                    const float a = deg * (3.14159265f / 180.f);
-                    const float ca = std::cos(a), sa = std::sin(a), t = 1.f - ca;
-                    const float R[3][3] = {
-                        { ca + k[0] * k[0] * t, k[0] * k[1] * t - k[2] * sa, k[0] * k[2] * t + k[1] * sa },
-                        { k[1] * k[0] * t + k[2] * sa, ca + k[1] * k[1] * t, k[1] * k[2] * t - k[0] * sa },
-                        { k[2] * k[0] * t - k[1] * sa, k[2] * k[1] * t + k[0] * sa, ca + k[2] * k[2] * t } };
-                    for (int j = first; j < first + 3; ++j)
-                    {
-                        float* f = p.fingers[j];
-                        float n[12];
-                        for (int r = 0; r < 3; ++r)
-                        {
-                            for (int col = 0; col < 3; ++col)
-                                n[r * 4 + col] = R[r][0] * f[0 * 4 + col] + R[r][1] * f[1 * 4 + col] + R[r][2] * f[2 * 4 + col];
-                            n[r * 4 + 3] = b[r] + R[r][0] * (f[3] - b[0]) + R[r][1] * (f[7] - b[1]) + R[r][2] * (f[11] - b[2]);
-                        }
-                        std::memcpy(f, n, sizeof(n));
-                    }
-                };
-                turnChain(0, -5.f); // thumb
-                for (int first = 3; first < 15; first += 3)
-                    turnChain(first, 8.f); // index, middle, ring, pinky
-            }
             return p;
         }();
         return s_mp5Mag;
@@ -29289,7 +29859,7 @@ const ClipHandPose::Pose& ClipHandPose::Get(int id)
 
 bool MagReload::RocketInFist()
 {
-    return bmvr::g_VrClipHandRpg && bmvr::g_PhysicalWeapons
+    return bmvr::g_VrClipHandRpg && bmvr::g_PhysicalWeapons && InHandClipPose(kWeaponRpg) < 0
         && g_Weapon.load(std::memory_order_relaxed) == kWeaponRpg
         && g_State.load(std::memory_order_relaxed) == kInHand;
 }
@@ -29307,6 +29877,9 @@ int MagReload::InHandClipPose(int weapon)
     // pushing the rocket, which did not read as holding it (user
     // 2026-11-19); with VrClipHandRpg the glove closes into a fist and the
     // rocket runs through it instead (RocketInFist, ApplyMagReloadBones).
+    // The Classic Weapons Pack's hand does wrap round its rocket.
+    case kWeaponRpg:
+        return (RigFlags(kWeaponRpg) & kRigClassicRpg) && !bmvr::IsBlueShift() ? ClipHandPose::kRpgRocket : ClipHandPose::kNone;
     default: return ClipHandPose::kNone;
     }
 }
@@ -29340,9 +29913,16 @@ int MagReload::WantedClipHandPose()
             return ClipHandPose::kGlockSlide;
         return ClipHandPose::kNone;
     }
-    if (g_State.load(std::memory_order_relaxed) == kInHand)
+    // (Also just after it clicked home: the palm is still on its base.)
+    if (g_State.load(std::memory_order_relaxed) == kInHand || (w == kWeaponGlock && PalmOnMag()))
         return InHandClipPose(w);
     return ClipHandPose::kNone;
+}
+
+bool MagReload::PalmOnMag()
+{
+    const unsigned ms = g_PalmMs.load(std::memory_order_relaxed);
+    return ms && GetTickCount() - ms < 60;
 }
 
 bool VR::OffhandWorldPoseForDraw(Vector& pos, QAngle& ang) const
@@ -29374,6 +29954,7 @@ bool VR::HandWorldPoseForDraw(bool right, Vector& pos, QAngle& ang) const
     // A hand on a ladder rung is drawn there, as the glove pass places it
     // (the game-drawn hands' pose is relative to that spot; from the bare
     // controller they floated wherever it was, user 2026-12-02).
+    LoadedHandPose(!right, body, tracking, ang);
     const Vector raw = tracking;
     const bool pinned = PinnedHandDrawPos(!right, body, tracking, nullptr);
     // The game-drawn hand's pose comes from the last glove pass (it runs
@@ -29401,6 +29982,11 @@ int VR::MagReloadWeaponNow(bool holstered) const
     // here: with empty hands no viewmodel shows, only its reload clips hide.
     if (holstered ? !m_EmptyHands : (!m_HasHeldWeapon || m_EmptyHands))
         return MagReload::kWeaponNone;
+    return MagReloadWeaponKind();
+}
+
+int VR::MagReloadWeaponKind() const
+{
     if (ViewmodelIsMp5())
         return MagReload::kWeaponMp5;
     if (ViewmodelIsGlock())
@@ -29769,7 +30355,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
         return true;
     };
     // A magazine (or the .357's rounds) leaves the gun with live rounds in
-    // it: they are lost only with "Ejected rounds are lost" (VrMagDiscard)
+    // it: they are lost only with "Ejected magazines are lost" (VrMagDiscard)
     // and while the reserve can refill it; `keep` rounds stay (a chambered
     // round). Every magazine-out path calls this (hand pull, eject button,
     // .357 cylinder), so the rule lives in one place.
@@ -29839,7 +30425,13 @@ void VR::UpdateMagReload(uint32_t& buttons)
             else if (w.mag != kLoaded)
                 unpark("filled with the magazine out");
             else if (clip < w.parkFill)
+            {
+                // The round put back hides the shot's drop in the count from the string check below (user 2026-12-25:
+                // the first shot after a reload with a bolt on the string needed no pull).
                 unpark("first shot");
+                if (StringDrawn(def))
+                    w.chambered = false;
+            }
             else if (clip > w.parkFill)
                 w.parkFill = clip;
         }
@@ -29899,18 +30491,45 @@ void VR::UpdateMagReload(uint32_t& buttons)
         if (!s_tinkAt)
             s_tinkAt = 1;
     };
+    // The floor (or table) under the gun, for the rounds about to leave it.
+    auto findRoundFloor = [&]() {
+        float z = kNoRoundFloor;
+        if (m_Game && m_Game->m_EngineTrace && m_Game->m_EngineClient)
+        {
+            const Vector from = GetRecommendedViewmodelAbsPos(BodyOrigin());
+            CTraceFilterSkipSelf filter(m_Game->GetClientEntity(m_Game->m_EngineClient->GetLocalPlayer()), 0);
+            CGameTrace tr{};
+            tr.fraction = 1.f;
+            Ray_t ray;
+            ray.Init(from, from - Vector(0.f, 0.f, 200.f));
+            m_Game->m_EngineTrace->TraceRay(ray, CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_WINDOW | CONTENTS_GRATE, &filter, &tr);
+            if (!tr.startsolid && !tr.allsolid && tr.fraction > 0.f && tr.fraction < 1.f)
+                z = from.z - 200.f * tr.fraction;
+        }
+        g_RoundFloorZ.store(z);
+    };
     // A live round thrown out of the chamber by working the action (MP5
-    // charging handle, glock slide, ...): it flies out and lands either way;
-    // it leaves the count only with "Ejected rounds are lost" (VrMagDiscard).
-    // One place for every rack path (user 2026-12-04: the MP5 handle had its
-    // own copy and kept costing a round after the slide was fixed).
+    // charging handle, glock slide, ...): it flies out, lands and leaves the
+    // count, also with "Ejected magazines are lost" off (user 2026-12-23: that
+    // setting is about the rounds in an ejected magazine).
+    // One place for every rack path.
     auto ejectChamberedRound = [&]() {
         if (clip <= 0)
             return;
-        if (bmvr::g_VrMagDiscard)
-            writeClip(clip - 1);
+        // As a shot from the chamber: the rounds counted for the next
+        // magazine lose it.
+        if (writeClip(clip - 1) && w.mag != kLoaded && w.outBase > 0)
+            w.outBase -= 1;
+        Game::logMsg("Mag reload: %s live round racked out, %d left", def.name, clip);
+        findRoundFloor();
         g_RoundEjectTick.store(now ? now : 1);
         tinkLater(false);
+        // The seated magazine's last round: empty as after the last shot. The
+        // game refills its count at 0 by itself, and the next stroke chambered
+        // from that (user 2026-12-25: 0 -> 17 with no magazine swapped). Not
+        // while a just seated magazine still waits for its refill.
+        if (clip == 0 && w.mag == kLoaded && w.seatShow < 0 && !w.parked)
+            markEmpty(weapon, "last round racked out");
     };
     if (s_tinkAt && static_cast<int>(now - s_tinkAt) >= 0)
     {
@@ -30198,6 +30817,9 @@ void VR::UpdateMagReload(uint32_t& buttons)
         else if (!boltGrab && gripEdge && w.mag != kInHand && w.shells < tubeCap && atLeftHip())
         {
             w.mag = kInHand;
+            // A new shell: nothing left of the last one's way into the port, or it loads itself in the hand.
+            g_NearWell.store(false);
+            g_ShellGrabs.fetch_add(1);
             g_SqueezeSpent.store(true); // not a two-hand grab too (magazine above)
             Buzz(bmvr::haptics::Ev::AmmoFromHip, OffHandRole());
             Game::logMsg("Mag reload: shotgun shell taken from the hip (%d in the tube)", w.shells);
@@ -30353,8 +30975,6 @@ void VR::UpdateMagReload(uint32_t& buttons)
                 sound(def.emptyClick);
                 if (w.shells <= 0 && tubeRounds != 0)
                     ShowAmmoZoneHint(UsageHint::GrabShell, "SHELLS");
-                if (w.shells > 0 && w.needPump)
-                    ShowUsageHint(UsageHint::Pump, "PUMP IT");
                 Game::logMsg("Mag reload: shotgun fire blocked (tube %d, game %d, needPump %d, pull %.2f, pump grabbed %d)",
                     w.shells, clip, w.needPump ? 1 : 0, pull, boltGrab ? 1 : 0);
             }
@@ -30447,6 +31067,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
             s_phase = 2;
             if (!bmvr::g_Vr357Tilt)
             {
+                findRoundFloor();
                 g_357EjectTick.store(now ? now : 1);
                 if (gameRounds != 0)
                     arm357(ShowAmmoZoneHint(UsageHint::GrabLoader, "SPEED LOADERS"));
@@ -30474,6 +31095,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
             }
             if (m_RightControllerTrackingValid && pitch >= bmvr::g_Vr357TiltPitch)
             {
+                findRoundFloor();
                 g_357EjectTick.store(now ? now : 1);
                 Buzz(bmvr::haptics::Ev::RevolverOpen, GunHandRole());
                 Game::logMsg("Mag reload: 357 tilted %.0f deg, empties out", pitch);
@@ -30493,6 +31115,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
         else if (w.mag == kEmpty && s_phase == 2 && gripEdge && atLeftHip())
         {
             w.mag = kInHand;
+            g_NearWell.store(false);    // as the shotgun's shell
             g_SqueezeSpent.store(true); // not a two-hand grab too (magazine above)
             Buzz(bmvr::haptics::Ev::AmmoFromHip, OffHandRole());
             Game::logMsg("Mag reload: 357 speed loader taken from the hip");
@@ -30727,8 +31350,6 @@ void VR::UpdateMagReload(uint32_t& buttons)
         Game::logMsg("Mag reload: %s magazine taken from the hip", def.name);
         // The reload held back for a chambered round (no-op once it ran).
         startGameReload(false);
-        ShowUsageHint(UsageHint::InsertMag, weapon == kWeaponGlock ? "PUSH IT UP INTO THE GRIP"
-            : weapon == kWeaponMp5 ? "PUSH IT INTO THE MAG WELL" : "PUSH IT INTO THE CROSSBOW");
     }
     else if (w.mag == kInHand)
     {
@@ -30749,7 +31370,9 @@ void VR::UpdateMagReload(uint32_t& buttons)
             // almost freely, a few faint ticks.
             const bool mp5 = weapon == kWeaponMp5;
             const bool boltOpen = mp5 && w.handleLocked;
-            const DWORD tickEvery = !mp5 ? 120 : boltOpen ? 220 : 70;
+            // Glock: the last bit, under the palm, pushes back harder.
+            const bool glockPush = weapon == kWeaponGlock && slide > 0.85f;
+            const DWORD tickEvery = glockPush ? 60 : !mp5 ? 120 : boltOpen ? 220 : 70;
             if (onRail && !s_railWas)
                 Buzz(bmvr::haptics::Ev::MagAtWell, OffHandRole());
             else if (onRail && now - s_tickMs > tickEvery)
@@ -30757,7 +31380,7 @@ void VR::UpdateMagReload(uint32_t& buttons)
                 s_tickMs = now;
                 const float in = (std::clamp)(slide, 0.f, 1.f);
                 if (!mp5)
-                    Buzz(bmvr::haptics::Ev::RailTick, OffHandRole(), 0.15f, 1.f + slide);
+                    Buzz(bmvr::haptics::Ev::RailTick, OffHandRole(), glockPush ? 0.35f : 0.15f, 1.f + slide);
                 else if (boltOpen)
                     Buzz(bmvr::haptics::Ev::RailTick, OffHandRole(), 0.08f);
                 else
@@ -30815,13 +31438,6 @@ void VR::UpdateMagReload(uint32_t& buttons)
             }
             Game::logMsg("Mag reload: %s seated (%.1f cm, %.0f deg; clip %d, game reload %d, chambered %d)",
                 def.name, g_SeatDistCm.load(), g_SeatAngleDeg.load(), clip, s_pulseReload ? 1 : 0, w.chambered ? 1 : 0);
-            // Next step right away (the pistol is the first gun: user
-            // 2026-11-30), not only after a click on the unchambered gun.
-            if (!w.chambered && def.boltBone)
-                ShowUsageHint(weapon == kWeaponGlock ? UsageHint::RackSlide
-                        : weapon == kWeaponCrossbow ? UsageHint::DrawString : UsageHint::ChargingHandle,
-                    weapon == kWeaponGlock ? "RACK THE SLIDE" : weapon == kWeaponCrossbow ? "PULL THE HANDLE BACK" : "PULL THE CHARGING HANDLE",
-                    weapon == kWeaponCrossbow ? 4 : 2);
         }
         else if (released)
         {
@@ -31113,6 +31729,17 @@ void VR::UpdateMagReload(uint32_t& buttons)
             s_slideArmed = false;
         }
     }
+    // ActionGrabAnyTime off: the slide / handle is only for the hand while the gun needs it. A round chambered, the hand
+    // comes off and has to open before it takes anything again (g_SqueezeSpent, set at the grab): held on, every further
+    // stroke threw a round out (user 2026-12-24, MP5 and Glock).
+    if (boltGrab && !bmvr::g_ActionGrabAnyTime && w.chambered)
+    {
+        boltGrab = false;
+        s_boltFull = false;
+        g_SqueezeSpent.store(true);
+        g_BoltGrabEndMs.store(now ? now : 1);
+        Game::logMsg("Mag reload: %s chambered, the hand comes off the bolt", def.name);
+    }
     g_BoltGrab.store(boltGrab);
 
     // A hand resting on a closed slide / handle does not block the trigger.
@@ -31138,14 +31765,9 @@ void VR::UpdateMagReload(uint32_t& buttons)
             sound(def.emptyClick);
             Game::logMsg("Mag reload: %s fire blocked (mag state %d, chambered %d, bolt grabbed %d, game clip %d)",
                 def.name, w.mag, w.chambered ? 1 : 0, boltGrab ? 1 : 0, clip);
-            // Loaded but nothing chambered: the step people miss.
-            if (w.mag == kLoaded && !w.chambered && clip > 0)
-                ShowUsageHint(weapon == kWeaponGlock ? UsageHint::RackSlide
-                        : weapon == kWeaponCrossbow ? UsageHint::DrawString : UsageHint::ChargingHandle,
-                    weapon == kWeaponGlock ? "RACK THE SLIDE" : weapon == kWeaponCrossbow ? "PULL THE HANDLE BACK" : "PULL THE CHARGING HANDLE",
-                    weapon == kWeaponCrossbow ? 4 : 2);
-            // Fired dry: the first step is the eject button.
-            else if (w.mag == kDry)
+            // Fired dry: the first step is the eject button. (Loaded with nothing chambered: the reload guide on the
+            // slide / handle says it.)
+            if (w.mag == kDry)
             {
                 char hint[64]{};
                 BoundButtonPhrase(bmvr::BindAction::Reload, "RELOAD", "EJECT MAGAZINE", hint, sizeof(hint));

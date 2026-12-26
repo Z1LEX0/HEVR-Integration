@@ -44,6 +44,9 @@ struct VrGhostParams
     // depth-tests the guide against the scene; 1 = no depth test (parts
     // drawn exactly over the gun's own, which would flicker).
     float occludedDim = 1.f;
+    // Plane in the part's own frame (xyz . p + w > 0 = sticks out of the gun): the rest is always drawn at
+    // occludedDim, also where the outline and glow reach past the gun's thin walls. xyz 0 = none.
+    float outside[4] = { 0.f, 0.f, 0.f, 1.f };
     // The fill's rolling scanlines (and the tracking band in them): 0 = a
     // plain faint fill (the item highlight).
     float scanlines = 1.f;
@@ -130,10 +133,10 @@ private:
     // 0-3 gloves (hev/bare x left/right), 4 the satchel detonator (BMVR).
     // BMVR: 5/6 = gun-hand cuff caps, 17/18 + 22/23 + 20/21 + 4/7 gun arm
     // caps, 24.. = reload guide parts (kGhostMeshBase; was 8, which ran into
-    // the arm caps' slots once there were ten parts), 36/37 = the pickup
+    // the arm caps' slots once there were ten parts), 48/49 = the pickup
     // highlight (kPickupMeshBase, one per hand; vr_pickup.cpp).
-    std::array<MeshResources, 40> m_Meshes{};
+    std::array<MeshResources, 52> m_Meshes{};
 public:
     static constexpr int kGhostMeshBase = 24;
-    static constexpr int kPickupMeshBase = 36;
+    static constexpr int kPickupMeshBase = 48;
 };

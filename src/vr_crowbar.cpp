@@ -508,7 +508,7 @@ void VR::UpdateCrowbarMelee()
     // Same crowbar/wrench test as IsCrowbarWeaponModel, classified once in
     // NoteViewmodelModel; the old per-frame std::string copy of the model
     // path under m_ControllerMutex heap-allocated every Present.
-    if (!ViewmodelIsCrowbar())
+    if (!ViewmodelIsCrowbar() || GunOutOfSight())
     {
         m_MeleeNewSwing = true;
         m_MeleeHitEntity = nullptr;
@@ -936,6 +936,47 @@ void VR::CarryThrowEnd()
     m_CarryThrowHand.store(-1, std::memory_order_release);
 }
 
+bool VR::CarryHandVelocity(Vector& out)
+{
+    constexpr double kFitSec = 0.066, kMaxGapSec = 0.04;
+    std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+    if (m_CarryThrowHand.load(std::memory_order_acquire) < 0 || !m_ThrowHandValid)
+        return false;
+    const double from = ThrowNowSec() - kFitSec;
+    ThrowSample w[16];
+    int n = 0;
+    double tm = 0.0;
+    Vector xm(0, 0, 0);
+    for (int k = 0; k < 16; ++k)
+    {
+        const ThrowSample& smp = m_ThrowSamples[(m_ThrowSampleNext + 2 * kThrowSamples - 1 - k) % kThrowSamples];
+        if (smp.t < from || smp.t < m_ThrowPressT || (n > 0 && w[n - 1].poseT - smp.poseT > kMaxGapSec))
+            break;
+        w[n++] = smp;
+        tm += smp.poseT;
+        xm += smp.local;
+    }
+    if (n < 3)
+        return false;
+    tm /= n;
+    xm *= 1.f / static_cast<float>(n);
+    double stt = 0.0;
+    Vector stx(0, 0, 0);
+    for (int i = 0; i < n; ++i)
+    {
+        const double dt = w[i].poseT - tm;
+        stt += dt * dt;
+        stx += (w[i].local - xm) * static_cast<float>(dt);
+    }
+    if (stt <= 1e-9)
+        return false;
+    const Vector v = stx * static_cast<float>(1.0 / stt);
+    float s = 0.f, c = 1.f;
+    SinCos(DEG2RAD(m_RotationOffsetY.load(std::memory_order_acquire)), &s, &c);   // tracking -> world: the turn only
+    out = Vector(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
+    return true;
+}
+
 bool VR::TryGetThrowOrigin(Vector& out)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
@@ -948,6 +989,9 @@ bool VR::TryGetThrowOrigin(Vector& out)
         out = m_ThrowHandWorld;
     return true;
 }
+
+// Row "Throw strength": the hand's speed -> what it throws leaves with.
+float VR::ThrowSpeedScale() { return (2.f / 3.f) * std::max(0.1f, bmvr::g_ThrowScale); }
 
 bool VR::TryGetThrowVelocity(Vector& out, bool atRelease)
 {
@@ -1313,7 +1357,7 @@ bool VR::TryGetThrowVelocity(Vector& out, bool atRelease)
     float s = 0.f, c = 1.f;
     SinCos(DEG2RAD(m_RotationOffsetY.load(std::memory_order_acquire)), &s, &c);
     Vector world(best.x * c - best.y * s, best.x * s + best.y * c, best.z);
-    world *= (2.f / 3.f) * std::max(0.1f, bmvr::g_ThrowScale);
+    world *= ThrowSpeedScale();
     const float speed = world.Length();
     diag.uncapped = speed;
     if (speed > 0.f)

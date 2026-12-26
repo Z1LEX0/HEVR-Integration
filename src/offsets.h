@@ -257,6 +257,9 @@ public:
     // CBasePropDoor (also CPropDoorRotating; RTTI vtables 0x656848 / 0x658750 slot +0x98, no other class): the same,
     // | 0x210 unless m_spawnflags bit 15 (SF_DOOR_IGNORE_USE). Hooked so physical doors can be hand-only (VR::DoorObjectCaps).
     static inline int kCBasePropDoor_ObjectCaps_Server = 0x257C40; // beta 27526170 (was 0x257940)
+    // CBaseDoor (also CRotDoor; RTTI vtables 0x606AA8 / 0x6072B4 slot +0x98, both builds): CBaseEntity's | 0x210 with
+    // m_spawnflags bit 8 (SF_DOOR_USE_OPENS). Hooked for the lockers and gates the hands open (VR::DoorObjectCaps).
+    static inline int kCBaseDoor_ObjectCaps_Server = 0x15CAE0;
     static constexpr int kServerEntity_AcceptInputVtOff = 0x9C;
     // server.dll CBaseEntity::GetDataDescMap, vtable slot 13 (+0x34), stable 26768221
     // (tools/offsets/vtable_slots.py 2026-12-07): `mov eax, <datamap_t>; ret` in every class,
@@ -292,6 +295,11 @@ public:
     // server.dll CBaseEntity::StopSound(const char* name), thiscall, ret 4, stable 26768221 (disassembled 2026-12-21):
     // DoorCloseMoveDone calls it at 0x253D95 with m_SoundMoving, before EmitSound(m_SoundClose).
     static inline int kCBaseEntity_StopSound_Server = 0x286990; // beta 27526170 (was 0x286690)
+    // server.dll COutputEvent::FireOutput(CBaseEntity* activator, CBaseEntity* caller, float delay), thiscall, ret 0xC,
+    // the same place in 26768221 and 27526170 (disassembled 2026-12-23): CBasePropDoor's DoorOpen calls it on m_OnOpen,
+    // DoorOpenMoveDone on m_OnFullyOpen, DoorClose on m_OnClose, DoorCloseMoveDone on m_OnFullyClosed. Fired for
+    // doors opened by hand.
+    static inline int kCOutputEvent_FireOutput_Server = 0x146470;
     // server.dll CBaseEntity::SetCollisionGroup(int), thiscall, ret 4, stable 26768221
     // (disassembled 2026-12-15, 128 direct callers): compares with m_CollisionGroup +0x1E0
     // (datamap name), network state change, writes it, then CollisionRulesChanged 0x11E140
@@ -368,6 +376,10 @@ public:
     static constexpr int kServerTrackTrain_DesiredSpeed = 0x404;
     static constexpr int kServerTrackTrain_Owner = 0x428;
     static inline uint32_t kServerTrackTrainOwnerStoreRva = 0x2A225E; // beta 27526170 (was 0x2A1F5E)
+    // server.dll CFuncTrackTrain::Next(), thiscall, no arguments (2026-12-23): the only user of "TRAIN(%s): Speed is 0"
+    // and "TRAIN(%s): Lost path"; then m_ppath +0x354 ->LookAhead(origin less m_height +0x394, m_flSpeed +0x6C * 0.1, 1),
+    // as in the SDK's trains.cpp. Sets the train's velocity and turn, applied later in the same tick. Hooked: vr_tram.cpp EaseTurn.
+    static inline uint32_t kServerTrackTrainNextRva = 0x29E950; // beta 27526170 (was 0x29E650)
     static constexpr int kIPhysicsObject_SetVelocityVt = 0xC4;
     static constexpr int kIPhysicsObject_GetVelocityVt = 0xCC;
     static inline int kCPhysicsObject_SetVelocity_VPhysics = 0x1AD20;
@@ -405,6 +417,14 @@ public:
     // Picking items up by pointing (vr_pickup.cpp) calls it only when the item's
     // m_pfnTouch holds this RVA.
     static inline int kCBasePickup_PickupTouch_Server = 0x32E290; // beta 27526170 (was 0x32DF90)
+    // server.dll CBaseCombatWeapon::DefaultTouch(CBaseEntity* other), thiscall, ret 4: the touch of a weapon entity lying
+    // around (weapon_mp5, weapon_frag ...: what a killed soldier drops; the maps lay CItem_weapon_* instead). Virtual,
+    // vtable +0x3DC, the same function in every weapon class; m_pfnTouch holds the compiler's stub for the slot
+    // (`mov eax,[ecx] / jmp [eax+3DCh]`, 0x1038B4). Leaves unless other is a player, then player->BumpWeapon (+0x680,
+    // 0x473F30): a gun not owned is equipped, of an owned one the rounds are taken and it is removed, or it stays when
+    // there is no room. Spawnflag 2 = players cannot take it.
+    static inline int kCBaseCombatWeapon_DefaultTouch_Server = 0x1044E0; // the same in beta 27526170 and stable 26768221
+    static constexpr int kServerWeapon_DefaultTouchVt = 0x3DC;
     // server.dll CItem_HealthKitRagdoll::Touch(CBaseEntity* other), thiscall, ret 4 (traced
     // 2026-12-13, stable 26768221): the health kit an NPC drops when the player is low
     // (entity "item_healthkit_ragdoll_clone", created by an NPC Event_Killed override at
@@ -452,6 +472,17 @@ public:
     static inline uint32_t kServerWeaponFireOriginReturnRvas[6] = { 0x34F2B9, 0x4906D4, 0x4865B5, 0x48683B, 0x48CD65, 0x48E1C5 }; // beta 27526170 (26768221: 0x34EFB9 0x4903C4 0x4862A5 0x48652B 0x48CA55 0x48DEB5)
     // engine.dll: Play(0, 0, DSBPLAY_LOOPING) of the sound mix buffer (vr_audio_focus.cpp).
     static inline int kMixPlayInsnRva = 0x5FB13; // beta 27526170 (was 0x5FAE3)
+
+    // The player's body against loose props (vr_body_radius.cpp), server.dll; what each does is described there.
+    static inline int kCBasePlayer_InitVCollision_Server = 0x22F0A0; // beta 27526170 (was 0x22EDA0); CBasePlayer::InitVCollision(origin, velocity): makes the player's physics shadow
+    static inline int kPhysCreateBbox_Server = 0x21C920; // beta 27526170 (was 0x21C620); PhysCreateBbox(mins, maxs), cdecl
+    static inline int kCGameMovement_LockTraceFilter_Server = 0x1A6F90; // CGameMovement::LockTraceFilter(group)
+    static inline int kCGameMovement_TracePlayerBBox_Server = 0x1A8940; // CGameMovement::TracePlayerBBox(start, end, mask, group, trace)
+    static inline int kCGameMovement_TestPlayerPosition_Server = 0x1A8820; // CGameMovement::TestPlayerPosition(ret, pos, group, trace)
+    static inline int kCGameMovement_GetPlayerMins_Server = 0x1A60B0; // CGameMovement::GetPlayerMins(ret)
+    static inline int kCGameMovement_GetPlayerMaxs_Server = 0x1A5F10; // CGameMovement::GetPlayerMaxs(ret)
+    static inline int kUtilTraceEntity_Server = 0x2B98F0; // beta 27526170 (was 0x2B95F0); UTIL_TraceEntity(entity, start, end, mask, ignore, group, trace), cdecl
+    static inline int kCTraceFilterEntity_ShouldHitEntity_Server = 0x2B7E90; // beta 27526170 (was 0x2B7B90); CTraceFilterEntity::ShouldHitEntity(entity, mask)
 
     // server.dll grenade spawn, cdecl (type, Vector* velocity, AngularImpulse*,
     // CBaseEntity* owner, CBaseEntity* thrower, int mode) -> grenade. Type 1 =
@@ -754,6 +785,22 @@ public:
     // client.dll camera-facing sprite quad (FUN_100821a0). cdecl, origin* +
     // width/height/color. Unique bytes: 53 8B DC 83 EC 08 83 E4 F0 83 C4 04 55 8B 6B 04
     static inline int kSpriteQuad = 0x745F0; // beta 27526170 (was 0x743D0)
+    // The mesh calls that function makes (read at 0x74A11..0x74E8E of build 27526170 and 0x747F1.. of 26768221, same
+    // slots and layout), used to draw a strip of our own; checked in its code before first use (SpriteQuadUsesMeshSlots).
+    static constexpr int kIMatRenderContext_GetDynamicMesh = 0xE0;   // (buffered, vertex override, index override, material)
+    static constexpr int kIMesh_SetPrimitiveType = 0x2C;             // 2 = triangles
+    static constexpr int kIMesh_Draw = 0x34;                         // (first index -1, count 0) = all
+    static constexpr int kIMesh_LockMesh = 0x48;                     // (vertices, indices, MeshDesc_t&)
+    static constexpr int kIMesh_UnlockMesh = 0x54;                   // (vertices, indices, MeshDesc_t&)
+    static constexpr int kMeshDesc_PositionStride = 0x00;
+    static constexpr int kMeshDesc_ColorStride = 0x10;
+    static constexpr int kMeshDesc_TexCoordStride = 0x18;
+    static constexpr int kMeshDesc_Position = 0x54;
+    static constexpr int kMeshDesc_Color = 0x64;
+    static constexpr int kMeshDesc_TexCoord = 0x6C;
+    static constexpr int kMeshDesc_FirstVertex = 0x9C;
+    static constexpr int kMeshDesc_Indices = 0xA4;
+    static constexpr int kMeshDesc_IndexSize = 0xB0;                 // 0 = nothing to write to
     // client.dll GetSpriteAxes (FUN_100e9380, SDK sprite.cpp): cdecl (type,
     // origin, angles, &forward, &right, &up), called by C_SpriteRenderer::
     // DrawSprite. Type 2 (VP_PARALLEL) copies CurrentViewForward/Right/Up.
@@ -895,6 +942,12 @@ public:
     // checking vtx version 7. The GPU bone of a vertex comes from the .vtx Vertex_t::boneID (studiorender
     // +0x74000 copies byte +6..8 of each 9-byte vertex), so the patch needs only the .vtx.
     static inline uint32_t kStudioRenderLoadModelRva = 0x71030;
+    // studiorender.dll CStudioRenderContext::AddDecal (vtable slot 39), thiscall, ret 0x28: (decal handle, studiohdr_t*,
+    // matrix3x4_t* bones, const Ray_t&, const Vector& up, IMaterial*, float radius, int body, bool noPokeThru,
+    // int maxLOD). With material threading on it queues CStudioRender::AddDecal (0x45E0) with the bones as a plain
+    // pointer. AddDecal (0x466B) and the decal draw (0x6CE6) each branch on studiohdr numbones == 1, so both have to
+    // see the same header (yellow train, src/vr_yellow_tram_model.h). Traced 2026-12-23, builds 26768221 and 27526170.
+    static inline uint32_t kStudioRenderAddDecalRva = 0x6E990;
     // SetHeightClipMode(MaterialHeightClipMode_t) / SetHeightClipZ(float): SDK slots 39/40 + IRefCounted = 41/42.
     // client.dll CBaseWorldView::PushView calls [ctx+0xA8](waterZ) then [ctx+0xA4](mode) (beta 26672462: 0x1FDD2F,
     // 0x1FDDF2, 0x2033D6, 0x2034E2).
@@ -981,6 +1034,12 @@ public:
     // one result per object, queried against the first eye's depth. Beta 26234270.
     Offset OcclusionTrackerBeginView{ "client.dll", 0x258A90,
         "55 8B EC 56 8B F1 80 7E 04 00 74 ? A1 ? ? ? ? B9 ? ? ? ? FF 50 2C 85 C0 74 ? 8A 45 14 88 46 06 66 8B 45 08 66 89 46", 0, true };
+    // CSineProxy::OnBind(void* entity), the "Sine" material proxy: thiscall, ret 4, slot 1 of the vtable its
+    // RTTI (.?AVCSineProxy@@) names. result = sin(2 pi (curtime - timeOffset) / period) scaled to min..max.
+    // The bytes hold the input offsets SineProxy (vr_screen_flicker.h) uses: 0x30, 0x18, 0x24, 0x0C.
+    // Traced in beta 27526170 (stable 26768221: 0x170AC0, same bytes).
+    Offset SineProxyOnBind{ "client.dll", 0x1715D0,
+        "55 8B EC 83 EC 10 56 8B F1 8D 4E 30 E8 ? ? ? ? D9 5D F8 8D 4E 18 E8 ? ? ? ? D9 5D F4 8D 4E 24 E8 ? ? ? ? D9 5D F0 8D 4E 0C E8", 0, true };
     // COcclusionSystem::SetView(const Vector* origin, float fov, const VMatrix* worldToView,
     // const VMatrix* viewToProjection, const VPlane* nearPlane), vtable slot 1, thiscall,
     // ret 0x14. Called by CRender::Push3DView / PopView; the occluder edge list is rebuilt
@@ -1157,6 +1216,12 @@ public:
     // DrawExecute = a full world render into _rt_WaterRefraction per eye). Stable 26768221.
     static inline uint32_t kClientRefractiveGlassViewVtableRva = 0x46AAB0; // beta 27526170 (was 0x469930)
     static inline uint32_t kClientRefractiveGlassViewDrawRva = 0x1FB350; // beta 27526170 (was 0x1FA6E0)
+    // CViewRender::DetermineWaterRenderInfo(const VisibleFogVolumeInfo_t&, WaterRenderInfo_t&) (SDK 2013 viewrender.cpp),
+    // thiscall, ret 8: the only reader of the r_waterforcereflectentities object, one caller (WaterDrawWorldAndEntities
+    // 0x200DF0, at 0x200E3B). Fog volume info: +0x10 float water height (surface z, same struct as SDK: +0xC distance,
+    // read at 0x1FA05E; +0x14 material, 0x1F9ECC). Render info = one byte of flags: 0x1 cheap, 0x2 reflect, 0x4 refract,
+    // 0x8 reflect entities (set at 0x1FA0E0 when the cvar is on), 0x10 draw the surface, 0x20 opaque.
+    static inline uint32_t kClientDetermineWaterRenderInfoRva = 0x1F9EB0; // beta 27526170
     // IMatRenderContext slot 17 = CopyRenderTargetToTexture(ITexture*) (calls the Ex slot with 0/NULL/NULL;
     // materialsystem CMatRenderContext 0x687A0, queued context 0x49310).
     static constexpr int kIMatRenderContext_CopyRenderTargetToTexture = 17 * 4;
@@ -1165,6 +1230,9 @@ public:
     // Called per queued light from "CViewRender::RenderShadows" (VPROF name; 26234270: 0x181C60),
     // once per view = once per eye. light+4 = type, +0x48 = atlas slot (beta 26672462; 26234270: 0x181190).
     static inline uint32_t kClientRenderLightShadowRva = 0x184490; // beta 27526170 (was 0x183980)
+    // Sun shadow cascades: set up one cascade state from a view, thiscall (state, const CViewSetup*, 10 more), ret 0x2C.
+    // Called from the cascade light manager's per-view update (26234270: 0xBD9C0, caller 0xB7350).
+    static inline uint32_t kClientCascadeSetupRva = 0xBDD00; // beta 27526170 (was 0xBDA30)
     static inline uint32_t kClientParticleRenderStartRva = 0x197030; // beta 27526170 (was 0x196450)
     // Black Mesa's precipitation renderer (cdecl, no args; debug string "Rain render    : %du"; called from
     // 0x20444A): per precipitation entity GetMatrix(VIEW) -> local, LoadIdentity view, clip override, quads

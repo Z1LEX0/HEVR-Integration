@@ -171,12 +171,14 @@ namespace bmvr
     bool g_MsaaPostSwitch = true;
     bool g_PostCopySwap = true;
     bool g_ShadowsOncePerFrame = true;
+    bool g_DepthRt32 = true;
     int g_StereoPairSeq = 0;
     bool g_ShadowsOnceTestSkipAll = false;
     float g_CpuSampleSeconds = 0.f;
     float g_PostCopySwapAlpha = 1.f;
     volatile unsigned long g_PostSwapArmThread = 0;
     volatile unsigned long g_FullOverwriteArmThread = 0;
+    bool g_SunShadowAlign = true;
     bool g_MsaaParticles1x = true;   // no-op while Msaa is 0
     float g_MsaaF = 0.f;
     bool g_AlphaToCoverage = true;   // no-op while Msaa is 0
@@ -193,24 +195,26 @@ namespace bmvr
     bool g_HideLocalPlayerModel = true;
     bool g_HideViewmodelArms = true;
     bool g_VrHandsGlovesEnabled = true;
-    float g_HevrHeightCm=0.f;
+    float g_HevrSuitModel = 0.f;       // 0 = Gordon's suit, 1 = the multiplayer one
     bool g_HevrBank = false;
-    bool g_HevrBodyTracking = false;
+    bool g_HevrBodyTracking = true;    // only with g_HevrNativeBody; off = the body hangs on the hull, which roomscale walks about
     bool g_HevrStretch = false;
     bool g_HevrTiptoe = false;
-    bool g_HevrScale = false;
     bool g_HevrNeutral = false;
     bool g_HevrStains = false;
+    bool g_HevrGibs = false, g_HevrGibDiagnostics = false;
     bool g_HevrNativeBody = false;
-    bool g_HevrCalibrateHeight = false, g_HevrAdaptiveReach = false, g_HevrShowChestInAir = false, g_HevrRefineBend = false;
+    bool g_HevrAdaptiveReach = false, g_HevrShowChestInAir = false, g_HevrRefineBend = false;
     bool g_HevrLegacyWalking = true, g_HevrLegacyCrouch = true;
     bool g_HevrRequireEngineWalking = false;
     bool g_HevrShowArms=true, g_HevrLadderClearance=true, g_HevrChestClearance=true;
-    float g_HevrBodyBackset=3.f, g_HevrBodySide=0.f, g_HevrBodyHeight=0.f;
+    float g_HevrBodyBackset=5.5f, g_HevrBodySide=0.f, g_HevrBodyHeight=0.f;
     bool g_VrHandsRightEnabled = false;
     float g_VrHandsModelScale = 0.85f;
     bool g_VrHandsDebugBoxes = false;
     bool g_HandHud = true;
+    bool g_VrWristHud = false;
+    float g_VrWristHudLook = 2.f;
     bool g_DamageFlash = true;
     float g_DamageFlashStrength = 0.6f;
     float g_HandHudSize = 2.5f;
@@ -224,14 +228,26 @@ namespace bmvr
     float g_AmmoHudLayout = 0.f;
     float g_AmmoHudScale = 1.f;
     float g_GunAutoPose = 1.f;
-    float g_VrCrosshairScale = 0.5f;
+    float g_VrCrosshairScale = 0.6f;
     bool g_VrCrosshairDot = true;
-    bool g_VrAimDotWorld = false;
-    float g_VrAimDotWorldGlow = 1.f;
-    float g_VrAimDotWorldGlowSize = 0.3f;
+    bool g_VrAimDotWorld = true;   // default since 2026-12-23 (user), as the beam below; glow = the user's headset tuning
+    float g_VrAimDotWorldGlow = 1.4f;
+    float g_VrAimDotWorldGlowSize = 0.15f;
     float g_VrAimDotWorldContrast = 1.f;
     bool g_VrAimDotWorldSolid = true;
     float g_VrLaserWidth = 0.06f;
+    bool g_VrBeamWorld = true;
+    float g_VrLaserUnderWater = 1.f;   // this and the beam below: the user's headset tuning (2026-12-24)
+    bool g_VrLaserFog = true;
+    float g_VrBeamWorldCore = 0.05f;
+    float g_VrBeamWorldGlow = 0.f;
+    float g_VrBeamWorldGlowSize = 10.f;
+    float g_VrBeamWorldHaze = 0.9f;
+    float g_VrBeamWorldHazeCm = 75.f;
+    float g_VrBeamWorldDust = 0.15f;
+    float g_VrBeamWorldDustSize = 0.3f;
+    float g_VrBeamWorldDustLight = 0.4f;
+    float g_VrBeamWorldDrift = 0.5f;
     float g_VrLaserStartForward = 0.f;
     bool g_AimDebug = false;
     bool g_AimHitLog = false;
@@ -247,7 +263,9 @@ namespace bmvr
     bool g_TwoHandHoldWhileGrip = true;
     bool g_TwoHandGripToggle = false;
     bool g_WeaponCollision = true;    // player row (beta), on by default (user 2026-12-08)
-    bool g_PickupPointing = false;    // player row, off; the setup wizard asks (user 2026-12-22)
+    std::atomic<float> g_MoveCmd[2]{};
+    float g_PickupMode = 2.f;         // player row and setup page: 0 grab, 1 walk over, 2 both (default: walking over keeps working for existing players)
+    bool g_PickupGlow = true;         // player row: the item pointed at lights up
     bool g_PickupCarryGlow = false;   // player row, off (user 2026-12-13)
     bool g_OffhandGunCollision = false;
     float g_TwoHandGripScale = 1.f;
@@ -256,9 +274,6 @@ namespace bmvr
     float g_VrGlockFastPulls = 0.f;  // 0 = Quick shot, 1 = alt-fire (plan bmvr-gun-feel, 2026-12-14)
     static bool g_GlockFastPullsSeen = false;
     float g_FlashlightFrom = 0.f;
-    float g_FlashlightPitchOffset = 0.f;
-    float g_FlashlightYawOffset = 0.f;
-    float g_FlashlightHandAheadCm = 15.f;
     float g_LastShotHaptic = 1.f;
     float g_DryFireHaptic = 2.f;
     float g_LastShotHapticStrength = 1.f;
@@ -302,7 +317,6 @@ namespace bmvr
     bool g_FreezeHead = false;
     float g_FrameCapMode = 1.f;
     bool g_VrHandThrow = true;
-    float g_MountedGunGain = 1.75f;
     float g_ThrowScale = 5.5f;
     float g_SnarkThrowScale = 0.7f;
     bool g_VrSkipScreenEffects = true;
@@ -339,6 +353,7 @@ namespace bmvr
     bool g_NoLowerAtFriendly = true;
     bool g_CrowbarHitDrawnBar = true;
     bool g_ThrowStroke = false;
+    bool g_SnarkIdleAlive = true;
     bool g_MuteFidgetSounds = true;
     // Optional features: off unless enabled in VR/config.txt.
     static bool g_ShoulderGestures = true;   // old switches, read only for the migration
@@ -351,10 +366,11 @@ namespace bmvr
     static bool s_oldWalkDirection = false;   // WalkDirection (old numbering, 2026-12-15) in config.txt
     static int g_OldLeftHandedControls = -1;   // LeftHandedControls (retired 2026-12-01): -1 absent, 0 / 1
     // Defaults: left shoulder quick save, left hip ammo, forehead flashlight;
-    // right shoulder crowbar, above the left hip MP5, right hip pistol.
+    // right shoulder crowbar, right hip pistol; left shoulder and above the left
+    // hip Dynamic (user 2026-12-23), the hip starting with the MP5 it was fixed to.
     float g_GestureLeft[kGestureZoneCount] = { 0.f, -1.f, 2.f, -1.f, 1.f };
-    float g_GestureRight[kGestureWeaponZoneCount] = { -1.f, 0.f, 3.f, 1.f };
-    float g_GestureDyn[kGestureWeaponZoneCount] = { -1.f, -1.f, -1.f, -1.f };
+    float g_GestureRight[kGestureWeaponZoneCount] = { kGestureDynamic, 0.f, kGestureDynamic, 1.f };
+    float g_GestureDyn[kGestureWeaponZoneCount] = { -1.f, -1.f, 3.f, -1.f };
     float g_GestureHipUpCm[2] = { 0.f, 0.f };
     float g_GestureZoneCm[kGestureZoneCount][3] = {};
     namespace
@@ -530,12 +546,17 @@ namespace bmvr
     // (1.6 u at 2.3 u/frame); off + the per-frame snapshot kept gun, HUD,
     // laser and cuff cap on the same frame for hand steps and walking.
     float g_SyncProbeEyes = 0.f;
+    float g_TestHint = 0.f;
+    float g_TramTrace = 0.f;
+    float g_HoldTrace = 0.f;
     bool g_SkyWaterPerEye = true;
     bool g_EyeUnderwaterWorld = true;
     bool g_WaterLineClipFix = true;
+    float g_WaterReflectWorldAboveM = 90.f;
     bool g_ScreenSpaceModelFix = true;
     bool g_GlassMirrorFix = true;
     bool g_WetBlood = false;
+    bool g_HeldInWater = true;
     bool g_GlassRefractFromEye = true;
     bool g_DebugModelReset = false;
     bool g_WorldModelFix = true;
@@ -558,6 +579,10 @@ namespace bmvr
     bool g_FlareLevel = true;
     bool g_SpriteLevel = true;
     bool g_ParticleLevel = true;
+    bool g_SpriteFace = true;
+    float g_SpriteFaceFrom = 24.f;
+    float g_GlowFaceMode = 1.f;
+    float g_ScreenFlicker = 0.2f;
     bool g_ViewmodelFxCatchUp = true;
     bool g_LightCullEyeView = true;
     bool g_FlareSharedLayout = true;
@@ -683,6 +708,8 @@ namespace bmvr
     bool g_CrossbowLeftHandle = true; // user 2026-12-02: handle by the off hand
     bool g_FastFireAfterReload = true;  // A/B (user 2026-12-10); user's tuned value 2026-12-11
     bool g_CrowbarFastRefire = true;    // A/B (user 2026-12-10); user's tuned value 2026-12-11
+    bool g_CollisionSearchHands = false;
+    float g_CollisionSearchMs = 1.f;
     bool g_ShotgunSlamFire = false;     // user 2026-12-10: new pull after the pump
     float g_GunWeight = 0.5f;           // A/B (user 2026-12-11), 0 = off; user's tuned value
     float g_GunWeightTwoHand = 2.5f;
@@ -702,12 +729,11 @@ namespace bmvr
     float g_CaptionHeightDeg = 0.f;
     float g_CaptionScale = 1.f;
     bool g_VrRecoil = true;          // Simulation preset (user 2026-12-08)
-    bool g_PhysicalLadders = true;   // out of beta, on by default (user 2026-11-26)
-    bool g_DoorUseButton = false;    // user 2026-12-21: hands only, Use is pressed from muscle memory
-    bool g_ValveUseButton = false;   // user 2026-12-07: hands only, like ladders
+    // 0 by hand, 1 both, 2 the game's way (user 2026-12-23: all by hand)
+    float g_LaddersBy = 0.f, g_ValvesBy = 0.f, g_LeversBy = 0.f, g_DoorsBy = 0.f, g_ButtonsBy = 0.f;
+    // Old on/off keys in config.txt (-1 absent): Physical*, and the "Use button / stick too" ones. Migrated once.
+    static int s_oldBy[5] = { -1, -1, -1, -1, -1 }, s_oldAlso[3] = { -1, -1, -1 };
     float g_ValveHandTurnDeg = 240.f; // no single-hand spinning in the air, never blocks a natural turn (user 2026-12-15; 180 on 2026-12-14)
-    bool g_PhysicalValves = true;    // player row (beta), on by default (user 2026-12-07)
-    bool g_PhysicalSmallButtons = true;   // player row (beta), on by default (user 2026-12-14, like PhysicalLevers; new 2026-12-11: press elevator/door buttons with a finger)
     // Pointing finger: the user's headset tuning (2026-12-11).
     float g_ButtonFingerStraight = 0.5f;
     float g_ButtonFingerRot[3][3] = { { 6.f, -10.f, 14.f }, { -4.f, -8.f, 14.f }, { -36.f, -14.f, 14.f } };   // base, middle, tip: bend, side, twist
@@ -721,43 +747,39 @@ namespace bmvr
     float g_ButtonFlatThumbSwingDeg = 0.f;
     float g_ButtonPalmFwdCm = 0.f, g_ButtonPalmSideCm = 0.f, g_ButtonPalmUpCm = 0.f;
     float g_ButtonPalmRadiusCm = 4.f;
-    float g_ButtonSlamSpeedCmS = 60.f;
+    float g_ButtonSlamSpeedCmS = 35.f;   // 60 before (user 2026-12-25: should not need such a slam)
     // Smash breakable vent covers / grates with a flat hand or the held gun (new 2026-12-21, user: not as a weapon,
-    // vents only). Player row (beta), on. Damage 12 = the vent covers' prop_data health (one push breaks them).
+    // vents only). Player row, on. Damage 12 = the vent covers' prop_data health (one push breaks them).
     bool g_PhysicalVents = true;
     float g_VentSmashSpeedCmS = 150.f;   // starting value, headset tuning pending
     float g_VentSmashDamage = 12.f;
+    // Swung or thrown props break windows, vents and fire-box glass (user 2026-12-24). Player row, on.
+    bool g_PropSmash = true;
+    float g_PropSmashCmS = 250.f, g_PropSmashThrowCmS = 500.f, g_PropSmashLightCmS = 900.f;   // starting values, headset tuning pending
     float g_DoorPushHand = 1.f, g_DoorPushGun = 1.f, g_DoorPushBody = 1.f;
     float g_DoorPushGapHu = 3.f, g_DoorBodyGapHu = 19.f;
     float g_DoorFriction = 1.8f, g_DoorDrag = 15.f, g_DoorMaxSpeed = 360.f;
     float g_DoorBarKick = 1.5f, g_DoorThrow = 1.5f, g_DoorHandSmash = 1.5f;
-    bool g_PhysicalDoors = false;    // developer row (BETAS section, hidden for players since 2026-12-20), off by default (user 2026-12-18: first pass, door01_left single doors; 2026-12-21: the five most common lever-handle kinds, double doors, locked doors)
-    bool g_PhysicalLevers = true;    // player row (beta), on by default (user 2026-12-10, after 14a8ecf made the bm_c1a2c wind switch grabbable; power switches only)
-    bool g_PhysicalMountedGuns = true;  // player row (beta), on for the headset check (new 2026-12-22)
     bool g_TramHoldRider = true;        // stock bug, flat too (user 2026-12-22)
+    bool g_TramEaseTurn = true;         // stock snap (user 2026-12-23: view jitter working the lever in a bend)
     bool g_PhysicalTramLever = true;    // developer row, on for the headset check (new 2026-12-22)
-    bool g_PhysicalXenLevers = false;   // developer row: Xen stick levers on Use until their grab is consistent (user 2026-12-07)
-    // Flare in the fist while physically carried (developer rows, vr_carry.cpp; user 2026-12-07).
-    float g_CarryFlareScale = 0.75f;   // defaults = the user's headset tuning 2026-12-18 (flare editor; was 2026-12-07's); flare drawn at this size while carried (client model scale; stays after the throw)
     bool g_ThrowByWeight = true;       // A/B (user 2026-12-15: heavy props flew like cans)
     bool g_ThrowBreaksCrates = true;
     float g_CarryCrateEnergyScale = 1.f;   // A/B (user 2026-12-20: held crates break when smacked down, as in HL2VR)
     bool g_CrateRearmFirstImpact = true;
     float g_DroppedMagWalkCarry = 0.25f; // A/B (user 2026-12-20: an ejected magazine kept walking pace beside you)
+    bool g_CarryFitHands = true;       // A/B: hand poses from the prop's shape
+    float g_PropWeight = 1.f;
+    bool g_HeavyPropsTwoHands = true;
+    bool g_PropSecondHand = true;
+    bool g_HeldPropSolid = true;
+    bool g_PropEachHand = true;
     bool g_LetGoPassesHands = true;    // A/B (user 2026-12-20: a dropped flare floated in the hand)
     float g_ThrowCrateEnergyScale = 1.f;   // A/B: thrown crate physics damage scale until the first impact (map 0.1), 0 = map value   // A/B (user 2026-12-15: supply crates break when thrown, as in HL2VR)
-    float g_CarryFlareTilt = 68.50f;   // flare axis, degrees up from the hand's forward
-    float g_CarryFlareSideTilt = 26.50f;   // and leaned sideways, degrees (+ = top toward the hand's left; mirrored in the right)
-    float g_CarryFlareGrip = -3.00f;   // point of the flare in the fist, units along it from its centre (- = bottom)
-    float g_CarryFlareForward = 0.85f;   // flare moved along the hand's forward (units)
-    float g_CarryFlareUp = 0.00f;   // flare moved along the hand's up (units)
-    float g_XenLeverGain = 1.80f;   // Xen stick levers turn this much faster than the hand (user 2026-12-07: pushed too far before it fired)
-    float g_XenLeverLength = 1.20f;   // Xen jump-platform lever handles drawn this much longer (user 2026-12-07: had to bend over)
-    float g_CarryFlareLeft = -1.45f;   // flare moved toward the hand's left (units; left hand, mirrored in the right)
-    float g_CarryFlareFingerCurl = 0.22f;   // glove holding a carried flare: finger curl (0 open .. 1 closed)
-    float g_CarryFlareIndexCurl = 0.31f;    // and its index finger's (user 2026-12-18: apart from the other three)
-    float g_CarryFlareThumbCurl = 0.30f;    // and its thumb curl (user 2026-12-20, headset-tuned; was 0.03)
-    float g_CarryFlareThumbSwing = 30.f;    // and its thumb in toward the palm (+) / out, degrees (user 2026-12-20; was 20)
+    float g_XenLeverBumpCmS = 80.f;   // Xen stick levers: a bump this fast throws them (user 2026-12-23: a real bump, reaching to grip is none)
+    bool g_XenLeverGrab = true;       // ... and the grip holds them too
+    float g_XenLeverTipCm = 15.f;     // ... tipping over after this much hand travel (the full throw is 36+ cm)
+    float g_XenLeverLength = 1.40f;   // Xen jump-platform lever handles drawn this much longer (user 2026-12-23: 1.2 was too small to reach)
     bool g_PhysicalCrouch = false;
     float g_PhysicalCrouchDropCm = 50.f; // user 2026-11-25 (was 35)
     bool g_Roomscale = true;             // beta, on by default (user 2026-11-27)
@@ -767,10 +789,11 @@ namespace bmvr
     bool g_RoomscaleCloser = true;       // stand closer to desks (user 2026-12-21), player row
     float g_RoomscaleCloserGapCm = 12.f; // developer row: distance kept to the desk with a button / lever / valve ahead
     float g_RoomscaleCloserPlainGapCm = 25.f; // developer row: ... without one (user 2026-12-22, headset-tuned: 12 was too close at metal railings)
-    float g_RoomscaleCloserUseM = 2.f;   // developer row: how near that control has to be; 0 = always the plain gap
-    bool g_PropBodySlim = false;         // developer row, off (user 2026-12-22: next to the desk leaning work)
+    float g_RoomscaleCloserUseM = 1.f;   // developer row: how near that control has to be; 0 = always the plain gap
+    bool g_PropBodySlim = true;          // developer row, on (user 2026-12-24: one slim body, for doors swung by hand too)
     float g_PropBodyRadiusCm = 20.f;     // config.txt only (user 2026-12-22)
     bool g_RoomscaleKeepUp = true;       // Debug A/B, not saved (2026-12-06)
+    int g_HevrTrace = 0;
     int g_RoomscaleTrace = 0;
     float g_VmTunePitch = 0.f, g_VmTuneYaw = 0.f, g_VmTuneRoll = 0.f, g_VmTuneSupportCm = 0.f;
     float g_VmTuneOx = 0.f, g_VmTuneOy = 0.f, g_VmTuneOz = 0.f;
@@ -779,7 +802,6 @@ namespace bmvr
     bool g_LadderBodyFollowsArms = true;
     bool g_LadderCentreHead = true;
     float g_LadderGunHand = 1.f;
-    bool g_LadderStickClimb = false;
     bool g_LadderPullOver = false;   // developer row since 2026-12-20, off by default (user 2026-12-08: issues at several ladders)
     float g_LadderHandBack = 1.5f;   // user 2026-11-20 (was 3)
     bool g_LadderHandWrap = true;
@@ -804,8 +826,6 @@ namespace bmvr
     float g_RpgThumbCurl = 0.f, g_RpgThumbSwing = 30.f, g_SatchelThumbCurl = 0.f, g_SatchelThumbSwing = 10.f;
     float g_SatchelBagDepth = 1.f;
     float g_RpgFistCurl = 0.f, g_RpgFistOutCm = 6.5f;
-    // User 2026-11-20 (headset): glock magazine in the hand.
-    float g_GlockMagTurn = 30.f, g_GlockMagRoll = -55.f, g_GlockMagSpin = -90.f, g_GlockMagFwdCm = -2.f, g_GlockMagUpCm = 0.f, g_GlockMagSideCm = 0.f, g_GlockThumbCurl = 20.f, g_GlockThumbBase = 25.f;
     float g_RpgHandTurn = -15.f, g_RpgHandRoll = 0.f, g_RpgHandSpin = 15.f, g_RpgHandFwdCm = 2.5f, g_RpgHandUpCm = 9.5f, g_RpgHandSideCm = -11.5f;
     float g_SatchelBagTurn = -20.f, g_SatchelBagInCm = -3.5f, g_SatchelBagUpCm = 15.f;
     float g_SatchelBagRoll = 25.f, g_SatchelBagSpin = 95.f, g_SatchelBagSideCm = -5.5f;
@@ -1398,21 +1418,19 @@ namespace bmvr
                 g_HevrLadderClearance = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "HevrChestClearance") == 0)
                 g_HevrChestClearance = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
-            else if (std::strcmp(n, "HevrCalibrateHeight") == 0)
-                g_HevrCalibrateHeight = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "HevrAdaptiveReach") == 0)
                 g_HevrAdaptiveReach = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "HevrShowChestInAir") == 0)
                 g_HevrShowChestInAir = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
-            else if (std::strcmp(n, "HevrHeightCm")==0) {
-                float cm=float(atof(val)); if(cm==0||(cm>=120&&cm<=220))g_HevrHeightCm=cm;
-            }
+            else if (std::strcmp(n, "HevrSuitModel") == 0)
+                g_HevrSuitModel = atof(val) >= 0.5 ? 1.f : 0.f;
             else if (std::strcmp(n, "HevrBodyTracking") == 0) g_HevrBodyTracking = !std::strcmp(val,"true") || !std::strcmp(val,"1");
             else if (std::strcmp(n, "HevrBank") == 0) g_HevrBank = !std::strcmp(val,"true") || !std::strcmp(val,"1");
             else if (std::strcmp(n, "HevrStretch") == 0) g_HevrStretch = !std::strcmp(val,"true") || !std::strcmp(val,"1");
             else if (std::strcmp(n, "HevrTiptoe") == 0) g_HevrTiptoe = !std::strcmp(val,"true") || !std::strcmp(val,"1");
-            else if (std::strcmp(n, "HevrScale") == 0) g_HevrScale = !std::strcmp(val,"true") || !std::strcmp(val,"1");
             else if (std::strcmp(n, "HevrNeutral") == 0) g_HevrNeutral = !std::strcmp(val,"true") || !std::strcmp(val,"1");
+            else if (std::strcmp(n, "HevrGibs") == 0) g_HevrGibs = !std::strcmp(val,"true") || !std::strcmp(val,"1");
+            else if (std::strcmp(n, "HevrGibDiagnostics") == 0) g_HevrGibDiagnostics = !std::strcmp(val,"true") || !std::strcmp(val,"1");
             else if (std::strcmp(n, "HevrStains") == 0) g_HevrStains = !std::strcmp(val,"true") || !std::strcmp(val,"1");
             else if (std::strcmp(n, "HevrRefineBend") == 0)
                 g_HevrRefineBend = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
@@ -1453,6 +1471,10 @@ namespace bmvr
                 g_VrHandsDebugBoxes = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "VrHandHud") == 0)
                 g_HandHud = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "VrWristHud") == 0)
+                g_VrWristHud = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "VrWristHudLook") == 0)
+                g_VrWristHudLook = static_cast<float>(std::clamp(atoi(val), 0, 4));
             else if (std::strcmp(n, "DamageFlash") == 0)
                 g_DamageFlash = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "DamageFlashStrength") == 0)
@@ -1510,6 +1532,30 @@ namespace bmvr
                 oldLaserBeam = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0) ? 1 : 0;
             else if (std::strcmp(n, "VrLaserWidth") == 0)
                 g_VrLaserWidth = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorld") == 0)
+                g_VrBeamWorld = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "VrLaserUnderWater") == 0)
+                g_VrLaserUnderWater = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrLaserFog") == 0)
+                g_VrLaserFog = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "VrBeamWorldCore") == 0)
+                g_VrBeamWorldCore = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldGlow") == 0)
+                g_VrBeamWorldGlow = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldGlowSize") == 0)
+                g_VrBeamWorldGlowSize = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldHaze") == 0)
+                g_VrBeamWorldHaze = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldHazeCm") == 0)
+                g_VrBeamWorldHazeCm = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldDust") == 0)
+                g_VrBeamWorldDust = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldDustLight") == 0)
+                g_VrBeamWorldDustLight = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldDustSize") == 0)
+                g_VrBeamWorldDustSize = static_cast<float>(atof(val));
+            else if (std::strcmp(n, "VrBeamWorldDrift") == 0)
+                g_VrBeamWorldDrift = static_cast<float>(atof(val));
             else if (std::strcmp(n, "VrLaserStartForward") == 0)
                 g_VrLaserStartForward = static_cast<float>(atof(val));
             else if (std::strcmp(n, "AimDebug") == 0)
@@ -1581,18 +1627,21 @@ namespace bmvr
                 g_TwoHandGripToggle = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "WeaponCollision") == 0)
                 g_WeaponCollision = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
-            else if (std::strcmp(n, "PickupPointing") == 0)
-                g_PickupPointing = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "PickupMode") == 0)
+            {
+                const int v = atoi(val);
+                if (v >= 0 && v <= 2)
+                    g_PickupMode = static_cast<float>(v);
+            }
+            else if (std::strcmp(n, "PickupGlow") == 0)
+                g_PickupGlow = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PickupCarryGlow") == 0)
                 g_PickupCarryGlow = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "GunWallHaptics") == 0 || std::strcmp(n, "GunWallBlock") == 0)
                 ;   // retired 2026-12-08: one WeaponCollision toggle (contact buzz + stop)
-            else if (std::strcmp(n, "FlashlightPitchOffset") == 0)
-                g_FlashlightPitchOffset = static_cast<float>(atof(val));
-            else if (std::strcmp(n, "FlashlightYawOffset") == 0)
-                g_FlashlightYawOffset = static_cast<float>(atof(val));
-            else if (std::strcmp(n, "FlashlightHandAheadCm") == 0)
-                g_FlashlightHandAheadCm = std::clamp(static_cast<float>(atof(val)), 0.f, 40.f);
+            else if (std::strcmp(n, "FlashlightPitchOffset") == 0 || std::strcmp(n, "FlashlightYawOffset") == 0
+                || std::strcmp(n, "FlashlightHandAheadCm") == 0)
+                ;   // retired 2026-12-23: the hand light aims right by itself (UndoGameLightBias), always 15 cm ahead of bare hands
             else if (std::strcmp(n, "OffhandGunCollision") == 0)
                 g_OffhandGunCollision = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "XenHandleGunHandAims") == 0)
@@ -1697,7 +1746,7 @@ namespace bmvr
             else if (std::strcmp(n, "VrHandThrow") == 0)
                 g_VrHandThrow = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "MountedGunGain") == 0)
-                g_MountedGunGain = std::clamp(static_cast<float>(atof(val)), 0.5f, 4.f);
+                ;   // retired 2026-12-23: by the handles the barrel goes one to one
             else if (std::strcmp(n, "ThrowScale") == 0)
                 g_ThrowScale = static_cast<float>(atof(val));
             else if (std::strcmp(n, "TwoHandHoldWhileGrip") == 0)
@@ -1736,12 +1785,16 @@ namespace bmvr
                 g_LodBias = std::clamp(static_cast<float>(atof(val)), -1.f, 2.f);
             else if (std::strcmp(n, "AlphaToCoverage") == 0)
                 g_AlphaToCoverage = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "SunShadowAlign") == 0)
+                g_SunShadowAlign = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "MsaaParticles1x") == 0)
                 g_MsaaParticles1x = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "MsaaPostSwitch") == 0)
                 g_MsaaPostSwitch = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PostCopySwap") == 0)
                 g_PostCopySwap = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "DepthRt32") == 0)
+                g_DepthRt32 = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "ShadowsOncePerFrame") == 0)
                 g_ShadowsOncePerFrame = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PerfLog") == 0)
@@ -1781,6 +1834,8 @@ namespace bmvr
                 g_ScopeClipIdle = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "ThrowStroke") == 0)
                 g_ThrowStroke = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "SnarkIdleAlive") == 0)
+                g_SnarkIdleAlive = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "MuteFidgetSounds") == 0)
                 g_MuteFidgetSounds = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "MirrorBothEyes") == 0)
@@ -1930,6 +1985,8 @@ namespace bmvr
                 if (v >= 16.f && v <= 4096.f)
                     g_XenFogNoiseSize = v;
             }
+            else if (std::strcmp(n, "WaterReflectWorldAboveM") == 0)
+                g_WaterReflectWorldAboveM = std::clamp(static_cast<float>(atof(val)), 0.f, 1000.f);
             else if (std::strcmp(n, "WaterLineClipFix") == 0)
                 g_WaterLineClipFix = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "WorldModelFix") == 0)
@@ -1938,6 +1995,8 @@ namespace bmvr
                 g_ScreenSpaceModelFix = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "GlassMirrorFix") == 0)
                 g_GlassMirrorFix = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "HeldInWater") == 0)
+                g_HeldInWater = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "WetBlood") == 0)
                 g_WetBlood = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "GlassRefractFromEye") == 0)
@@ -1948,6 +2007,14 @@ namespace bmvr
                 g_FlareLevel = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "SpriteLevel") == 0)
                 g_SpriteLevel = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "SpriteFace") == 0)
+                g_SpriteFace = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "SpriteFaceFrom") == 0)
+                g_SpriteFaceFrom = (std::min)(200.f, (std::max)(4.f, static_cast<float>(std::atof(val))));
+            else if (std::strcmp(n, "GlowFaceMode") == 0)
+                g_GlowFaceMode = std::atof(val) >= 0.5 ? 1.f : 0.f;
+            else if (std::strcmp(n, "ScreenFlicker") == 0)
+                g_ScreenFlicker = std::clamp(static_cast<float>(atof(val)), 0.f, 1.f);
             else if (std::strcmp(n, "ParticleLevel") == 0)
                 g_ParticleLevel = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "FlareEyeAxis") == 0)
@@ -2108,16 +2175,28 @@ namespace bmvr
             }
             else if (std::strcmp(n, "RpgRocketShown") == 0)
                 g_RpgRocketShown = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "LaddersBy") == 0)
+                g_LaddersBy = static_cast<float>(std::clamp(atoi(val), 0, 2));
+            else if (std::strcmp(n, "ValvesBy") == 0)
+                g_ValvesBy = static_cast<float>(std::clamp(atoi(val), 0, 2));
+            else if (std::strcmp(n, "LeversBy") == 0)
+                g_LeversBy = static_cast<float>(std::clamp(atoi(val), 0, 2));
+            else if (std::strcmp(n, "DoorsBy") == 0)
+                g_DoorsBy = static_cast<float>(std::clamp(atoi(val), 0, 2));
+            else if (std::strcmp(n, "ButtonsBy") == 0)
+                g_ButtonsBy = static_cast<float>(std::clamp(atoi(val), 0, 2));
             else if (std::strcmp(n, "PhysicalLadders") == 0)
-                g_PhysicalLadders = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldBy[0] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PhysicalValves") == 0)
-                g_PhysicalValves = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldBy[1] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PhysicalLevers") == 0)
-                g_PhysicalLevers = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldBy[2] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PhysicalDoors") == 0)
-                g_PhysicalDoors = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldBy[3] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PhysicalSmallButtons") == 0)
-                g_PhysicalSmallButtons = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldBy[4] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "PropSmash") == 0)
+                g_PropSmash = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PhysicalVents") == 0)
                 g_PhysicalVents = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "ButtonFingerStraight") == 0)
@@ -2148,6 +2227,9 @@ namespace bmvr
                         { "ButtonSlamSpeed", &g_ButtonSlamSpeedCmS, 0.f, 400.f },
                         { "VentSmashSpeed", &g_VentSmashSpeedCmS, 0.f, 600.f },
                         { "VentSmashDamage", &g_VentSmashDamage, 1.f, 100.f },
+                        { "PropSmashSpeed", &g_PropSmashCmS, 50.f, 1500.f },
+                        { "PropSmashThrowSpeed", &g_PropSmashThrowCmS, 50.f, 1500.f },
+                        { "PropSmashLightSpeed", &g_PropSmashLightCmS, 50.f, 1500.f },
                         { "SatchelGripCurl", &g_SatchelGripCurl, 0.f, 1.f },
                         { "SatchelBagDepth", &g_SatchelBagDepth, -5.f, 8.f },
                         { "SatchelBagTurn", &g_SatchelBagTurn, -180.f, 180.f },
@@ -2187,17 +2269,19 @@ namespace bmvr
                 && ParseFingerRot(n, "ButtonFinger", val, g_ButtonFingerRot))
                 ;
             else if (std::strcmp(n, "DoorUseButton") == 0)
-                g_DoorUseButton = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldAlso[2] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "ValveUseButton") == 0)
-                g_ValveUseButton = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldAlso[1] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "TramHoldRider") == 0)
                 g_TramHoldRider = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "TramEaseTurn") == 0)
+                g_TramEaseTurn = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "PhysicalMountedGuns") == 0)
-                g_PhysicalMountedGuns = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                ;   // retired 2026-12-23: mounted guns are always held by their handles
             else if (std::strcmp(n, "PhysicalTramLever") == 0)
                 g_PhysicalTramLever = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
-            else if (std::strcmp(n, "PhysicalXenLevers") == 0)
-                g_PhysicalXenLevers = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "PhysicalXenLevers") == 0 || std::strcmp(n, "XenLeversBy") == 0)
+                ;   // retired 2026-12-24: Xen's levers follow LeversBy
             else if (std::strcmp(n, "ThrowByWeight") == 0)
                 g_ThrowByWeight = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "ThrowBreaksCrates") == 0)
@@ -2212,6 +2296,18 @@ namespace bmvr
                 g_CrateRearmFirstImpact = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "DroppedMagWalkCarry") == 0)
                 g_DroppedMagWalkCarry = std::clamp(static_cast<float>(atof(val)), 0.f, 1.f);
+            else if (std::strcmp(n, "CarryFitHands") == 0)
+                g_CarryFitHands = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "PropWeight") == 0)
+                g_PropWeight = std::clamp(static_cast<float>(atof(val)), 0.f, 2.f);
+            else if (std::strcmp(n, "HeavyPropsTwoHands") == 0)
+                g_HeavyPropsTwoHands = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "PropSecondHand") == 0)
+                g_PropSecondHand = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "HeldPropSolid") == 0)
+                g_HeldPropSolid = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "PropEachHand") == 0)
+                g_PropEachHand = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "LetGoPassesHands") == 0)
                 g_LetGoPassesHands = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "ThrowCrateEnergyScale") == 0)
@@ -2222,41 +2318,21 @@ namespace bmvr
             }
             else if (std::strcmp(n, "PhysicalCarry") == 0)
                 ;   // retired 2026-12-07: physical carry is always on
-            else if (std::strcmp(n, "CarryFlareScale") == 0)
+            else if (std::strncmp(n, "CarryFlare", 10) == 0)
+                ;   // retired 2026-12-25: a flare is held like any other prop
+            else if (std::strcmp(n, "XenLeverBump") == 0)
             {
                 const float v = static_cast<float>(atof(val));
-                if (v >= 0.30f && v <= 1.50f)
-                    g_CarryFlareScale = v;
+                if (v >= 5.f && v <= 200.f)
+                    g_XenLeverBumpCmS = v;
             }
-            else if (std::strcmp(n, "CarryFlareSideTilt") == 0)
+            else if (std::strcmp(n, "XenLeverGrab") == 0)
+                g_XenLeverGrab = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "XenLeverTipCm") == 0)
             {
                 const float v = static_cast<float>(atof(val));
-                if (v >= -90.00f && v <= 90.00f)
-                    g_CarryFlareSideTilt = v;
-            }
-            else if (std::strcmp(n, "CarryFlareTilt") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -30.00f && v <= 90.00f)
-                    g_CarryFlareTilt = v;
-            }
-            else if (std::strcmp(n, "CarryFlareGrip") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -6.00f && v <= 6.00f)
-                    g_CarryFlareGrip = v;
-            }
-            else if (std::strcmp(n, "CarryFlareForward") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -6.00f && v <= 6.00f)
-                    g_CarryFlareForward = v;
-            }
-            else if (std::strcmp(n, "XenLeverGain") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= 1.00f && v <= 3.00f)
-                    g_XenLeverGain = v;
+                if (v >= 5.f && v <= 60.f)
+                    g_XenLeverTipCm = v;
             }
             else if (std::strcmp(n, "XenLeverLength") == 0)
             {
@@ -2264,46 +2340,12 @@ namespace bmvr
                 if (v >= 1.00f && v <= 1.80f)
                     g_XenLeverLength = v;
             }
-            else if (std::strcmp(n, "CarryFlareUp") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -6.00f && v <= 6.00f)
-                    g_CarryFlareUp = v;
-            }
-            else if (std::strcmp(n, "CarryFlareFingerCurl") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -0.5f && v <= 1.f)   // - bends back (user 2026-12-18)
-                    g_CarryFlareFingerCurl = v;
-            }
-            else if (std::strcmp(n, "CarryFlareThumbSwing") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -60.f && v <= 60.f)
-                    g_CarryFlareThumbSwing = v;
-            }
-            else if (std::strcmp(n, "CarryFlareIndexCurl") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -0.5f && v <= 1.f)
-                    g_CarryFlareIndexCurl = v;
-            }
-            else if (std::strcmp(n, "CarryFlareThumbCurl") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -0.5f && v <= 1.f)   // - bends back (user 2026-12-18)
-                    g_CarryFlareThumbCurl = v;
-            }
-            else if (std::strcmp(n, "CarryFlareLeft") == 0)
-            {
-                const float v = static_cast<float>(atof(val));
-                if (v >= -6.00f && v <= 6.00f)
-                    g_CarryFlareLeft = v;
-            }
             else if (std::strcmp(n, "PhysicalCrouch") == 0)
                 g_PhysicalCrouch = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "Roomscale") == 0)
                 g_Roomscale = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "HevrTrace") == 0)
+                g_HevrTrace = atoi(val);
             else if (std::strcmp(n, "RoomscaleTrace") == 0)
                 g_RoomscaleTrace = atoi(val);
             else if (std::strcmp(n, "RoomscaleDeadzoneCm") == 0)
@@ -2361,7 +2403,7 @@ namespace bmvr
             else if (std::strcmp(n, "PhysicalLadderSmooth") == 0)
                 g_PhysicalLadderSmooth = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "LadderStickClimb") == 0)
-                g_LadderStickClimb = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+                s_oldAlso[0] = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "LadderPullOver") == 0)
                 g_LadderPullOver = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "LadderHandWrap") == 0)
@@ -2540,6 +2582,10 @@ namespace bmvr
                 g_FastFireAfterReload = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "CrowbarFastRefire") == 0)
                 g_CrowbarFastRefire = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "CollisionSearchHands") == 0)
+                g_CollisionSearchHands = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
+            else if (std::strcmp(n, "CollisionSearchMs") == 0)
+                g_CollisionSearchMs = std::clamp(static_cast<float>(atof(val)), 0.f, 20.f);
             else if (std::strcmp(n, "ShotgunSlamFire") == 0)
                 g_ShotgunSlamFire = (std::strcmp(val, "true") == 0 || std::strcmp(val, "1") == 0);
             else if (std::strcmp(n, "GunWeight") == 0 || std::strcmp(n, "GunWeightTwoHand") == 0
@@ -3548,6 +3594,7 @@ namespace bmvr
             if (!g_ShoulderGestures)
             {
                 off(g_GestureLeft[kGestureShoulderLeft], kGestureLeftKeys[kGestureShoulderLeft]);
+                off(g_GestureRight[kGestureShoulderLeft], kGestureRightKeys[kGestureShoulderLeft]);
                 off(g_GestureRight[kGestureShoulderRight], kGestureRightKeys[kGestureShoulderRight]);
             }
             if (!g_HipGestures)
@@ -3654,6 +3701,29 @@ namespace bmvr
                 set.emplace_back("WalkDir", std::to_string(static_cast<int>(g_WalkDirection + 0.5f)));
             const bool ok = WriteVrConfigValues(set, { "WalkDirection" });
             Log("Walk direction: old WalkDirection migrated to WalkDir=%d, %s", static_cast<int>(g_WalkDirection + 0.5f), ok ? "ok" : "FAILED");
+        }
+        // Physical* on/off + "Use button too" became one three-way row each (2026-12-23).
+        if (std::any_of(std::begin(s_oldBy), std::end(s_oldBy), [](int v) { return v >= 0; })
+            || std::any_of(std::begin(s_oldAlso), std::end(s_oldAlso), [](int v) { return v >= 0; }))
+        {
+            struct { float* by; const char* key; int also; } rows[5] = { { &g_LaddersBy, "LaddersBy", s_oldAlso[0] },
+                { &g_ValvesBy, "ValvesBy", s_oldAlso[1] }, { &g_LeversBy, "LeversBy", s_oldAlso[1] },
+                { &g_DoorsBy, "DoorsBy", s_oldAlso[2] }, { &g_ButtonsBy, "ButtonsBy", -1 } };
+            std::vector<std::pair<std::string, std::string>> set;
+            for (int i = 0; i < 5; ++i)
+            {
+                const float def = *rows[i].by;
+                if (s_oldBy[i] == 0)
+                    *rows[i].by = 2.f;
+                else if (rows[i].also > 0)
+                    *rows[i].by = 1.f;
+                if (*rows[i].by != def)
+                    set.emplace_back(rows[i].key, std::to_string(static_cast<int>(*rows[i].by)));
+            }
+            const bool ok = WriteVrConfigValues(set, { "PhysicalLadders", "PhysicalValves", "PhysicalLevers", "PhysicalDoors",
+                "PhysicalSmallButtons", "PhysicalXenLevers", "XenLeversBy", "LadderStickClimb", "ValveUseButton", "DoorUseButton" });
+            Log("Physical interactions: old on/off keys migrated: ladders %g, valves %g, levers %g, doors %g, buttons %g (0 by hand, 1 both, 2 the game's way), %s",
+                g_LaddersBy, g_ValvesBy, g_LeversBy, g_DoorsBy, g_ButtonsBy, ok ? "ok" : "FAILED");
         }
         MigrateShippedUserConfig(ExeDir() + L"\\VR\\config.txt");   // after the key migrations above
         g_FoveatedAtStart = g_Foveated > 0.f;

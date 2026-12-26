@@ -13,6 +13,10 @@ namespace hevr { struct Input; }
 // glove shading; the draw path (material thread) only reads the cache.
 void VrHands_UpdatePalmLight(int hand, const Vector& pos);
 
+// World -> clip of an eye (row by row), the matrix DrawForEye draws the gloves with.
+void VrHands_EyeMatrixRows(int stereoEye, const Vector& eyeOrigin, const Vector& viewAngles, float horizontalFovDegrees,
+    float aspectRatio, float zNear, float zFar, float rows[16]);
+
 // Ladder rung wrap applied to the glove drawn this eye (0 left, 1 right; set
 // by BmVrGloves::DrawForEye, read by the wrist HUD drawn after it): a world
 // point p of the controller frame is drawn at R (p - from) + to. The wrist
@@ -43,6 +47,20 @@ extern VrGloveRungXform g_VrGloveRungXform[2];
 // hand on a bolt): the hand HUD rides it (user 2026-12-02: it stayed at the
 // controller while racking). Right-handed mode only; includes the rung turn.
 extern VrGloveRungXform g_VrOffHandHudXform;
+// Each hand as drawn this eye (0 = the off hand, 1 = the gun hand; the gun's own hand, the game's or the glove) against
+// the empty hand at its controller: what a controller lying in the drawn hand takes (vr_world_hints.cpp).
+extern VrGloveRungXform g_VrHandOnController[2];
+// The cut-off end of each wrist as drawn this eye (same order), world.
+struct VrDrawnWrist
+{
+    bool valid = false;
+    Vector centre{};                // middle of the arm where it stops
+    Vector out{};                   // along the arm, away from the hand (unit)
+    Vector palm{}, thumb{};         // out of the palm, to the thumb's side (unit)
+    float hand = 0.f;               // wrist to the middle knuckle, units
+    float halfThumb = 0.f, halfPalm = 0.f;   // half the arm's width there along `thumb` and `palm`, units
+};
+extern VrDrawnWrist g_VrDrawnWrist[2];
 
 // BM hybrid gloves: L4D2VR GLB + summary-curl mechanism only.
 // No ValveBiped VM-pose, magazine interaction, or world-model pose relay.

@@ -42,6 +42,8 @@ set(BMVR_SOURCES
   src/vr_xen_fog.cpp
   src/vr_godrays.cpp
   src/vr_xen_fog_patch.cpp
+  src/vr_sprite_face.cpp
+  src/vr_sprite_face_patch.cpp
   src/vr_shotgun_bolt_patch.cpp
   src/vr_console_meter_patch.cpp
   src/vr_arm_clip.cpp
@@ -49,9 +51,18 @@ set(BMVR_SOURCES
   src/vr_mirror_camera.cpp
   src/vr_valves.cpp
   src/vr_tram.cpp
+  src/vr_yellow_tram_model.cpp
   src/vr_mounted_gun.cpp
   src/vr_test_session.cpp
   src/vr_carry.cpp
+  src/vr_prop_grip.cpp
+  src/vr_prop_grip_game.cpp
+  src/vr_prop_touch.cpp
+  src/vr_prop_weight.cpp
+  src/vr_heavy_props.cpp
+  src/vr_held_touch.cpp
+  src/vr_second_prop.cpp
+  src/vr_carry_weapon.cpp
   src/vr_body_radius.cpp
   src/vr_prop_push.cpp
   src/vr_pickup.cpp
@@ -61,12 +72,16 @@ set(BMVR_SOURCES
   src/vr_grab_zones.cpp
   src/bmvr_crashinfo.cpp
   src/vr_weapon_menu.cpp
+  src/vr_holo_look.cpp
+  src/vr_world_hints.cpp
+  src/vr_wrist_hud.cpp
   src/vr_haptics.cpp
   src/vr_settings_panel.cpp
   src/vr_hands.cpp
   src/vr_pose_edit.cpp
   src/vr_bm_hands.cpp
   src/hevr_render.cpp
+  src/vr_held_water.cpp
   src/vr_wet_blood.cpp
   src/vr_wet_blood_tex.cpp
   src/vr_reload_ghost.cpp

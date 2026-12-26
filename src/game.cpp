@@ -9,6 +9,7 @@
 #include "d3d9_vr.h"
 #include "bmvr_flags.h"
 #include "hevr_stains.h"
+#include "hevr_gibs.h"
 
 #include <unordered_map>
 #include <initializer_list>
@@ -208,7 +209,7 @@ void* Game::GetInterface(const char* dllname, const char* interfacename)
 
 C_BaseEntity* Game::GetClientEntity(int entityIndex)
 {
-    if (!m_ClientEntityList)
+    if (!m_ClientEntityList || entityIndex < 0 || entityIndex >= 4096)   // past it: drawn-only doors (kFakeDoorIndex)
         return nullptr;
     return static_cast<C_BaseEntity*>(m_ClientEntityList->GetClientEntity(entityIndex));
 }
@@ -2168,8 +2169,10 @@ namespace
         if (nbits < 32)
             return;
         const ULONGLONG now = GetTickCount64();
-        if(bmvr::g_HevrNativeBody && bmvr::g_HevrStains)
-            hevr::coat.damage(bits,now);
+        if(bmvr::g_HevrNativeBody){
+            if(bmvr::g_HevrGibs)hevr::deathGibs.damage(bits,now);
+            if(bmvr::g_HevrStains)hevr::coat.damage(bits,now);
+        }
         for (const HazardFromDmg& h : kHazardFromDmg)
         {
             if (!(bits & h.dmg))

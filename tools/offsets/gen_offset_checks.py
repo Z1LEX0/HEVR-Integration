@@ -71,7 +71,7 @@ MODULES = {
         kCurrentViewOriginGlobal kCViewRenderBeams_DrawBeam kClientCurrentViewIdRva kPixelVisQueryAgeCmpRva
         kPixelVisSetAgeCmpRva kPixelVisQueryFractionRva kSaveShotWriterRva kSaveShotNowRva
         kPixelVisGetFractionRva kPixelVisQueryForViewRva kClientFrameStartRva kClientSetupBonesRva kC_PropFlare_ClientThink
-        kClientBuildTransformationsRva kClientParticleCollectionSimulateRva kClientParticleRenderStartRva kClientDrawTranslucentARva kClientDrawTranslucentBRva kClientDrawTranslucentRenderableRva kClientRefractiveGlassViewVtableRva kClientRefractiveGlassViewDrawRva kClientRenderLightShadowRva
+        kClientBuildTransformationsRva kClientParticleCollectionSimulateRva kClientParticleRenderStartRva kClientDrawTranslucentARva kClientDrawTranslucentBRva kClientDrawTranslucentRenderableRva kClientRefractiveGlassViewVtableRva kClientRefractiveGlassViewDrawRva kClientDetermineWaterRenderInfoRva kClientRenderLightShadowRva kClientCascadeSetupRva
         kClientPrecipRenderRva kClientPcfCameraFacingRva kClientParticleMgrSimulateRva
         kLensflareWorldToScreenRva kClientFrameFrustumRva kGeneratePerspectiveFrustumRva
         kLensflareFractionRva kLensflareDrawQuadRva kLensflareElementRva kClientMaterialsPtrRva
@@ -80,18 +80,21 @@ MODULES = {
     'server': '''kCBasePlayer_Weapon_ShootPosition_Server kCBasePlayer_GrabHoldOrigin_Server
         kBlackMesaPlayer_ShootSource_Server kCGrabController_SetTargetPosition kGrabUpdateObjectSetTargetReturnRva kCBasePlayer_PlayerUse_Server
         kCBlackMesaPlayer_PlayerUse_Server
-        kCBasePickup_PickupTouch_Server kCItem_HealthKitRagdoll_Touch_Server
-        kCBaseButton_ObjectCaps_Server kCMomentaryRotButton_ObjectCaps_Server kCBasePropDoor_ObjectCaps_Server
-        kCBaseEntity_EmitSound_Server kCBaseEntity_StopSound_Server
+        kCBasePickup_PickupTouch_Server kCBaseCombatWeapon_DefaultTouch_Server
+        kCItem_HealthKitRagdoll_Touch_Server
+        kCBaseButton_ObjectCaps_Server kCMomentaryRotButton_ObjectCaps_Server kCBasePropDoor_ObjectCaps_Server kCBaseDoor_ObjectCaps_Server
+        kCBaseEntity_EmitSound_Server kCBaseEntity_StopSound_Server kCOutputEvent_FireOutput_Server
         kBlackMesaPlayer_GetShootAngles_Server kGrenadeCreate_Server kGrenadeThrowPosition_Server
         kProjectileCreate_Server kBmBulletFire_Server kWeaponDataLookup_Server kCBasePlayer_ImpulseCommands kServerWeaponFireOriginReturnRvas
         kSnarkThrow_Server kSnarkPlace_Server kSetAbsVelocity_Server
         kBmWeaponSound_Server kSpRules_FShouldSwitchWeapon_Server kReloadOrSwitchNoAutoSwitchInsn_Server
         kBmWeaponEquipSwitchJeInsn_Server kCBlackMesaPlayer_Weapon_CanSwitchTo_Server
-        kCanSwitchToAmmoJneInsn_Server kDefaultDeployAmmoJneInsn_Server kShotgunEmptyHevPushInsn_Server kShotgunEmptySwitchReturn_Server kCBaseEntity_SetLocalAngles_Server kCBaseEntity_UpdatePhysicsShadow_Server kServerTrackTrainOwnerStoreRva kServerSetLocalOriginRva
+        kCanSwitchToAmmoJneInsn_Server kDefaultDeployAmmoJneInsn_Server kShotgunEmptyHevPushInsn_Server kShotgunEmptySwitchReturn_Server kCBaseEntity_SetLocalAngles_Server kCBaseEntity_UpdatePhysicsShadow_Server kServerTrackTrainOwnerStoreRva kServerTrackTrainNextRva kServerSetLocalOriginRva
         kCBaseEntity_SetCollisionGroup_Server kCBaseEntity_TakeDamage_Server kCBaseEntity_GetRefEHandle_Server
         kCBasePlayer_SwitchToNextBestWeapon_Server kExhaustibleEmptySwitchReturn_Server
-        kCBasePlayer_SetSuitUpdate_Server kCWeapon_RPG_ItemPostFrame_Server kServerGpGlobalsPtr_Server kCWeapon_RPG_Vtable_Server''',
+        kCBasePlayer_SetSuitUpdate_Server kCWeapon_RPG_ItemPostFrame_Server kServerGpGlobalsPtr_Server kCWeapon_RPG_Vtable_Server
+        kCBasePlayer_InitVCollision_Server kPhysCreateBbox_Server kCGameMovement_LockTraceFilter_Server kCGameMovement_TracePlayerBBox_Server kCGameMovement_TestPlayerPosition_Server
+        kCGameMovement_GetPlayerMins_Server kCGameMovement_GetPlayerMaxs_Server kUtilTraceEntity_Server kCTraceFilterEntity_ShouldHitEntity_Server''',
     'engine': '''kEngineSetAudioStateRva kAreaPortalComputeViewReturnRva kEngineWorldBatchRva kEngineWorldStaticMeshesRva
         kMixPlayInsnRva kModelInfoFindOrLoadModelRva kModelInfoRegisterDynamicModelRva
         kRenderViewSetBlendRva kRenderViewGetBlendRva kRenderViewSetColorModulationRva kRenderViewGetColorModulationRva
@@ -104,7 +107,7 @@ MODULES = {
     'vphysics': 'kCPhysicsObject_SetVelocity_VPhysics kCPhysicsObject_GetVelocity_VPhysics'
         ' kCPhysicsObject_IsMoveable_VPhysics kCPhysicsObject_GetMass_VPhysics kCPhysicsObject_ApplyForceOffset_VPhysics',
     'datacache': 'kMdlCacheGetStudioHdrRva kMdlCacheGetHardwareDataRva kStudioCacheVertexDataRva',
-    'studiorender': 'kStudioRenderLoadModelRva',
+    'studiorender': 'kStudioRenderLoadModelRva kStudioRenderAddDecalRva',
 }
 # Vtable slot constants: 'module class object-offset unit': names. unit = 4 when the constant is a byte
 # offset (0x9C), 1 when it is an index. Trace a new one with vtable_slots.py first.

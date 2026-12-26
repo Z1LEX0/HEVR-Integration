@@ -217,6 +217,7 @@ public:
     static inline Hook<tObjectCaps> hkButtonObjectCaps;
     static inline Hook<tObjectCaps> hkMomentaryObjectCaps;
     static inline Hook<tObjectCaps> hkPropDoorObjectCaps;
+    static inline Hook<tObjectCaps> hkBrushDoorObjectCaps;
     static inline Hook<tGetShootAngles> hkGetShootAngles;
     static inline Hook<tGetShootAngles> hkClientGetShootAngles;
     static inline Hook<tGrenadeCreate> hkGrenadeCreate;
@@ -226,6 +227,8 @@ public:
     static inline Hook<tWeaponCanSwitchTo> hkWeaponCanSwitchTo;
     static inline Hook<tSwitchToNextBestWeapon> hkSwitchToNextBestWeapon;
     static inline Hook<tGrenadeThrowPosition> hkSnarkPlace;
+    static inline Hook<void(__thiscall*)(void*, void*)> hkPickupTouch;
+    static inline Hook<void(__thiscall*)(void*, void*)> hkWeaponTouch;
     static inline Hook<tProjectileCreate> hkProjectileCreate;
     static inline Hook<tGetAttachmentVec> hkGetAttachmentVec;
     static inline Hook<tFormatViewModelAttachment> hkFormatViewModelAttachment;
@@ -323,14 +326,19 @@ public:
     static void __fastcall dPlayerUse(void* ecx, void* edx);
     static void __fastcall dBmPlayerUse(void* ecx, void* edx);
     static void PlayerUseAround(void* ecx, tPlayerUse original);
+    // The player uses a server entity (its "Use" input). useType: 0 off, 1 on, 3 toggle. False = not possible here.
+    static bool ServerUse(void* player, void* ent, int useType);
     static int __fastcall dButtonObjectCaps(void* ecx, void* edx);
     static int __fastcall dMomentaryObjectCaps(void* ecx, void* edx);
     static int __fastcall dPropDoorObjectCaps(void* ecx, void* edx);
+    static int __fastcall dBrushDoorObjectCaps(void* ecx, void* edx);
     static void __fastcall dBmFlashlightUpdate(void* ecx, void* edx, Vector* pos, void* player, Vector* fwd, Vector* right, Vector* up);
     static void __fastcall dGetShootAngles(void* ecx, void* edx, QAngle* out);
     static void __fastcall dClientGetShootAngles(void* ecx, void* edx, QAngle* out);
     static void* __cdecl dGrenadeCreate(int type, Vector* velocity, void* angImpulse, void* owner, void* thrower, int mode);
     static void __fastcall dSnarkThrow(void* weapon, void* edx, void* owner, float fspeed, float uspeed);
+    static void __fastcall dPickupTouch(void* item, void* edx, void* other);
+    static void __fastcall dWeaponTouch(void* weapon, void* edx, void* other);
     static bool __cdecl dSnarkPlace(void* snark, Vector* pos, QAngle* ang, void* owner);
     static bool __fastcall dShouldSwitchWeapon(void* rules, void* edx, void* player, void* weapon);
     static bool __fastcall dSwitchToNextBestWeapon(void* player, void* edx, void* current);

@@ -234,7 +234,7 @@ bool VR::IsPushableProp(const void* clientEnt) const
     std::lock_guard<std::mutex> lock(m_PushPropsMutex);
     for (const PushProp& p : m_PushProps)
         if (p.client == clientEnt)
-            return true;
+            return !p.held || m_HandTraceHeldProp;
     return false;
 }
 
@@ -255,6 +255,16 @@ bool VR::IsNearbyNpc(const void* clientEnt) const
         return false;
     std::lock_guard<std::mutex> lock(m_PushPropsMutex);
     return std::find(m_NearbyNpcs.begin(), m_NearbyNpcs.end(), clientEnt) != m_NearbyNpcs.end();
+}
+
+bool VR::ServerPropBox(void* serverEnt, PropBox& out)
+{
+    const void* map = serverEnt ? DataMapOf(serverEnt) : nullptr;
+    if (!map)
+        return false;
+    const EntFields& f = FieldsOf(map);
+    return f.phys > 0 && !f.grenade && ReadAt(serverEnt, f.phys, out.phys) && out.phys && ReadAt(serverEnt, f.absOrigin, out.origin)
+        && ReadAt(serverEnt, f.absAngles, out.angles) && ReadAt(serverEnt, f.mins, out.mins) && ReadAt(serverEnt, f.maxs, out.maxs);
 }
 
 void VR::RefreshNearbyEntities(const Vector& body)
@@ -288,9 +298,17 @@ void VR::RefreshNearbyEntities(const Vector& body)
     std::vector<const void*> npcs;
     m_PickupCands.clear();
     const bool wantProps = bmvr::g_WeaponCollision;
-    const bool wantPickups = bmvr::g_PickupPointing;
+    const bool wantPickups = bmvr::PickupGrabOn();
     m_PushGroundIndex = -1;
     m_PushFeetValid = false;
+    const C_BaseEntity* carried = CarriedPropClientEntity();
+    if (NoteHeldProp(carried))
+    {
+        PushProp p;
+        p.client = carried;
+        p.held = p.gunPass = true;
+        props.push_back(p);
+    }
     if ((wantProps || wantPickups) && m_IsVREnabled && m_Game && m_Game->m_ClientEntityList && m_Game->m_EngineClient
         && body.LengthSqr() > 1.f)
     {
@@ -306,8 +324,8 @@ void VR::RefreshNearbyEntities(const Vector& body)
         const float pickupScan = std::max(kPickupScanRadius, PickupReach() * 1.5f + 32.f);
         const int self = m_Game->m_EngineClient->GetLocalPlayer();
         const int hi = std::min(m_Game->m_ClientEntityList->GetHighestEntityIndex(), 8191);
-        const C_BaseEntity* carried = CarriedPropClientEntity();
-        const void* letGo = LetGoPropInHand();
+        const void* letGo[2] = { LetGoPropInHand(0), LetGoPropInHand(1) };
+        const void* second = SecondPropClientEntity();   // moved by its hand, no prop to push
         // Which entities are near is looked up for an eighth of them each frame (all after a jump); only those are
         // read below, every frame. The margin: how far something can come in that time.
         static std::vector<unsigned char> s_near;
@@ -341,7 +359,7 @@ void VR::RefreshNearbyEntities(const Vector& body)
             if (!s_near[e] || e == self)
                 continue;
             const void* ent = m_Game->m_ClientEntityList->GetClientEntity(e);
-            if (!ent || ent == carried)
+            if (!ent || ent == carried || ent == second)
                 continue;
             Vector origin{};
             unsigned char moveType = 0;
@@ -414,7 +432,7 @@ void VR::RefreshNearbyEntities(const Vector& body)
                     m_PickupCands.push_back(c);
                 }
             }
-            if (propNear && f.phys > 0 && !f.grenade && ent != letGo)
+            if (propNear && f.phys > 0 && !f.grenade && ent != letGo[0] && ent != letGo[1])
             {
                 void* phys = nullptr;
                 if (!ReadAt(server, f.phys, phys) || !phys || !VrPhys::IsMoveable(phys))
@@ -456,10 +474,10 @@ void VR::RefreshNearbyEntities(const Vector& body)
 // 2026-12-20, a dropped flare; a prop let go by a hand inside it). Once
 // both hands are clear of it (or after kLetGoMaxSec) it is a prop again:
 // a thrown one can be knocked in the air.
-const void* VR::LetGoPropInHand()
+const void* VR::LetGoPropInHand(int which)
 {
     double age = 0.0;
-    const int index = LetGoPropIndex(age);
+    const int index = LetGoPropIndex(which, age);
     if (index <= 0)
         return nullptr;
     C_BaseEntity* ent = m_Game->GetClientEntity(index);
@@ -475,6 +493,8 @@ const void* VR::LetGoPropInHand()
         bool inside = false;
         for (int left = 0; left < 2 && !inside; ++left)
         {
+            if (index == HeavyPropGripped() && HeavyPropInHand(left != 0))
+                continue;   // still on it, and passes it for that
             Vector at[2];
             int n = 0;
             QAngle a{};
@@ -579,6 +599,13 @@ void VR::PushPropContact(const void* ent, const Vector& contact, Vector into, co
         if (it == m_PushProps.end())
             return;
         p = *it;
+        if (p.held)
+        {
+            TouchHeldProp(contact, into, v, depth, inside, role);
+            return;
+        }
+        if (p.index == HeavyPropGripped() && !HeavyPropSolidFor(role == vr::TrackedControllerRole_LeftHand))
+            return;   // this hand pulls at it (vr_heavy_props.cpp)
     }
     if (std::find(m_PushedThisFrame.begin(), m_PushedThisFrame.end(), p.index) != m_PushedThisFrame.end())
         return;
@@ -805,7 +832,7 @@ void VR::PushPropsWithPart(const Vector& a, const Vector& b, const Vector& a0, c
 }
 
 // Anything to push in the box around the parts, now and the frame before.
-bool VR::PropsNearParts(const Vector* a, const Vector* b, const Vector* a0, const Vector* b0, int n) const
+bool VR::PropsNearParts(const Vector* a, const Vector* b, const Vector* a0, const Vector* b0, const float* half, int n) const
 {
     if (!m_Game || !m_Game->m_EngineTrace || n < 1)
         return false;
@@ -824,7 +851,9 @@ bool VR::PropsNearParts(const Vector* a, const Vector* b, const Vector* a0, cons
             }
     if ((hi - lo).Length() > 200.f)
         return false;   // a teleport
-    const Vector c = (lo + hi) * 0.5f, ext = (hi - lo) * 0.5f + Vector(3.f, 3.f, 3.f);
+    // As thick as the thickest part (an MP5's body: 4.3 u; looked for 3 u around its middle, props it stopped at were not found).
+    const float room = std::max(3.f, *std::max_element(half, half + n) * CollisionBoxScale() + kHeldProbe);
+    const Vector c = (lo + hi) * 0.5f, ext = (hi - lo) * 0.5f + Vector(room, room, room);
     PushPropsFilter filter(this);
     Ray_t ray;
     ray.Init(c, c, ext * -1.f, ext);
@@ -864,7 +893,7 @@ int VR::HeldPropContacts(const WeaponSweepShape& shape, const HeldWeaponPose& he
         sa[i] = place(held.target, held.targetAxis, held.targetDeg, shape.a[i]) - da[i];
         sb[i] = place(held.target, held.targetAxis, held.targetDeg, shape.b[i]) - db[i];
     }
-    if (!PropsNearParts(da, db, da, db, n))
+    if (!PropsNearParts(da, db, da, db, shape.half, n))
         return 0;
     int count = 0;
     for (int i = 0; i < n; ++i)
@@ -951,7 +980,7 @@ void VR::PushPropsWithShape(const WeaponSweepShape& shape, const Vector& pivot, 
         m_PushGunVelA[i] += (da * (1.f / m_PushDt) - m_PushGunVelA[i]) * k;
         m_PushGunVelB[i] += (db * (1.f / m_PushDt) - m_PushGunVelB[i]) * k;
     }
-    if (prev && !held && PropsNearParts(a, b, m_PushGunPrevA, m_PushGunPrevB, n))
+    if (prev && !held && PropsNearParts(a, b, m_PushGunPrevA, m_PushGunPrevB, shape.half, n))
         for (int i = 0; i < n; ++i)
             PushPropsWithPart(a[i], b[i], m_PushGunPrevA[i], m_PushGunPrevB[i], shape.half[i] * CollisionBoxScale(), role);
     // Held at a surface: the prop the drawn weapon rests on (its parts a
@@ -1041,8 +1070,11 @@ void VR::PushPropsWithHandProxy(int key, const Vector& proxy, const Vector& targ
             lo[k] = std::min(lo[k], hand.at[i][k] - hand.half[i]);
             hi[k] = std::max(hi[k], hand.at[i][k] + hand.half[i]);
         }
+    // Only what it meets within kHeldGap counts below: no need to look further (g_CollisionSearchHands off: as before, all the way).
+    const float way = (target - proxy).Length(), look = kHeldGap + 0.1f;
+    const Vector reach = bmvr::g_CollisionSearchHands && way > look ? proxy + (target - proxy) * (look / way) : target;
     CGameTrace tr;
-    if (!trace(proxy, target, lo, hi, tr))
+    if (!trace(proxy, reach, lo, hi, tr))
         return;
     // Each part of the hand from where it is drawn (held on this side of the
     // prop) to where the controller has it: the prop it stopped at, the contact,
@@ -1053,7 +1085,7 @@ void VR::PushPropsWithHandProxy(int key, const Vector& proxy, const Vector& targ
     struct Touch { const void* ent = nullptr; bool inside = false; float weight = 0.f, depth = 0.f; Vector at{}, into{}, v{}; };
     Touch found[kMaxHeldProps];
     int count = 0;
-    const unsigned parts = HandPartsNear(hand, nullptr, proxy, target, 0.1f, [&](const Vector& bl, const Vector& bh) {
+    const unsigned parts = HandPartsNear(hand, nullptr, proxy, reach, 0.1f, [&](const Vector& bl, const Vector& bh) {
         const Vector c = (bl + bh) * 0.5f;
         CGameTrace t;
         return trace(c, c, bl - c, bh - c, t);
@@ -1168,6 +1200,7 @@ void VR::TickPropWatch()
         std::lock_guard<std::mutex> lock(m_PushPropsMutex);
         props = m_PushProps;
     }
+    props.erase(std::remove_if(props.begin(), props.end(), [](const PushProp& p) { return p.held; }), props.end());   // the carried one: no body in it
     std::sort(props.begin(), props.end(), [&](const PushProp& x, const PushProp& y) {
         return (x.centre - at).LengthSqr() < (y.centre - at).LengthSqr(); });
     for (size_t i = 0; i < props.size() && i < 6; ++i)
@@ -1196,7 +1229,7 @@ void VR::TickPropWatch()
     std::snprintf(b, sizeof(b), " ; body (%.1f %.1f %.1f) n (%.2f %.2f %.2f) hooked %d", m_PushBody.x, m_PushBody.y, m_PushBody.z,
         m_SolidPoseN.x, m_SolidPoseN.y, m_SolidPoseN.z, m_SolidPoseHooked ? 1 : 0);
     t += b;
-    std::snprintf(b, sizeof(b), " ; tip travel controller %.2f collision %.2f drawn %.2f", m_CrowbarTravel[0], m_CrowbarTravel[1], m_CrowbarTravel[2]);
+    std::snprintf(b, sizeof(b), " ; tip travel controller %.2f drawn %.2f", m_CrowbarTravel[0], m_CrowbarTravel[1]);
     t += b;
     std::fill(std::begin(m_CrowbarTravel), std::end(m_CrowbarTravel), 0.f);
     // The free hands: how far off the controller they are drawn, and the box around them there.

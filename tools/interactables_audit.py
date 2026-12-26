@@ -67,13 +67,30 @@ def load_hand_tables():
     return doors, knobs, buttons
 HAND = None   # load_hand_tables(), set in main
 
+def load_handctl():
+    """kHandCtlModels: {file: held points in the model's frame}."""
+    val = open(os.path.join(SRC, 'vr_valves.cpp')).read()
+    body = val[val.index('kHandCtlModels[] = {'):]
+    out = {}
+    for name, a, b in re.findall(r'\{ "([\w.]+\.mdl)", CtlKind::\w+, \{ \{([^}]*)\}, \{([^}]*)\} \}', body[:body.index('\n    };')]):
+        out.setdefault(name.lower(), []).extend(tuple(float(x.strip().rstrip('f')) for x in t.split(',')) for t in (a, b))
+    if not out:
+        sys.exit('could not read kHandCtlModels from src/ (format changed?)')
+    return out
+HANDCTL = load_handctl()
+
 # Valve-class entities that only drive scripted props (flying Xen creatures,
 # the bm_c4a1c1 teleporter crystals the console buttons turn by script).
 RIG = re.compile(r'harrier|manta|boid|teleporter_focus')
 
 # Lever kinds the mod keeps on the game's Use for now (ReadLever).
 LEVER_OFF = {}
-LEVER_DEV = {True: 'Xen stick lever: physical only with the developer row PhysicalXenLevers'}
+def pulled_stick(d):
+    return (d.get('targetname') or '').lower() == 'deeplake_checkpointladder_lever'
+def xen_stick():
+    """The long red levers (jumpplatform_lever), by hand by default since 2026-12-23, row LeversBy."""
+    return ('long red lever: shove or grip', group('lever:xen-stick', 'Long red levers (Xen, Blue Shift gates)',
+        'Shove it the way it goes with a hand or the gun: it knocks and goes over. Or grip the red part anywhere and move it. Calmly reaching for it should do nothing.', TUNE_LEVER))
 
 # ---------------------------------------------------------------- VPK / BSP reading
 def vpk_index(path):
@@ -559,6 +576,16 @@ class Map:
                 m = unknown[0]
                 reasons.append(('carries model %s (not a known wheel): disc from the brush bounds' % ', '.join(unknown),
                                 group('valve:model:' + m, 'Valves carrying %s (not in kWheelModels): disc from the brush bounds' % m)))
+            elif bb and not kid_models:
+                size = max(bb[1][i] - bb[0][i] for i in range(3))
+                secs = float(e.get('distance', 0) or 0) / max(float(e.get('speed', 0) or 0), 0.01)
+                if size <= 32 and secs <= 2:   # IsScanner
+                    self.item('finger button', e, pos, 'check', [('retina scanner that wants Use held: one finger press runs the whole scan',
+                        group('button:scanner', 'Retina scanners (Blue Shift)', 'Press it once with your fingertip and take the hand away: the scan runs to the end and the door opens.'))],
+                        ['starts locked'] if int(e.get('spawnflags', '0') or 0) & 2048 else [])
+                else:
+                    self.item('valve', e, pos, 'use', [('nothing drawn on it: a box that wants Use held for %.0f s (cargo lock, retro charger), no wheel' % secs, None)], [])
+                continue
             elif bb:
                 ext = sorted(bb[1][i] - bb[0][i] for i in range(3))
                 info.append('brush wheel %.0fx%.0fx%.0f' % tuple(ext))
@@ -625,7 +652,7 @@ class Map:
                 self.item('lever', e, grip, 'ignore', [('decoration: the map gives the player no Use on it', None)], info)
                 continue
             if km == 'jumpplatform_lever.mdl':
-                self.item('lever', e, grip, 'use', [(LEVER_DEV[True], None)], info)
+                self.item('lever', e, grip, 'check', [xen_stick()], info)
                 continue
             if sf & 2048:
                 info.append('starts locked (a script unlocks it)')
@@ -690,6 +717,11 @@ class Map:
                 group('door:' + tune, '%s (tuned as %s)' % (label, tune), how, '' if kind == 'bar' else TUNE_LEVER))], info, sf & 2048, stand, 'Door')
 
     # ---- buttons (PhysicalButtonServerTick)
+    def ctl_props(self):
+        btn = {(e.get('targetname') or '#').lower() for e in self.ents if e.get('classname') == 'func_button'}
+        return [(p['model'].lower().split('/')[-1], vec(p.get('origin')), ent_angles(p), p.get('parentname', '').split(',')[0].lower() if p.get('parentname', '').split(',')[0].lower() in btn else None) for p in self.ents
+                if p.get('classname', '').startswith('prop_dynamic') and p.get('model', '').lower().split('/')[-1] in HANDCTL]
+
     def buttons(self):
         props = [(n.split('/')[-1], o, a) for n, o, a in self.props]
         props += [(e['model'].lower().replace('\\', '/').split('/')[-1], vec(e.get('origin')), ent_angles(e)) for e in self.ents
@@ -700,8 +732,7 @@ class Map:
                   and int(e.get('spawnflags', '0') or 0) & 1024 and self.brush(e)]
         taken = set()   # buttons that work a lever (LeverButtons)
         for d in self.ents:
-            bb = self.brush(d) if d.get('classname') == 'func_door_rotating' else None
-            if not bb or max(max(abs(v) for v in bb[0]), max(abs(v) for v in bb[1])) >= 40 or not self.children.get((d.get('targetname') or '#').lower()):
+            if d.get('classname') != 'func_door_rotating' or not any(k['model'].lower().split('/')[-1] in self.lever_tab for k in self.kids(d)):
                 continue
             o = vec(d.get('origin'))
             near = sorted((length(sub(self.centre(b), o)), i) for i, b in enumerate(usable))
@@ -732,6 +763,14 @@ class Map:
             bb, o, (f, l, u) = self.brush(e), vec(e.get('origin')), axes(ent_angles(e))
             loc = lambda p: (dot(sub(p, o), f), dot(sub(p, o), l), dot(sub(p, o), u))
             if any(dist(bb, loc(w)) < 16 for w in wheels):
+                motor = next((r for r in self.ents if r.get('classname') == 'func_rotating' and any(k['model'].lower().split('/')[-1] in self.wheels
+                              and length(sub(vec(k.get('origin')), self.centre(e))) < 14 for k in self.kids(r))), None)
+                if motor or any(k in self.wheels for k in kid):
+                    self.item('valve', e, self.centre(e), 'check', [('valve wheel that is a button to the game%s' % (', on a motor (func_rotating)' if motor else ''),
+                        group('valve:motor' if motor else 'valve:button', 'Valve wheels on a motor' if motor else 'Valve wheels that are buttons to the game',
+                              'Grip the rim and turn it until the map answers. Letting go early should leave it where it is.', TUNE_VALVE))], [])
+                else:
+                    self.item('valve', e, self.centre(e), 'use', [('button beside a valve wheel the hands do not turn: Use only', None)], [])
                 continue
             sf = int(e.get('spawnflags', '0') or 0)
             big = max(bb[1][k] - bb[0][k] for k in range(3)) > 32
@@ -743,7 +782,7 @@ class Map:
                     continue
                 pf, pl, pu = axes(pa)
                 c = add(add(add(po, pf, (mn[0] + mx[0]) / 2), pl, (mn[1] + mx[1]) / 2), pu, (mn[2] + mx[2]) / 2)
-                if dist(bb, loc(po)) <= 4 or (slam and dist(bb, loc(c)) <= 4):
+                if dist(bb, loc(po)) <= 4 or dist(bb, loc(c)) <= 4:
                     hits.setdefault(n, []).append(c)
             for n, cs in hits.items():
                 if len(cs) > 1:
@@ -757,10 +796,59 @@ class Map:
                 else:
                     self.item('finger button', e, cs[0], 'check', [('drawn button %s in a large Use box: pressed with the finger' % n,
                         group('button:' + n, BUTTON_NAME.get(n, n), 'Point and press the drawn button with your fingertip.'))], info, sf & 2048, title=BUTTON_NAME.get(n))
+            # Hand controls (HandCtl, vr_valves.cpp kHandCtlModels): the held point in or near the Use box.
+            ctl = next((n for n, x in HANDCTL.items() for mdl, po, pa, own in self.ctl_props() if mdl == n and own in (None, (e.get('targetname') or '#').lower())
+                        and min(dist(bb, loc(add(add(add(po, axes(pa)[0], g[0]), axes(pa)[1], g[1]), axes(pa)[2], g[2]))) for g in x) <= 6), None)
+            if ctl:
+                self.item('big button', e, self.centre(e), 'check', [('held and moved by hand: ' + ctl,
+                    group('handctl:' + ctl, 'Hand control (%s)' % ctl, 'Grip the handle and push it down / turn the disc a quarter clockwise with your wrist.'))], info, sf & 2048)
+                continue
             if not hits and big:
                 self.item('finger button', e, self.centre(e), 'use', [('large Use box with no known drawn button in it: Use only', None)], info)
             elif not hits:
-                self.item('finger button', e, self.centre(e), 'ok', [], info + ['small button, pressed with the fingertip (headset OK 2026-12-20)'], sf & 2048)
+                self.item('finger button', e, self.centre(e), 'ok', [], info + ['small button, pressed with the fingertip (the kind was tried 2026-12-20, not this one)'], sf & 2048)
+
+    def cross_checks(self):
+        """What the rules above can not see: a drawn button two Use boxes share with different outputs and no nearer one
+        (ZonesToNearestButton), and usable buttons no rule listed (they were dropped without a word before 2026-12-25)."""
+        listed = {i['hammerid'] for i in self.items}
+        usable = [e for e in self.ents if e.get('classname') in ('func_button', 'func_rot_button')
+                  and int(e.get('spawnflags', '0') or 0) & 1024 and self.brush(e)]
+        lever_btn = set()
+        for d in self.ents:
+            if d.get('classname') == 'func_door_rotating' and any(k['model'].lower().split('/')[-1] in self.lever_tab for k in self.kids(d)):
+                near = sorted((length(sub(self.centre(b), vec(d.get('origin')))), b['hammerid']) for b in usable if b.get('hammerid'))
+                if near and near[0][0] < 72:
+                    lever_btn.add(near[0][1])
+        for e in usable:
+            if e.get('hammerid') not in listed and e.get('hammerid') not in lever_btn:
+                self.item('finger button', e, self.centre(e), 'use', [('no rule lists this button: look at it', None)], [])
+        props = [(e['model'].lower().replace('\\', '/').split('/')[-1], vec(e.get('origin')), ent_angles(e)) for e in self.ents
+                 if e.get('classname', '').startswith('prop_dynamic') and e.get('model', '').lower().endswith('.mdl')]
+        props += [(n.split('/')[-1], o, a) for n, o, a in self.props]
+        for n, po, pa in props:
+            if n not in HAND[2]:
+                continue
+            mn, mx, slam = HAND[2][n]
+            pf, pl, pu = axes(pa)
+            c = add(add(add(po, pf, (mn[0] + mx[0]) / 2), pl, (mn[1] + mx[1]) / 2), pu, (mn[2] + mx[2]) / 2)
+            boxes = []
+            for e in usable:
+                bb = self.brush(e)
+                if not slam and max(bb[1][k] - bb[0][k] for k in range(3)) <= 32:
+                    continue
+                f, l, u = axes(ent_angles(e))
+                v = sub(c, vec(e.get('origin')))
+                q = (dot(v, f), dot(v, l), dot(v, u))
+                d = math.sqrt(sum(max(bb[0][i] - q[i], q[i] - bb[1][i], 0) ** 2 for i in range(3)))
+                if d <= 4 or length(sub(po, self.centre(e))) <= 4:
+                    boxes.append((d, e))
+            boxes.sort(key=lambda b: b[0])
+            if len(boxes) > 1 and boxes[1][0] - boxes[0][0] <= 2 and sorted(boxes[0][1]['_outputs']) != sorted(boxes[1][1]['_outputs']):
+                for it in self.items:
+                    if it['hammerid'] in (boxes[0][1].get('hammerid'), boxes[1][1].get('hammerid')):
+                        it['tier'], it['solo'] = 'check', True
+                        it['reasons'].append('its drawn button lies as near to another Use box that does something else')
 
     # ---- breakable vents (ReadVent; a prop's health comes from its model, not the map)
     def vents(self):
@@ -807,11 +895,15 @@ class Map:
             if d.get('classname') != 'func_door_rotating':
                 continue
             bb = self.brush(d)
-            if not bb or max(max(abs(v) for v in bb[0]), max(abs(v) for v in bb[1])) >= 40:
+            if not bb:
                 continue
             kids = self.children.get((d.get('targetname') or '#').lower(), [])
             kids = [k for k in kids if k.get('model', '').lower().endswith('.mdl')]
             if not kids:
+                continue
+            # A whole door is bigger, unless it carries a known lever handle.
+            if (max(max(abs(v) for v in bb[0]), max(abs(v) for v in bb[1])) >= 40
+                    and not any(k['model'].lower().split('/')[-1] in self.lever_tab for k in kids)):
                 continue
             o = vec(d.get('origin'))
             sf = int(d.get('spawnflags', '0') or 0)
@@ -833,7 +925,14 @@ class Map:
                 continue
             x, y, z, stick = self.lever_tab[km]
             reasons, info = self.new_lever(km, d), []
-            off = LEVER_OFF.get(km) or (LEVER_DEV[True] if km == 'jumpplatform_lever.mdl' else None)
+            off = LEVER_OFF.get(km)
+            if km == 'jumpplatform_lever.mdl':
+                # Of several handles the nearest to the pivot, as LeverChildOf (bm_c4a1b: one is 1300 u off).
+                kids.sort(key=lambda k: length(sub(vec(k.get('origin')), o)))
+                if pulled_stick(d):
+                    reasons.append(('it goes over toward the platform: grip and pull, a shove away does nothing', None))
+                else:
+                    reasons.append(xen_stick())
             dist = float(d.get('distance', '90') or 90)
             if abs(dist) < 3 or abs(dist) > 270:
                 reasons.append(('throw of %g deg: outside 3..270, the hands skip it' % dist, None))
@@ -1083,7 +1182,7 @@ def main():
     for game, name, load in maps:
         try:
             m = Map(game, name, load(), tables)
-            m.ladders(); m.valves(); m.levers(); m.knobs(); m.doors(); m.buttons(); m.vents(); m.chargers(); m.trams(); m.suns()
+            m.ladders(); m.valves(); m.levers(); m.knobs(); m.doors(); m.buttons(); m.cross_checks(); m.vents(); m.chargers(); m.trams(); m.suns()
             items += m.items
         except Exception as ex:   # one broken map must not stop the audit
             errors.append('%s/%s: %s' % (game, name, ex))

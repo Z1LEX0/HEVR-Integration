@@ -124,7 +124,31 @@ namespace MagReload
         // still inside the gun and fell through its side (user 2026-12-20).
         float ejectCm = 0.f;
     };
+    // The running game's numbers for the held gun's own model: BaseDef(), with
+    // the parts its model lacks taken out (RigFlags).
     const WeaponDef& Def(int weapon);
+    // Black Mesa's (or Blue Shift's) numbers, as tuned on their own v_*.mdl.
+    const WeaponDef& BaseDef(int weapon);
+
+    // A gun model without a part BaseDef() names (a weapon pack's own model,
+    // e.g. Juniez's Classic Weapons Pack, Workshop 2332773947: its MP5 has no
+    // charging handle bone Bolt_New, its crossbow's cocking knob is part of
+    // the slider, slider_export_bone, with no "handle" bone). Read from the
+    // drawn model's bones by the viewmodel draw (NoteReloadRig, hooks.cpp):
+    // bits 0..7 = kRig* flags, bits 8..15 = the weapon they were read for.
+    enum : unsigned
+    {
+        kRigNoBolt = 1u,      // no bolt / slide / handle: nothing to rack
+        kRigXbowSlider = 2u,  // crossbow: the string is drawn by the slider's knob
+        kRigClassicShotgun = 4u, // Juniez's Classic Weapons Pack shotgun: its own loading port
+        kRigClassicRpg = 8u,     // the same pack's RPG: a rocket half as long, held by its nose
+    };
+    extern std::atomic<unsigned> g_RigFlags;
+    inline unsigned RigFlags(int weapon)
+    {
+        const unsigned v = g_RigFlags.load(std::memory_order_relaxed);
+        return ((v >> 8) & 0xffu) == static_cast<unsigned>(weapon) ? (v & 0xffu) : 0u;
+    }
 
     // Game thread -> draw.
     extern std::atomic<int> g_Weapon;      // weapon the state below is for
@@ -213,6 +237,7 @@ namespace MagReload
 
     // Draw -> game thread.
     extern std::atomic<bool> g_NearWell;   // magazine in the hand is at the well
+    extern std::atomic<unsigned> g_ShellGrabs; // shotgun shells taken in the hand so far: each starts its own way into the port
     extern std::atomic<float> g_SeatDistCm;   // last magazine -> well distance (cm)
     extern std::atomic<float> g_SeatAngleDeg; // last magazine angle off its seated pose
     extern std::atomic<bool> g_NearBolt;   // left hand is at the bolt/slide
@@ -358,6 +383,13 @@ namespace MagReload
     // Black Mesa crossbow: its bolt on the string is shown (string drawn on a
     // magazine with bolts); game -> viewmodel draw (dart_live bodygroup).
     extern std::atomic<bool> g_XbowDart;
+    // The hand on a Glock magazine going in (vr_mag_palm.h): its wrist in the controller's frame (3x4 rows, forward /
+    // right / up; unreflected, as g_LeftClipWrist) and how far it has opened from the pinch to the flat palm (0..1).
+    // Magazine draw -> glove draw.
+    extern std::atomic<float> g_PalmWrist[12];
+    extern std::atomic<float> g_PalmOpen;
+    extern std::atomic<unsigned> g_PalmMs;
+    bool PalmOnMag();
     // Tau / gluon held by the side handle: Black Mesa's own left wrist on
     // the drawn gun (3x4 rows, world, unreflected); the glove takes its
     // place and turn (as the flat game's hand holds it).
@@ -400,6 +432,10 @@ namespace MagReload
     // Game -> draw: a live round racked out of a glock / MP5 (its magazine's
     // top round bone flies out of the ejection port).
     extern std::atomic<unsigned> g_RoundEjectTick;
+    // The floor under the gun (world z) when rounds last left it, set before
+    // their tick; kNoRoundFloor = none found (the player's feet then).
+    constexpr float kNoRoundFloor = -1e9f;
+    extern std::atomic<float> g_RoundFloorZ;
     // Trigger pulls on a gun fired dry since it ran dry (the magazine guide
     // shows from the second).
     extern std::atomic<int> g_DryClicks;

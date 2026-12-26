@@ -18,9 +18,9 @@
 #include "d3d9_vr.h"
 #include "bmvr_cvars.h"
 #include "vr_button_map.h"
-#include "vr_hud_font.h"
 #include "vr_mag_reload.h"
 #include "vr_controller_models.h"
+#include "vr_gdi_canvas.h"
 #include "openxr_helper_bridge.h"
 #include <d3dcompiler.h>
 
@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <memory>
 #include <mutex>
@@ -50,6 +51,7 @@ namespace
     constexpr int kTabPx = 72;          // tab bar under the title
     constexpr int kTabGapPx = 16;
     constexpr int kContentTop = kHeaderPx + kTabPx + 24;
+    constexpr int kSubTabPx = 60, kSubTabGapPx = 12;   // subtab bar (DEBUG) at kContentTop
     constexpr float kPanelWidthHu = 40.f;      // ~1 m: two ~51 cm columns, same text size as before
     constexpr float kPanelMinDistanceHu = 44.f;  // ~1.12 m in front of the eyes, near the game menu
     constexpr float kPanelHalfFovDeg = 22.f;      // pushed back until the panel is about +-22 deg tall
@@ -94,28 +96,30 @@ namespace
     // Black Mesa's own video options that decide the VR frame rate (GRAPHICS tab, "game:" rows; user
     // 2026-12-22, after an update of the game had put them back to heavy levels unnoticed). Names and levels
     // as in the game's video menu, and each row writes what that menu writes for it (routeview-video.qml):
-    // players never see a console name. `rec` = the highest level we recommend; lower is fine, higher is
-    // "too heavy" (red). FXAA is the other way round: only a remark when off.
+    // players never see a console name. Measured on Xen and at the Surface Tension dam (2026-12-23): most
+    // levels show what they cost, only a level above `warn` is called heavy (red): much time for little to
+    // see, or frames dropped while walking around big areas: sun shadows and lights both on High were not
+    // playable at the dam in the headset (user 2026-12-24), though cheap standing still.
+    // `rec` = what "Turn down the heavy ones" goes back to. FXAA: only a remark when off.
     struct GameVideo
     {
         const char* key;
         const char* name;   // in the headset warning
         float rec;
+        float warn;         // highest level without a warning
         float value;
     };
-    enum { kGvSun, kGvLights, kGvShadows, kGvShadowRes, kGvShadowSoft, kGvGodRays, kGvFxaa, kGvCount };
+    enum { kGvSun, kGvLights, kGvTerrain, kGvShadows, kGvShadowRes, kGvShadowSoft, kGvGodRays, kGvFxaa, kGvCount };
     GameVideo g_GameVideo[kGvCount] = {
-        { "game:sun", "Sun shadows", 0.f, kEngUnread },              // Off, then cl_csm_qualitymode 0..4
-        { "game:lights", "Dynamic lights", 2.f, kEngUnread },        // nr_lights_quality
-        { "game:shadows", "Dynamic shadows", 3.f, kEngUnread },      // nr_shadow_quality, 0 = off
-        { "game:shadowres", "Shadow detail", 2.f, kEngUnread },      // 3 - nr_shadow_res
-        { "game:shadowsoft", "Shadow softness", 1.f, kEngUnread },   // nr_shadow_filter_quality
-        { "game:godrays", "God rays", 1.f, kEngUnread },             // np_gr_quality
-        { "game:fxaa", "Anti-aliasing (FXAA)", 1.f, kEngUnread },    // mat_fxaa_enabled
+        { "game:sun", "Sun shadows", 0.f, 2.f, kEngUnread },              // Off, then cl_csm_qualitymode 0..4
+        { "game:lights", "Dynamic lights", 2.f, 2.f, kEngUnread },        // nr_lights_quality
+        { "game:terrain", "Xen terrain detail", 0.f, 0.f, kEngUnread },   // r_4way_minimal_mode: 0 = full
+        { "game:shadows", "Dynamic shadows", 3.f, 9.f, kEngUnread },      // nr_shadow_quality, 0 = off
+        { "game:shadowres", "Shadow detail", 2.f, 9.f, kEngUnread },      // 3 - nr_shadow_res
+        { "game:shadowsoft", "Shadow softness", 1.f, 9.f, kEngUnread },   // nr_shadow_filter_quality
+        { "game:godrays", "God rays", 1.f, 9.f, kEngUnread },             // np_gr_quality
+        { "game:fxaa", "Anti-aliasing (FXAA)", 1.f, 9.f, kEngUnread },    // mat_fxaa_enabled
     };
-    // Lights at Medium or lower but the terrain still blended the full way (addons and old configs leave it so,
-    // ~2.5 ms per frame in Xen caves): counts as too heavy lights, setting the level again fixes it.
-    bool g_GameTerrainHeavy = false;
     // Light level the game started with: Black Mesa builds its lighting buffers for it once.
     float g_GameLightsAtStart = kEngUnread;
     int GameVideoIndex(const char* key)
@@ -126,14 +130,33 @@ namespace
                     return i;
         return -1;
     }
-    // 0 = as recommended (or lighter), 1 = a remark, 2 = too heavy for VR.
+    // 0 = nothing to say, 1 = a remark (FXAA off), 2 = heavy: a warning.
     int GameVideoLevel(int i)
     {
         if (i < 0 || g_GameVideo[i].value == kEngUnread)
             return 0;
         if (i == kGvFxaa)
             return g_GameVideo[i].value < 0.5f ? 1 : 0;
-        return g_GameVideo[i].value > g_GameVideo[i].rec + 0.5f || (i == kGvLights && g_GameTerrainHeavy) ? 2 : 0;
+        return g_GameVideo[i].value > g_GameVideo[i].warn + 0.5f ? 2 : 0;
+    }
+    // Shown under the row's name: what this level costs over the recommended one (RX 9070, 3328x3392 per eye).
+    // Empty: no cost measured.
+    const char* GameVideoCost(int i)
+    {
+        if (i < 0 || g_GameVideo[i].value == kEngUnread)
+            return "";
+        const int v = static_cast<int>(std::lround(g_GameVideo[i].value));
+        switch (i)
+        {
+        case kGvSun: return v >= 3 ? "Drops frames in big outdoor areas" : v > 0 ? "About 1 ms outdoors, more in big areas" : "";
+        case kGvLights:
+            return v >= 5 ? "Up to 6 ms on Xen, little to see" : v == 4 ? "Up to 3 ms on Xen, little to see"
+                : v == 3 ? "Drops frames in big areas and on Xen" : "";
+        case kGvTerrain: return v > 0 ? "About 3 ms on Xen, little to see" : "";
+        case kGvShadows: return v >= 4 ? "Up to 2 ms of processor time" : "";
+        case kGvFxaa: return v == 0 ? "Recommended: On" : "";
+        default: return "";
+        }
     }
     int GameVideoCount(int level)
     {
@@ -169,10 +192,10 @@ namespace
             v[kGvGodRays] = static_cast<float>(std::clamp(a, 0, 2));
         if (game->GetConVarInt("mat_fxaa_enabled", a))
             v[kGvFxaa] = a ? 1.f : 0.f;
-        const bool terrain = v[kGvLights] != kEngUnread && v[kGvLights] < 2.5f
-            && game->GetConVarInt("r_4way_minimal_mode", a) && a == 0;
-        bool changed = terrain != g_GameTerrainHeavy;
-        g_GameTerrainHeavy = terrain;
+        // The game's menu ties this to the lights level (full from High), addons and old configs can differ.
+        if (game->GetConVarInt("r_4way_minimal_mode", a))
+            v[kGvTerrain] = a == 0 ? 1.f : 0.f;
+        bool changed = false;
         for (int i = 0; i < kGvCount; ++i)
         {
             changed = changed || v[i] != g_GameVideo[i].value;
@@ -183,7 +206,7 @@ namespace
         return changed;
     }
     // Console commands that set option i to its row's value (run by FlushPanelEngineCommands), the same
-    // console values as the game's menu.
+    // console values as the game's menu, except that lights and terrain are two rows here.
     void QueueGameVideo(int i)
     {
         const int v = static_cast<int>(std::lround(g_GameVideo[i].value));
@@ -203,9 +226,9 @@ namespace
             break;
         case kGvLights:
             set("nr_lights_quality", v);
-            set("r_4way_minimal_mode", v < 3 ? 2 : 0);
             set("r_4way_use_fast_normals", 1);
             break;
+        case kGvTerrain: set("r_4way_minimal_mode", v > 0 ? 0 : 2); break;
         case kGvShadows:
         {
             static const int kPasses[5] = { 0, 10, 12, 16, 24 };
@@ -228,19 +251,16 @@ namespace
         default: break;
         }
     }
-    // "Use recommended settings": only what is not as recommended; lighter settings stay.
+    // "Turn down the heavy ones": only what has a warning; everything else stays as the player set it.
     int FixGameVideo()
     {
         int n = 0;
         for (int i = 0; i < kGvCount; ++i)
-            if (GameVideoLevel(i) > 0)
+            if (GameVideoLevel(i) == 2)
             {
-                if (i != kGvLights || g_GameVideo[i].value > g_GameVideo[i].rec)
-                    g_GameVideo[i].value = g_GameVideo[i].rec;
-                if (i == kGvLights)
-                    g_GameTerrainHeavy = false;
+                g_GameVideo[i].value = g_GameVideo[i].rec;
                 QueueGameVideo(i);
-                Game::logMsg("VR settings: game video option %s -> %g (recommended)", g_GameVideo[i].name, g_GameVideo[i].value);
+                Game::logMsg("VR settings: game video option %s -> %g (turned down)", g_GameVideo[i].name, g_GameVideo[i].value);
                 ++n;
             }
         return n;
@@ -265,10 +285,12 @@ namespace
     // button-map presets (vr_button_map.h). BindPicture (fmt "L"/"R"): that
     // controller drawn from its SteamVR model with a card per button; the card
     // lines are the hand's Bind rows (hidden while the picture shows).
+    // SubTab: a page of its own within its tab, with a button in a second bar (DEBUG only). The first one
+    // stands right under its Tab row and is that tab's page. g_Tab and Layout::tab count pages (PageOf).
     // GestureFigure (fmt "L"/"R"): the GESTURES tab's body figure and zone
     // cards; the card lines are the grab-zone slot rows (hidden as rows).
     enum class RowKind { Tab, Section, Toggle, Number, Button, Close, Info, Choice, DevSection, Preset,
-        Bind, ColumnBreak, BindPreset, BindPicture, GestureFigure };
+        Bind, ColumnBreak, BindPreset, BindPicture, GestureFigure, SubTab };
     bool IsHeading(RowKind k) { return k == RowKind::Section || k == RowKind::DevSection; }
     // Folded headings (user 2026-12-11: the panel with developer rows had grown
     // too long): with "Show developer rows" on, a click on a heading folds its
@@ -336,6 +358,25 @@ namespace
     bool RowChanged(const Row& r);
     bool r_IsTabReset(const Row& r) { return r.fmt && std::strcmp(r.fmt, "tab_default") == 0; }
     constexpr int kTabResetX0 = 40, kTabResetX1 = 560;   // bottom bar, left of Close
+    // "Tune: ..." in the title bar (user 2026-12-23, developer rows on only): opens the tuning section
+    // of what a hand holds or held last, or of the gun. VR::NoteTuneTargets fills it while the panel is closed.
+    bool IsTuneRow(const Row& r) { return r.fmt && std::strcmp(r.fmt, "tune_held") == 0; }
+    constexpr int kTuneX0 = 1240, kTuneH = 72;
+    struct TuneTarget
+    {
+        char name[40]{};                 // "" = none
+        const char* section = nullptr;   // heading in Rows()
+    };
+    TuneTarget g_TuneHeld, g_TuneGun;
+    DWORD g_TuneHeldMs = 0;              // when a hand last held it
+    constexpr DWORD kTuneHeldForMs = 60000;
+    TuneTarget g_Tune[2];                // of the open panel, latest first; a click shows the next one
+    int g_TuneAt = 0;
+    int g_TuneMark = -1;                 // heading row it opened (marked until another page)
+    const TuneTarget* TuneNow()
+    {
+        return bmvr::g_PanelDevRows && g_Tune[g_TuneAt].name[0] ? &g_Tune[g_TuneAt] : nullptr;
+    }
     int TabChangedCount(int tab);
     // "Reset this tab" needs a second click within 3 s (armed = that tab's index).
     int g_TabResetArmed = -1;
@@ -344,6 +385,7 @@ namespace
     // 3 s applies the next preset (user 2026-12-07: one stray click wiped a
     // tester's own layout). Armed = that tab's index.
     int g_BindPresetArmed = -1;
+    DWORD g_ZoneResetArmedAt = 0;   // "Reset area positions" clicked once (0 = not)
     DWORD g_BindPresetArmedAt = 0;
     // Trigger held on a changed row's label puts that one setting back to its default
     // (user 2026-12-22). Such a label acts on release, so a hold never clicks it too: let go
@@ -369,110 +411,47 @@ namespace
             // Off = the engine's coast after letting the stick go (hooks.cpp ApplyStopBrake). Developer
             // row (IsDevRow), default off (user 2026-12-06: feels bad on; the other dev tests it too).
             { "Stop when the stick is released", RowKind::Toggle, "StopBrake", &bmvr::g_StopBrake, nullptr, 0, 0, 0, nullptr },
-            // Off = stick ladders as in the stable release; the rows below only act while it is on.
+            // Stick = stick ladders as in the flat game; the rows below only act by hand (By hand / Both).
             { "PHYSICAL LADDERS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Physical ladders", RowKind::Toggle, "PhysicalLadders", &bmvr::g_PhysicalLadders, nullptr, 0, 0, 0, nullptr },
-            { "Ladder distance follows arms", RowKind::Toggle, "LadderBodyFollowsArms", &bmvr::g_LadderBodyFollowsArms, nullptr, 0, 0, 0, nullptr },
-            { "Centre on the ladder", RowKind::Toggle, "LadderCentreHead", &bmvr::g_LadderCentreHead, nullptr, 0, 0, 0, nullptr },
+            { "Ladders", RowKind::Choice, "LaddersBy", nullptr, &bmvr::g_LaddersBy, 1.f, 0.f, 2.f, "By hand|Both|Stick" },
             { "Gun hand on ladders", RowKind::Choice, "LadderGunHand", nullptr, &bmvr::g_LadderGunHand, 1.f, 0.f, 2.f, "Holster + draw again|Needs empty hand|Holster only" },
-            { "Hand wraps the rung", RowKind::Toggle, "LadderHandWrap", &bmvr::g_LadderHandWrap, nullptr, 0, 0, 0, nullptr },
-            { "Hand distance from rung", RowKind::Number, "LadderHandBack", nullptr, &bmvr::g_LadderHandBack, 0.5f, 0.f, 10.f, "%.1f" },
-            { "Stick climbs ladders too", RowKind::Toggle, "LadderStickClimb", &bmvr::g_LadderStickClimb, nullptr, 0, 0, 0, nullptr },
             // Pull up past the top end = step off (vr.cpp PhysicalLadderClimb). Default off (user 2026-12-08:
             // trouble at several ladders); developer row since 2026-12-20 (IsDevRow).
             { "Pull over the top (beta)", RowKind::Toggle, "LadderPullOver", &bmvr::g_LadderPullOver, nullptr, 0, 0, 0, nullptr },
             // Grip a valve wheel / lever handle and turn / pull it by hand (vr_valves.cpp).
-            // Player rows, beta (user 2026-12-07; split in two 2026-12-08: valves on, levers off by default).
-            // Section named BETAS instead of "(beta)" on every row (user 2026-12-18).
-            { "BETAS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Physical valves", RowKind::Toggle, "PhysicalValves", &bmvr::g_PhysicalValves, nullptr, 0, 0, 0, nullptr },
-            { "Physical levers", RowKind::Toggle, "PhysicalLevers", &bmvr::g_PhysicalLevers, nullptr, 0, 0, 0, nullptr },
-            // Grip a mounted gun's handles, trigger fires (vr_mounted_gun.h).
-            { "Physical mounted guns", RowKind::Toggle, "PhysicalMountedGuns", &bmvr::g_PhysicalMountedGuns, nullptr, 0, 0, 0, nullptr },
-            // Grip a door handle, push it down, swing the door (vr_valves.cpp kDoorModels: lever-handle
-            // doors, single or double, locked ones rattle). Default off (user 2026-12-18); developer row since 2026-12-20 (IsDevRow).
-            { "Physical doors", RowKind::Toggle, "PhysicalDoors", &bmvr::g_PhysicalDoors, nullptr, 0, 0, 0, nullptr },
-            { "Use button opens doors too", RowKind::Toggle, "DoorUseButton", &bmvr::g_DoorUseButton, nullptr, 0, 0, 0, nullptr },
+            // Player rows, on by default; out of beta 2026-12-23 with the buttons and vents (user).
+            { "PHYSICAL INTERACTIONS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Valves", RowKind::Choice, "ValvesBy", nullptr, &bmvr::g_ValvesBy, 1.f, 0.f, 2.f, "By hand|Both|Use button" },
+            // Xen's long red levers too: bump them over, or grip them (vr_valves.cpp).
+            { "Levers", RowKind::Choice, "LeversBy", nullptr, &bmvr::g_LeversBy, 1.f, 0.f, 2.f, "By hand|Both|Use button" },
             // Push small buttons with the index finger (vr_valves.cpp PhysicalButton*); big Use boxes only at their drawn buttons
-            // (finger, or a flat-hand slam on big red console buttons and fire boxes; others on Use). Player row, beta,
+            // (finger, or a flat-hand slam on big red console buttons and fire boxes; others on Use). Player row,
             // default on (2026-12-14). The palm on health/HEV chargers is always on (user 2026-12-15), not under this row.
-            { "Physical buttons", RowKind::Toggle, "PhysicalSmallButtons", &bmvr::g_PhysicalSmallButtons, nullptr, 0, 0, 0, nullptr },
+            { "Buttons", RowKind::Choice, "ButtonsBy", nullptr, &bmvr::g_ButtonsBy, 1.f, 0.f, 2.f, "By hand|Both|Use button" },
             // Push breakable vent covers / grates out with a flat hand or knock them out with the gun (vr_valves.cpp,
-            // vents only, never NPCs). Player row, beta, default on (2026-12-21); speed / damage developer rows.
+            // vents only, never NPCs). Player row, default on (2026-12-21); speed / damage developer rows.
             { "Smash vents by hand", RowKind::Toggle, "PhysicalVents", &bmvr::g_PhysicalVents, nullptr, 0, 0, 0, nullptr },
             { "Vent smash: speed", RowKind::Number, "VentSmashSpeed", nullptr, &bmvr::g_VentSmashSpeedCmS, 10.f, 0.f, 600.f, "%.0f cm/s" },
             { "Vent smash: damage", RowKind::Number, "VentSmashDamage", nullptr, &bmvr::g_VentSmashDamage, 1.f, 1.f, 100.f, "%.0f" },
-            // Pointing finger pose (developer rows, user 2026-12-11: tune it in the headset).
-            { "Button finger: straighten", RowKind::Number, "ButtonFingerStraight", nullptr, &bmvr::g_ButtonFingerStraight, 0.05f, 0.f, 1.5f, "%.2f" },
-            { "Button finger base: bend", RowKind::Number, "ButtonFingerBaseBend", nullptr, &bmvr::g_ButtonFingerRot[0][0], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger base: side", RowKind::Number, "ButtonFingerBaseSide", nullptr, &bmvr::g_ButtonFingerRot[0][1], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger base: twist", RowKind::Number, "ButtonFingerBaseTwist", nullptr, &bmvr::g_ButtonFingerRot[0][2], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger middle: bend", RowKind::Number, "ButtonFingerMidBend", nullptr, &bmvr::g_ButtonFingerRot[1][0], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger middle: side", RowKind::Number, "ButtonFingerMidSide", nullptr, &bmvr::g_ButtonFingerRot[1][1], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger middle: twist", RowKind::Number, "ButtonFingerMidTwist", nullptr, &bmvr::g_ButtonFingerRot[1][2], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger tip: bend", RowKind::Number, "ButtonFingerTipBend", nullptr, &bmvr::g_ButtonFingerRot[2][0], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger tip: side", RowKind::Number, "ButtonFingerTipSide", nullptr, &bmvr::g_ButtonFingerRot[2][1], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger tip: twist", RowKind::Number, "ButtonFingerTipTwist", nullptr, &bmvr::g_ButtonFingerRot[2][2], 2.f, -90.f, 90.f, "%.0f\xB0" },
-            { "Button finger: thumb curl", RowKind::Number, "ButtonThumbCurl", nullptr, &bmvr::g_ButtonThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
-            // How far the fingertip goes into a small button's (invisible) Use box before it presses; -3 = just
-            // before it, as before the hands passed those boxes (2026-12-18).
-            { "Button finger: press depth", RowKind::Number, "ButtonPressDepth", nullptr, &bmvr::g_ButtonPressDepthCm, 0.5f, -3.f, 20.f, "%.1f cm" },
-            // Flat hand on chargers and big buttons (developer rows, 2026-12-13). Big buttons: a flat-hand slam on the
-            // drawn button only (big red console buttons, fire boxes after the glass; 2026-12-21), at this hand speed.
-            { "Charger hand: straighten", RowKind::Number, "ButtonFlatStraight", nullptr, &bmvr::g_ButtonFlatStraight, 0.05f, 0.f, 1.5f, "%.2f" },
-            { "Charger hand: finger bend", RowKind::Number, "ButtonFlatBend", nullptr, &bmvr::g_ButtonFlatBendDeg, 2.f, -45.f, 90.f, "%.0f\xB0" },
-            { "Charger hand: finger spread", RowKind::Number, "ButtonFlatSpread", nullptr, &bmvr::g_ButtonFlatSpreadDeg, 1.f, -20.f, 20.f, "%.0f\xB0" },
-            { "Charger hand: thumb curl", RowKind::Number, "ButtonFlatThumbCurl", nullptr, &bmvr::g_ButtonFlatThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
-            { "Charger hand: thumb in", RowKind::Number, "ButtonFlatThumbSwing", nullptr, &bmvr::g_ButtonFlatThumbSwingDeg, 2.f, -60.f, 60.f, "%.0f\xB0" },
-            { "Charger palm: forward", RowKind::Number, "ButtonPalmFwd", nullptr, &bmvr::g_ButtonPalmFwdCm, 0.5f, -15.f, 15.f, "%.1f cm" },
-            { "Charger palm: right", RowKind::Number, "ButtonPalmSide", nullptr, &bmvr::g_ButtonPalmSideCm, 0.5f, -15.f, 15.f, "%.1f cm" },
-            { "Charger palm: up", RowKind::Number, "ButtonPalmUp", nullptr, &bmvr::g_ButtonPalmUpCm, 0.5f, -15.f, 15.f, "%.1f cm" },
-            { "Charger palm: size", RowKind::Number, "ButtonPalmRadius", nullptr, &bmvr::g_ButtonPalmRadiusCm, 0.5f, 0.5f, 15.f, "%.1f cm" },
+            // What is carried has a weight; barrels and crates want both hands (vr_heavy_props.cpp). Player rows (user 2026-12-25).
+            { "Prop weight", RowKind::Number, "PropWeight", nullptr, &bmvr::g_PropWeight, 0.1f, 0.f, 2.f, "%.1f" },
+            { "Heavy props need both hands", RowKind::Toggle, "HeavyPropsTwoHands", &bmvr::g_HeavyPropsTwoHands, nullptr, 0, 0, 0, nullptr },
+            { "Second hand holds props too", RowKind::Toggle, "PropSecondHand", &bmvr::g_PropSecondHand, nullptr, 0, 0, 0, nullptr },
+            { "Held props are solid", RowKind::Toggle, "HeldPropSolid", &bmvr::g_HeldPropSolid, nullptr, 0, 0, 0, nullptr },
+            { "A prop in each hand", RowKind::Toggle, "PropEachHand", &bmvr::g_PropEachHand, nullptr, 0, 0, 0, nullptr },
+            // A prop swung in the hand or thrown breaks windows, vents and fire-box glass (vr_prop_smash.h). Player row, on.
+            { "Smash glass with props", RowKind::Toggle, "PropSmash", &bmvr::g_PropSmash, nullptr, 0, 0, 0, nullptr },
+            { "Prop smash: swing speed", RowKind::Number, "PropSmashSpeed", nullptr, &bmvr::g_PropSmashCmS, 25.f, 50.f, 1500.f, "%.0f cm/s" },
+            { "Prop smash: throw speed", RowKind::Number, "PropSmashThrowSpeed", nullptr, &bmvr::g_PropSmashThrowCmS, 25.f, 50.f, 1500.f, "%.0f cm/s" },
+            { "Prop smash: light throw", RowKind::Number, "PropSmashLightSpeed", nullptr, &bmvr::g_PropSmashLightCmS, 25.f, 50.f, 1500.f, "%.0f cm/s" },
             { "Big button: slam speed", RowKind::Number, "ButtonSlamSpeed", nullptr, &bmvr::g_ButtonSlamSpeedCmS, 10.f, 0.f, 400.f, "%.0f cm/s" },
-            { "Use button turns valves too", RowKind::Toggle, "ValveUseButton", &bmvr::g_ValveUseButton, nullptr, 0, 0, 0, nullptr },
             // One grip turns a wheel at most this far, then hand over hand (user 2026-12-14). Developer row, 0 = no limit.
             { "Valve: turn per grip", RowKind::Number, "ValveHandTurnDeg", nullptr, &bmvr::g_ValveHandTurnDeg, 15.f, 0.f, 720.f, "%.0f deg" },
-            // Xen jump-platform levers by hand, handles drawn longer (and as much thicker). Developer rows.
-            // The orange rail trams' speed lever (vr_tram.cpp). Developer row.
-            { "Trams hold you on slopes", RowKind::Toggle, "TramHoldRider", &bmvr::g_TramHoldRider, nullptr, 0, 0, 0, nullptr },
-            { "Tram lever by hand", RowKind::Toggle, "PhysicalTramLever", &bmvr::g_PhysicalTramLever, nullptr, 0, 0, 0, nullptr },
-            { "Xen levers by hand", RowKind::Toggle, "PhysicalXenLevers", &bmvr::g_PhysicalXenLevers, nullptr, 0, 0, 0, nullptr },
-            { "Xen lever: length", RowKind::Number, "XenLeverLength", nullptr, &bmvr::g_XenLeverLength, 0.05f, 1.00f, 1.80f, "%.2fx" },
-            { "Xen lever: pull gain", RowKind::Number, "XenLeverGain", nullptr, &bmvr::g_XenLeverGain, 0.10f, 1.00f, 3.00f, "%.1fx" },
-            // Carried prop throws (developer A/B rows, user 2026-12-15).
-            { "Throw speed by prop weight", RowKind::Toggle, "ThrowByWeight", &bmvr::g_ThrowByWeight, nullptr, 0, 0, 0, nullptr },
-            { "Thrown supply crates break", RowKind::Toggle, "ThrowBreaksCrates", &bmvr::g_ThrowBreaksCrates, nullptr, 0, 0, 0, nullptr },
-            { "Thrown crate damage scale", RowKind::Number, "ThrowCrateEnergyScale", nullptr, &bmvr::g_ThrowCrateEnergyScale, 0.25f, 0.f, 5.f, "%.2f" },
-            { "Held crate damage scale", RowKind::Number, "CarryCrateEnergyScale", nullptr, &bmvr::g_CarryCrateEnergyScale, 0.25f, 0.f, 5.f, "%.2f" },
-            { "Crate throw: skip instant contact", RowKind::Toggle, "CrateRearmFirstImpact", &bmvr::g_CrateRearmFirstImpact, nullptr, 0, 0, 0, nullptr },
-            // A let-go prop falls out of the hand (user 2026-12-20: a dropped flare floated in it).
-            { "Let-go prop passes the hands", RowKind::Toggle, "LetGoPassesHands", &bmvr::g_LetGoPassesHands, nullptr, 0, 0, 0, nullptr },
-            // Physical doors tuning (developer rows, user 2026-12-18: the gun pushed weaker than hands / body).
-            { "DOORS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Door push: hand strength", RowKind::Number, "DoorPushHand", nullptr, &bmvr::g_DoorPushHand, 0.1f, 0.f, 3.f, "%.1fx" },
-            { "Door push: hand bump strength", RowKind::Number, "DoorHandSmash", nullptr, &bmvr::g_DoorHandSmash, 0.25f, 0.f, 4.f, "%.2fx" },
-            { "Door push: gun strength", RowKind::Number, "DoorPushGun", nullptr, &bmvr::g_DoorPushGun, 0.1f, 0.f, 3.f, "%.1fx" },
-            { "Door push: body strength", RowKind::Number, "DoorPushBody", nullptr, &bmvr::g_DoorPushBody, 0.1f, 1.f, 3.f, "%.1fx" },
-            { "Door push: gun gap", RowKind::Number, "DoorPushGapHu", nullptr, &bmvr::g_DoorPushGapHu, 0.5f, 0.f, 8.f, "%.1f u" },
-            { "Door push: body distance", RowKind::Number, "DoorBodyGapHu", nullptr, &bmvr::g_DoorBodyGapHu, 1.f, 16.f, 40.f, "%.0f u" },
-            { "Door handle: let-go speed", RowKind::Number, "DoorThrow", nullptr, &bmvr::g_DoorThrow, 0.25f, 0.f, 4.f, "%.2fx" },
-            { "Push bar: smash strength", RowKind::Number, "DoorBarKick", nullptr, &bmvr::g_DoorBarKick, 0.25f, 0.f, 4.f, "%.2fx" },
-            { "Door swing: slowdown", RowKind::Number, "DoorFriction", nullptr, &bmvr::g_DoorFriction, 0.2f, 0.f, 8.f, "%.1f /s" },
-            { "Door swing: drag", RowKind::Number, "DoorDrag", nullptr, &bmvr::g_DoorDrag, 5.f, 0.f, 120.f, "%.0f deg/s²" },
-            { "Door swing: top speed", RowKind::Number, "DoorMaxSpeed", nullptr, &bmvr::g_DoorMaxSpeed, 30.f, 30.f, 720.f, "%.0f deg/s" },
-            // Flare in the fist while carried (vr_carry.cpp; size, axis tilt, grip point, offsets in units).
-            { "FLARE IN HAND", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Flare in hand: size", RowKind::Number, "CarryFlareScale", nullptr, &bmvr::g_CarryFlareScale, 0.05f, 0.30f, 1.50f, "%.2fx" },
-            { "Flare in hand: tilt", RowKind::Number, "CarryFlareTilt", nullptr, &bmvr::g_CarryFlareTilt, 5.00f, -30.00f, 90.00f, "%.0f\xB0" },
-            { "Flare in hand: tilt sideways", RowKind::Number, "CarryFlareSideTilt", nullptr, &bmvr::g_CarryFlareSideTilt, 5.00f, -90.00f, 90.00f, "%.0f\xB0" },
-            { "Flare in hand: grip point", RowKind::Number, "CarryFlareGrip", nullptr, &bmvr::g_CarryFlareGrip, 0.50f, -6.00f, 6.00f, "%.1f" },
-            { "Flare in hand: forward", RowKind::Number, "CarryFlareForward", nullptr, &bmvr::g_CarryFlareForward, 0.50f, -6.00f, 6.00f, "%.1f" },
-            { "Flare in hand: up", RowKind::Number, "CarryFlareUp", nullptr, &bmvr::g_CarryFlareUp, 0.50f, -6.00f, 6.00f, "%.1f" },
-            { "Flare in hand: left (mirrored in right)", RowKind::Number, "CarryFlareLeft", nullptr, &bmvr::g_CarryFlareLeft, 0.50f, -6.00f, 6.00f, "%.1f" },
-            { "Flare in hand: fingers curl", RowKind::Number, "CarryFlareFingerCurl", nullptr, &bmvr::g_CarryFlareFingerCurl, 0.05f, -0.5f, 1.f, "%.2f" },
-            { "Flare in hand: index finger curl", RowKind::Number, "CarryFlareIndexCurl", nullptr, &bmvr::g_CarryFlareIndexCurl, 0.05f, -0.5f, 1.f, "%.2f" },
-            { "Flare in hand: thumb curl", RowKind::Number, "CarryFlareThumbCurl", nullptr, &bmvr::g_CarryFlareThumbCurl, 0.05f, -0.5f, 1.f, "%.2f" },
-            { "Flare in hand: thumb in/out", RowKind::Number, "CarryFlareThumbSwing", nullptr, &bmvr::g_CarryFlareThumbSwing, 5.f, -60.f, 60.f, "%+.0f\xB0" },
+            // Betas under one heading instead of "(beta)" on every row (user 2026-12-18).
+            { "BETAS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Grip a door handle, push it down, swing the door (vr_valves.cpp kDoorModels: lever-handle
+            // doors, single or double, locked ones rattle). Player row, default on (user 2026-12-23).
+            { "Doors", RowKind::Choice, "DoorsBy", nullptr, &bmvr::g_DoorsBy, 1.f, 0.f, 2.f, "By hand|Both|Use button" },
             // Crouch in real life below the recenter height minus this; the view stays at the real head.
             { "PHYSICAL CROUCHING", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Physical crouching", RowKind::Toggle, "PhysicalCrouch", &bmvr::g_PhysicalCrouch, nullptr, 0, 0, 0, nullptr },
@@ -512,23 +491,12 @@ namespace
             { "Recenter", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // The first-start wizard again (VR::OpenSetupWizard).
             { "Run setup again", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "setup_wizard" },
-            // Main + pause menu panel tuning (user 2026-11-24: whole section dev-only).
-            { "GAME MENUS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Distance", RowKind::Number, "MenuForwardMeters", nullptr, &bmvr::g_MenuForwardMeters, 0.1f, 0.5f, 3.f, "%.1f m" },
-            { "Size", RowKind::Number, "MenuWidthMeters", nullptr, &bmvr::g_MenuWidthMeters, 0.1f, 0.6f, 3.f, "%.1f m" },
-            { "Height", RowKind::Number, "MenuHeightOffsetMeters", nullptr, &bmvr::g_MenuHeightOffsetMeters, 0.05f, -0.4f, 0.4f, "%+.2f m" },
-            { "Pointer smoothing", RowKind::Number, "MenuCursorSmoothSec", nullptr, &bmvr::g_MenuCursorSmoothSec, 0.01f, 0.02f, 0.3f, "%.2f s" },
-            // User 2026-12-08: main menu background map on its own bigger quad behind the
-            // menu (new game UI). Saved: the panel is not up in the main menu.
-            { "Main menu: background map size", RowKind::Choice, "MenuBackgroundSize", nullptr, &bmvr::g_MenuBackgroundSize, 1.f, 0.f, 3.f, "Off|1.5x|2x|3x" },
-            // User 2026-12-08: the game's ~0.74 menu backdrop hid too much of the map.
-            { "Main menu: backdrop opacity", RowKind::Number, "MenuBackdropOpacity", nullptr, &bmvr::g_MenuBackdropOpacity, 0.05f, 0.f, 1.f, "%.2f" },
             // Weapon menu look and feel in one place (user 2026-12-15: its retro look is not part of a HUD
             // placement preset). Tilt moved here from HANDS.
             { "WEAPON MENU", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Weapon menu tilt", RowKind::Toggle, "WeaponMenuTilt", &bmvr::g_WeaponMenuTilt, nullptr, 0, 0, 0, nullptr },
             // The weapon menu's opening animation and tape look (flicker, wobble, sweeping band, glitches); off =
-            // a still menu. Renamed from "Weapon menu tape effects" (user 2026-12-15), config key kept.
+            // a still menu. The usage hints follow it (holo::Tape). Renamed from "Weapon menu tape effects" (user 2026-12-15), config key kept.
             { "Weapon menu animations", RowKind::Toggle, "WeaponMenuTapeFx", &bmvr::g_WeaponMenuTapeFx, nullptr, 0, 0, 0, nullptr },
             // The gear only hides while some button opens this panel (VR settings mapped).
             { "VR gear in weapon menu", RowKind::Toggle, "WeaponMenuSettingsGear", &bmvr::g_WeaponMenuSettingsGear, nullptr, 0, 0, 0, nullptr },
@@ -548,7 +516,7 @@ namespace
             // Arcade / Casual / Simulation (StyleSets "gunplay"): sets the weapon rows it covers.
             { "Gun interaction", RowKind::Preset, nullptr, nullptr, nullptr, 0, 0, 0, "gunplay" },
             // Rows in preset order (user 2026-12-08: options stack): Arcade = all off, Casual = up to
-            // Reload guides, Simulation = all on but "Ejected rounds are lost" (opt-in in every preset,
+            // Reload guides, Simulation = all on but "Ejected magazines are lost" (opt-in in every preset,
             // user 2026-12-15) and two shells at once. "Magazines need a precise fit" shows
             // MagCaptureEasy inverted (fmt "!").
             { "Physical weapons", RowKind::Toggle, "PhysicalWeapons", &bmvr::g_PhysicalWeapons, nullptr, 0, 0, 0, nullptr },
@@ -557,7 +525,7 @@ namespace
             // Orange hologram on the gun of the next reload step (vr_reload_ghost.h).
             { "Reload guides", RowKind::Toggle, "VrReloadGuides", &bmvr::g_VrReloadGuides, nullptr, 0, 0, 0, nullptr },
             { "Magazines need a precise fit", RowKind::Toggle, "MagCaptureEasy", &bmvr::g_MagCaptureEasy, nullptr, 0, 0, 0, "!" },
-            { "Ejected rounds are lost", RowKind::Toggle, "VrMagDiscard", &bmvr::g_VrMagDiscard, nullptr, 0, 0, 0, nullptr },
+            { "Ejected magazines are lost", RowKind::Toggle, "VrMagDiscard", &bmvr::g_VrMagDiscard, nullptr, 0, 0, 0, nullptr },
             // Off = bolt / slide / magazine only when the reload needs them (A/B user 2026-12-04;
             // player row since 2026-12-08).
             { "Grab bolt/magazine any time", RowKind::Toggle, "ActionGrabAnyTime", &bmvr::g_ActionGrabAnyTime, nullptr, 0, 0, 0, nullptr },
@@ -576,54 +544,16 @@ namespace
             { "GUN FEEL", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Gun feel", RowKind::Preset, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel" },
             { "Recoil", RowKind::Toggle, "VrRecoil", &bmvr::g_VrRecoil, nullptr, 0, 0, 0, nullptr },
-            { "Recoil strength", RowKind::Number, "VrRecoilScale", nullptr, &bmvr::g_VrRecoilScale, 0.05f, 0.25f, 3.f, "%.2f" },
-            // Kick with the second hand on the gun, as a share of one-handed (pistols x5/3, capped at 1).
-            { "Recoil with two hands", RowKind::Number, "VrRecoilTwoHand", nullptr, &bmvr::g_VrRecoilTwoHand, 0.05f, 0.f, 1.f, "%.2f" },
-            // Rapid-fire climb (VR::UpdateVrRecoil): grows with heat (shots, cooling ~4/s).
-            { "Rapid-fire climb, one hand", RowKind::Number, "RecoilClimb", nullptr, &bmvr::g_RecoilClimb, 0.05f, 0.f, 3.f, "%.2f\xB0" },
-            { "Rapid-fire climb, two hands", RowKind::Number, "RecoilClimbTwoHand", nullptr, &bmvr::g_RecoilClimbTwoHand, 0.05f, 0.f, 3.f, "%.2f\xB0" },
-            { "Rapid-fire climb: shots to full", RowKind::Number, "RecoilClimbShots", nullptr, &bmvr::g_RecoilClimbShots, 1.f, 2.f, 20.f, "%.0f" },
-            { "Rapid-fire sideways wander", RowKind::Number, "RecoilClimbWander", nullptr, &bmvr::g_RecoilClimbWander, 0.05f, 0.f, 3.f, "%.2f\xB0" },
-            // Bullet spread (issue #31): the player's primary fire (not the shotgun, not the glock
-            // alt-fire) as a share of the game's cone, by gun class and hands on the gun. 1 = game.
-            { "Spread: long gun, one hand", RowKind::Number, "VrSpreadOneHand", nullptr, &bmvr::g_VrSpreadOneHand, 0.1f, 0.f, 2.f, "%.1fx" },
-            { "Spread: long gun, two hands", RowKind::Number, "VrSpreadTwoHand", nullptr, &bmvr::g_VrSpreadTwoHand, 0.1f, 0.f, 2.f, "%.1fx" },
-            { "Spread: pistol, one hand", RowKind::Number, "VrSpreadPistolOneHand", nullptr, &bmvr::g_VrSpreadPistolOneHand, 0.1f, 0.f, 2.f, "%.1fx" },
-            { "Spread: pistol, two hands", RowKind::Number, "VrSpreadPistolTwoHand", nullptr, &bmvr::g_VrSpreadPistolTwoHand, 0.1f, 0.f, 2.f, "%.1fx" },
-            // Gun weight (user 2026-12-11, "loose" guns): the gun's turn follows the hands through
-            // a spring (VR::ApplyGunWeight). 0 = off; the rows under it need it on. Recoil goes
-            // through the spring while it is on (fixed kick only with weight off).
-            { "Gun weight", RowKind::Number, "GunWeight", nullptr, &bmvr::g_GunWeight, 0.1f, 0.f, 2.f, "%.1f" },
-            { "Gun weight: two hands steadier", RowKind::Number, "GunWeightTwoHand", nullptr, &bmvr::g_GunWeightTwoHand, 0.25f, 1.f, 4.f, "%.2fx" },
-            { "Gun weight: fine aim stays crisp", RowKind::Toggle, "GunWeightCrisp", &bmvr::g_GunWeightCrisp, nullptr, 0, 0, 0, nullptr },
-            { "Gun weight: one-hand droop", RowKind::Number, "GunWeightDroop", nullptr, &bmvr::g_GunWeightDroop, 0.5f, 0.f, 12.f, "%.1f\xB0" },
-            { "Gun weight: heavy lift, dip on letting go", RowKind::Toggle, "GunWeightLift", &bmvr::g_GunWeightLift, nullptr, 0, 0, 0, nullptr },
-            // Letting go of the support hand: the gun stays where two hands held it and
-            // eases onto the gun hand's aim over the seconds below (user 2026-12-17).
-            { "Gun weight: hold aim on letting go", RowKind::Toggle, "GunWeightReleaseHold", &bmvr::g_GunWeightReleaseHold, nullptr, 0, 0, 0, nullptr },
-            { "Gun weight: ease onto gun hand", RowKind::Number, "GunWeightReleaseSec", nullptr, &bmvr::g_GunWeightReleaseSec, 0.25f, 0.25f, 8.f, "%.2f s" },
-            // Slower way back down during a burst (user 2026-12-15), 1.00 = old.
-            { "Recoil return speed in a burst", RowKind::Number, "RecoilReturn", nullptr, &bmvr::g_RecoilReturn, 0.05f, 0.1f, 1.f, "%.2fx" },
-            // Developer: the rows above become that preset (config GunFeelLight/Standard/Heavy,
-            // replaces the built-in values until removed; baked into code after tuning).
-            { "Save values as Light", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save0" },
-            { "Save values as Standard", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save1" },
-            { "Save values as Heavy", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save2" },
-            { "GUN TWEAKS (TESTING)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            // Share of the walking speed a dropped / ejected magazine keeps (user 2026-12-20: it fell beside you while walking).
-            { "Dropped magazine keeps walking speed", RowKind::Number, "DroppedMagWalkCarry", nullptr, &bmvr::g_DroppedMagWalkCarry, 0.25f, 0.f, 1.f, "%.2f" },
-            // No game wait once the hands finished a reload (until the first shot; Physical weapons only).
-            { "Fire right after a manual reload", RowKind::Toggle, "FastFireAfterReload", &bmvr::g_FastFireAfterReload, nullptr, 0, 0, 0, nullptr },
-            // Off (default) = new pull after the pump (disconnector); on = held trigger fires as it closes.
-            { "Shotgun: slam fire", RowKind::Toggle, "ShotgunSlamFire", &bmvr::g_ShotgunSlamFire, nullptr, 0, 0, 0, nullptr },
-            // 0.25 s refire, one hit per swing, the game's crowbar wait cut.
-            { "Crowbar: quicker second hit", RowKind::Toggle, "CrowbarFastRefire", &bmvr::g_CrowbarFastRefire, nullptr, 0, 0, 0, nullptr },
             // Wrist HUD (user 2026-12-11: own section, one style on top like Gunplay style).
             // HUD style (StyleSets "hudstyle"): Standard / Compact set health size, ammo
             // layout + size and leading zeros; a change shows Custom. Config keys kept
             // (HandHudSize = Health HUD size). Placement rows Up..Roll are developer rows.
             { "HUD", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Health/ammo on the hands", RowKind::Toggle, "VrHandHud", &bmvr::g_HandHud, nullptr, 0, 0, 0, nullptr },
+            // Health, armor, air and hazards at the end of the off hand's wrist; the ammo at the gun hand's,
+            // not beside the gun (user 2026-12-25).
+            { "HUD inside the wrists", RowKind::Toggle, "VrWristHud", &bmvr::g_VrWristHud, nullptr, 0, 0, 0, nullptr },
+            { "Wrist HUD look", RowKind::Choice, "VrWristHudLook", nullptr, &bmvr::g_VrWristHudLook, 1.f, 0.f, 4.f, "Oval|Cuff|Arcs|Cells|Numbers only" },
             { "HUD style", RowKind::Preset, nullptr, nullptr, nullptr, 0, 0, 0, "hudstyle" },
             // Health HUD placement presets (rows Up..Roll below): On top / Back of hand / Palm.
             { "Health HUD placement", RowKind::Preset, nullptr, nullptr, nullptr, 0, 0, 0, "hudspot" },
@@ -633,37 +563,23 @@ namespace
             { "Ammo HUD size", RowKind::Number, "AmmoHudScale", nullptr, &bmvr::g_AmmoHudScale, 0.05f, 0.5f, 2.f, "%.2fx" },
             // Dim "0" digits in front of the numbers (user 2026-11-27: "006" rockets).
             { "Leading zeros", RowKind::Choice, "HudLeadingZeros", nullptr, &bmvr::g_HudLeadingZeros, 1.f, 0.f, 2.f, "Shown|Off on ammo|Off on ammo + health" },
-            { "Up from the hand", RowKind::Number, "HandHudUp", nullptr, &bmvr::g_HandHudUp, 0.25f, -4.f, 8.f, "%+.2f" },
-            { "Forward (- = to the wrist)", RowKind::Number, "HandHudForward", nullptr, &bmvr::g_HandHudForward, 0.25f, -8.f, 8.f, "%+.2f" },
-            { "Sideways (+ = left)", RowKind::Number, "HandHudSide", nullptr, &bmvr::g_HandHudSide, 0.25f, -6.f, 6.f, "%+.2f" },
-            { "Tilt", RowKind::Number, "HandHudTilt", nullptr, &bmvr::g_HandHudTilt, 2.f, -90.f, 90.f, "%+.0f\xB0" },
-            { "Roll toward you", RowKind::Number, "HandHudRoll", nullptr, &bmvr::g_HandHudRoll, 2.f, -180.f, 180.f, "%+.0f\xB0" },
             { "Red edges when hit", RowKind::Toggle, "DamageFlash", &bmvr::g_DamageFlash, nullptr, 0, 0, 0, nullptr },
             { "Hit flash strength", RowKind::Number, "DamageFlashStrength", nullptr, &bmvr::g_DamageFlashStrength, 0.1f, 0.1f, 1.f, "%.1f" },
             // Hands and the weapon menu (user 2026-11-19 one group with the HUD; split 2026-12-11).
             // The developer rows (size, gun hand, roll) only show with "Show developer rows";
             // the tab reset covers them.
             { "HANDS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            // Point at an item in reach: it glows, Use takes it (vr_pickup.cpp, user 2026-12-13).
-            { "Point to pick up items", RowKind::Toggle, "PickupPointing", &bmvr::g_PickupPointing, nullptr, 0, 0, 0, nullptr },
+            // Grab: point at an item in reach, it glows, Use makes it fly to the hand (vr_pickup.cpp, user 2026-12-23).
+            { "Pick up items by", RowKind::Choice, "PickupMode", nullptr, &bmvr::g_PickupMode, 1.f, 0.f, 2.f, "Grabbing|Walking over|Both" },
+            // Off: pointing + Use takes an item just the same, it only does not light up (user 2026-12-24).
+            { "Items glow when pointed at", RowKind::Toggle, "PickupGlow", &bmvr::g_PickupGlow, nullptr, 0, 0, 0, nullptr },
             // Props you can carry glow too when pointed at (off; user 2026-12-13).
             { "Highlight props you can carry", RowKind::Toggle, "PickupCarryGlow", &bmvr::g_PickupCarryGlow, nullptr, 0, 0, 0, nullptr },
-            // Gloves are always built from the installed game's own first-person arms.
-            { "Hand size", RowKind::Number, "VrHandsBlackMesaScale", nullptr, &bmvr::g_VrHandsBlackMesaScale, 0.05f, 0.4f, 1.5f, "%.2f" },
-            { "Gun's own right hand", RowKind::Toggle, "VrGunRightHand", &bmvr::g_VrGunRightHand, nullptr, 0, 0, 0, nullptr },
-            // User 2026-12-02: the glove overlay is shaded unlike the gun's own hands.
-            { "Off hand drawn by the game", RowKind::Toggle, "VrEngineOffHand", &bmvr::g_EngineOffHand, nullptr, 0, 0, 0, nullptr },
-            { "Hand roll (thumb up)", RowKind::Number, "VrHandsRollDeg", nullptr, &bmvr::g_VrHandsRollDeg, 5.f, -135.f, 135.f, "%+.0f\xB0" },
             // Left column: gunplay + HUD + hands; right: flashlight, grip, aiming, grenades, ammo feedback ...
             // (user 2026-11-23/24 order; 2026-12-05: gunplay on top of the tab, break moved for balance).
             { "", RowKind::ColumnBreak, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "FLASHLIGHT", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Flashlight from", RowKind::Choice, "FlashlightFrom", nullptr, &bmvr::g_FlashlightFrom, 1.f, 0.f, 2.f, "Right hand|Left hand|Head" },
-            // Developer rows (0): hand light aim trim, + = up / right (hooks.cpp BM flashlight).
-            { "Light pitch", RowKind::Number, "FlashlightPitchOffset", nullptr, &bmvr::g_FlashlightPitchOffset, 1.f, -30.f, 30.f, "%+.0f\xB0" },
-            { "Light yaw", RowKind::Number, "FlashlightYawOffset", nullptr, &bmvr::g_FlashlightYawOffset, 1.f, -30.f, 30.f, "%+.0f\xB0" },
-            // Developer row: hand light starts ahead of the fingers (hooks.cpp BM flashlight).
-            { "Hand light ahead", RowKind::Number, "FlashlightHandAheadCm", nullptr, &bmvr::g_FlashlightHandAheadCm, 1.f, 0.f, 40.f, "%.0f cm" },
             // Support hand on the gun. Grip area scale sizes the zone where a squeeze takes the gun
             // (long guns: wider, lower and further forward, rear end and top fixed; pistols max 2x).
             { "WEAPON GRIP", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
@@ -676,15 +592,6 @@ namespace
             // One preset for dot + beam (user 2026-11-27); "without sights" = tau, gluon,
             // crossbow unscoped. Dot size and beam width are developer rows.
             { "Aim marker", RowKind::Choice, "AimMarker", nullptr, &bmvr::g_AimMarker, 1.f, 0.f, 3.f, "Off|Guns without sights|Red dot|Dot + laser beam" },
-            { "Red dot size", RowKind::Number, "VrCrosshairScale", nullptr, &bmvr::g_VrCrosshairScale, 0.1f, 0.2f, 3.f, "%.1f" },
-            // Developer rows (2026-12-21, A/B): the red dot as the RPG dot's glow sprite in the world
-            // (water reflections, bloom) vs the flat disc over the eye image; glow size = share of the RPG dot's.
-            { "Red dot as world glow", RowKind::Toggle, "VrAimDotWorld", &bmvr::g_VrAimDotWorld, nullptr, 0, 0, 0, nullptr },
-            { "Red dot glow strength", RowKind::Number, "VrAimDotWorldGlow", nullptr, &bmvr::g_VrAimDotWorldGlow, 0.1f, 0.f, 2.f, "%.1f" },
-            { "Red dot solid centre", RowKind::Toggle, "VrAimDotWorldSolid", &bmvr::g_VrAimDotWorldSolid, nullptr, 0, 0, 0, nullptr },
-            { "Red dot daylight contrast", RowKind::Number, "VrAimDotWorldContrast", nullptr, &bmvr::g_VrAimDotWorldContrast, 0.25f, 0.f, 1.f, "%.2f" },
-            { "Red dot glow size", RowKind::Number, "VrAimDotWorldGlowSize", nullptr, &bmvr::g_VrAimDotWorldGlowSize, 0.05f, 0.05f, 1.f, "%.2f" },
-            { "Laser width", RowKind::Number, "VrLaserWidth", nullptr, &bmvr::g_VrLaserWidth, 0.01f, 0.01f, 0.3f, "%.2f" },
             // One Euro filter on both controllers (VR::ConsumeOpenXrTracking), e.g. for hand tremor.
             { "Motion smoothing", RowKind::Toggle, "MotionSmoothing", &bmvr::g_MotionSmoothing, nullptr, 0, 0, 0, nullptr },
             { "Smoothing strength", RowKind::Number, "MotionSmoothingStrength", nullptr, &bmvr::g_MotionSmoothingStrength, 0.1f, 0.f, 1.f, "%.1f" },
@@ -698,10 +605,6 @@ namespace
             // Developer row (off): the off hand / ammo in it stops at the gun and the gun hand
             // (VR::StepOffhandAgainstGun; needs "Weapons collide with world").
             { "Off hand stops at gun", RowKind::Toggle, "OffhandGunCollision", &bmvr::g_OffhandGunCollision, nullptr, 0, 0, 0, nullptr },
-            { "GRENADES", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Throw at hand speed", RowKind::Toggle, "VrHandThrow", &bmvr::g_VrHandThrow, nullptr, 0, 0, 0, nullptr },
-            { "Throw strength", RowKind::Number, "ThrowScale", nullptr, &bmvr::g_ThrowScale, 0.25f, 1.f, 8.f, "%.2f" },
-            { "Throw from whole stroke (test)", RowKind::Toggle, "ThrowStroke", &bmvr::g_ThrowStroke, nullptr, 0, 0, 0, nullptr },
             { "AMMO FEEDBACK", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Last shot buzz", RowKind::Choice, "LastShotHaptic", nullptr, &bmvr::g_LastShotHaptic, 1.f, 0.f, 2.f, "Off|Double|Long" },
             { "Last shot strength", RowKind::Number, "LastShotHapticStrength", nullptr, &bmvr::g_LastShotHapticStrength, 0.05f, 0.05f, 1.f, "%.2f" },
@@ -716,55 +619,6 @@ namespace
             // Quick shot (default, plan bmvr-gun-feel): a fresh pull skips the glock's wait down to
             // 0.18 s, primary fire; Alt-fire: fast pulls fire the wide alt-fire (old behaviour).
             { "Glock: fast pulls", RowKind::Choice, "VrGlockFastPulls", nullptr, &bmvr::g_VrGlockFastPulls, 1.f, 0.f, 1.f, "Quick shot|Alt-fire (wide)" },
-            // Satchel hands (user 2026-12-14: tune the bag hold and the detonator hand in the headset).
-            // Bag: fist curl, top depth in the fist, then turn/roll/spin about the left controller and
-            // in/up/side (hooks.cpp SatchelBagToLeftHand). Detonator: trim on top of the palm match.
-            { "SATCHEL HANDS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Bag hand: finger curl", RowKind::Number, "SatchelGripCurl", nullptr, &bmvr::g_SatchelGripCurl, 0.05f, 0.f, 1.f, "%.2f" },
-            { "Bag: top into the fist", RowKind::Number, "SatchelBagDepth", nullptr, &bmvr::g_SatchelBagDepth, 0.5f, -5.f, 8.f, "%+.1f" },
-            { "Bag: tip toward / away", RowKind::Number, "SatchelBagTurn", nullptr, &bmvr::g_SatchelBagTurn, 5.f, -180.f, 180.f, "%+.0f\xB0" },
-            { "Bag: roll", RowKind::Number, "SatchelBagRoll", nullptr, &bmvr::g_SatchelBagRoll, 5.f, -180.f, 180.f, "%+.0f\xB0" },
-            { "Bag: spin", RowKind::Number, "SatchelBagSpin", nullptr, &bmvr::g_SatchelBagSpin, 5.f, -180.f, 180.f, "%+.0f\xB0" },
-            { "Bag: in (toward the fist)", RowKind::Number, "SatchelBagIn", nullptr, &bmvr::g_SatchelBagInCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
-            { "Bag: up", RowKind::Number, "SatchelBagUp", nullptr, &bmvr::g_SatchelBagUpCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
-            { "Bag: right", RowKind::Number, "SatchelBagSide", nullptr, &bmvr::g_SatchelBagSideCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
-            { "Bag hand: thumb curl (vs fingers)", RowKind::Number, "SatchelThumbCurl", nullptr, &bmvr::g_SatchelThumbCurl, 0.05f, -1.f, 1.f, "%+.2f" },
-            { "Bag hand: thumb in/out", RowKind::Number, "SatchelThumbSwing", nullptr, &bmvr::g_SatchelThumbSwing, 5.f, -60.f, 60.f, "%+.0f\xB0" },
-            { "Detonator hand: forward", RowKind::Number, "SatchelRadioFwd", nullptr, &bmvr::g_SatchelRadioFwdCm, 0.5f, -15.f, 15.f, "%+.1f cm" },
-            { "Detonator hand: right", RowKind::Number, "SatchelRadioSide", nullptr, &bmvr::g_SatchelRadioSideCm, 0.5f, -15.f, 15.f, "%+.1f cm" },
-            { "Detonator hand: up", RowKind::Number, "SatchelRadioUp", nullptr, &bmvr::g_SatchelRadioUpCm, 0.5f, -15.f, 15.f, "%+.1f cm" },
-            // RPG rocket held through the left fist (user 2026-12-14: re-added to retune; rows were
-            // removed 2026-11-24). Turn/roll/spin about the left controller's right/forward/up axes,
-            // round the rocket's own centre; forward/up/right move the rocket (hooks.cpp, VrClipHandRpg).
-            { "RPG ROCKET IN THE HAND", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Rocket hand: finger curl", RowKind::Number, "RpgFistCurl", nullptr, &bmvr::g_RpgFistCurl, 0.05f, 0.f, 1.f, "%.2f" },
-            { "Rocket hand: thumb curl (vs fingers)", RowKind::Number, "RpgThumbCurl", nullptr, &bmvr::g_RpgThumbCurl, 0.05f, -1.f, 1.f, "%+.2f" },
-            { "Rocket hand: thumb in/out", RowKind::Number, "RpgThumbSwing", nullptr, &bmvr::g_RpgThumbSwing, 5.f, -60.f, 60.f, "%+.0f\xB0" },
-            { "Rocket: out of the palm", RowKind::Number, "RpgFistOut", nullptr, &bmvr::g_RpgFistOutCm, 0.5f, -5.f, 10.f, "%+.1f cm" },
-            { "Rocket: tip toward / away", RowKind::Number, "RpgHandTurn", nullptr, &bmvr::g_RpgHandTurn, 5.f, -180.f, 180.f, "%+.0f\xB0" },
-            { "Rocket: roll", RowKind::Number, "RpgHandRoll", nullptr, &bmvr::g_RpgHandRoll, 5.f, -180.f, 180.f, "%+.0f\xB0" },
-            { "Rocket: spin", RowKind::Number, "RpgHandSpin", nullptr, &bmvr::g_RpgHandSpin, 5.f, -180.f, 180.f, "%+.0f\xB0" },
-            { "Rocket: forward", RowKind::Number, "RpgHandFwd", nullptr, &bmvr::g_RpgHandFwdCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
-            { "Rocket: up", RowKind::Number, "RpgHandUp", nullptr, &bmvr::g_RpgHandUpCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
-            { "Rocket: right", RowKind::Number, "RpgHandSide", nullptr, &bmvr::g_RpgHandSideCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
-            { "CROSSBOW SCOPE", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Raise distance", RowKind::Number, "ScopeRaiseMeters", nullptr, &bmvr::g_ScopeRaiseMeters, 0.02f, 0.1f, 0.6f, "%.2f m" },
-            { "Zoom smoothing", RowKind::Number, "ScopeGunSmoothSec", nullptr, &bmvr::g_ScopeGunSmoothSec, 0.02f, 0.f, 0.5f, "%.2f s" },
-            { "Motion smoothing (0 off, 1 scoped, 2 in hand)", RowKind::Number, "ScopeMotionSmoothing", nullptr, &bmvr::g_ScopeMotionSmoothing, 1.f, 0.f, 2.f, "%.0f" },
-            { "Motion smoothing strength", RowKind::Number, "ScopeMotionSmoothingStrength", nullptr, &bmvr::g_ScopeMotionSmoothingStrength, 0.1f, 0.f, 1.f, "%.1f" },
-            { "Scope picture (0 off, 1 near eye, 2 always)", RowKind::Number, "ScopePip", nullptr, &bmvr::g_ScopePip, 1.f, 0.f, 2.f, "%.0f" },
-            { "Scope picture: fade starts at", RowKind::Number, "ScopePipStartCm", nullptr, &bmvr::g_ScopePipStartCm, 2.f, 10.f, 100.f, "%.0f cm" },
-            { "Scope picture: fade length", RowKind::Number, "ScopePipFadeCm", nullptr, &bmvr::g_ScopePipFadeCm, 2.f, 2.f, 80.f, "%.0f cm" },
-            { "Scope picture: field of view", RowKind::Number, "ScopePipFov", nullptr, &bmvr::g_ScopePipFov, 1.f, 2.f, 60.f, "%.0f\xB0" },
-            { "Scope picture: every Nth frame", RowKind::Number, "ScopePipEvery", nullptr, &bmvr::g_ScopePipEvery, 1.f, 1.f, 4.f, "%.0f" },
-            { "Scope picture: coarse shading", RowKind::Number, "ScopePipCoarse", nullptr, &bmvr::g_ScopePipCoarse, 1.f, 0.f, 2.f, "%.0f" },
-            { "Scope picture: MSAA", RowKind::Toggle, "ScopePipMsaa", &bmvr::g_ScopePipMsaa, nullptr, 0, 0, 0, nullptr },
-            { "Scope picture: on the lens", RowKind::Toggle, "ScopePipLens", &bmvr::g_ScopePipLens, nullptr, 0, 0, 0, nullptr },
-            { "Scope picture: dark off-axis", RowKind::Number, "ScopePipEyebox", nullptr, &bmvr::g_ScopePipEyebox, 0.25f, 0.f, 1.f, "%.2f" },
-            { "Scope picture: edge distortion", RowKind::Number, "ScopePipBulge", nullptr, &bmvr::g_ScopePipBulge, 0.1f, 0.f, 0.6f, "%.1f" },
-            { "Scope picture: crosshair", RowKind::Toggle, "ScopePipReticle", &bmvr::g_ScopePipReticle, nullptr, 0, 0, 0, nullptr },
-            { "MOUNTED GUNS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Turn per hand move", RowKind::Number, "MountedGunGain", nullptr, &bmvr::g_MountedGunGain, 0.25f, 0.5f, 4.f, "%.2fx" },
             { "GESTURES", RowKind::Tab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // Back view of the body with a card per zone (GestureFigure, user
             // 2026-11-23): the left column's figure row paints the figure across
@@ -804,6 +658,8 @@ namespace
             { "Forehead zone forward", RowKind::Number, "GestureZone4Fwd", nullptr, &bmvr::g_GestureZoneCm[4][0], 1.f, -40.f, 40.f, "%+.0f cm" },
             { "Forehead zone outward", RowKind::Number, "GestureZone4Out", nullptr, &bmvr::g_GestureZoneCm[4][1], 1.f, -40.f, 40.f, "%+.0f cm" },
             { "Forehead zone up", RowKind::Number, "GestureZone4Up", nullptr, &bmvr::g_GestureZoneCm[4][2], 1.f, -40.f, 40.f, "%+.0f cm" },
+            // Drawn in the figure, only while an area is not where it started (user 2026-12-24).
+            { "Reset area positions", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gesture_pos_default" },
             { "", RowKind::ColumnBreak, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "", RowKind::GestureFigure, nullptr, nullptr, nullptr, 0, 0, 0, "R" },
             { "CONTROLS", RowKind::Tab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
@@ -873,16 +729,17 @@ namespace
             { "GRAPHICS", RowKind::Tab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // The game's own options, read live and saved by the game (GameVideo above).
             { "BLACK MESA VIDEO OPTIONS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Good for VR?", RowKind::Info, nullptr, nullptr, nullptr, 0, 0, 0, "game_video" },
-            { "Use recommended settings", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "game_video_fix" },
+            { "Cost in VR", RowKind::Info, nullptr, nullptr, nullptr, 0, 0, 0, "game_video" },
+            { "Turn down the heavy ones", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "game_video_fix" },
             { "Sun shadows", RowKind::Choice, "game:sun", nullptr, &g_GameVideo[kGvSun].value, 1.f, 0.f, 5.f, "Off|Potato|Low|High|Ultra|Ridiculous" },
             { "Dynamic lights", RowKind::Choice, "game:lights", nullptr, &g_GameVideo[kGvLights].value, 1.f, 0.f, 5.f, "Potato|Low|Medium|High|Ultra|Ridiculous" },
+            { "Xen terrain detail", RowKind::Choice, "game:terrain", nullptr, &g_GameVideo[kGvTerrain].value, 1.f, 0.f, 1.f, "Low|Full" },
             { "Dynamic shadows", RowKind::Choice, "game:shadows", nullptr, &g_GameVideo[kGvShadows].value, 1.f, 0.f, 4.f, "Off|Potato|Low|Medium|High" },
             { "Shadow detail (memory)", RowKind::Choice, "game:shadowres", nullptr, &g_GameVideo[kGvShadowRes].value, 1.f, 0.f, 3.f, "Potato|Low|Medium|High" },
             { "Shadow softness", RowKind::Choice, "game:shadowsoft", nullptr, &g_GameVideo[kGvShadowSoft].value, 1.f, 0.f, 2.f, "Low|Medium|High" },
             { "God rays", RowKind::Choice, "game:godrays", nullptr, &g_GameVideo[kGvGodRays].value, 1.f, 0.f, 2.f, "Off|Low|High" },
             { "Anti-aliasing (FXAA)", RowKind::Choice, "game:fxaa", nullptr, &g_GameVideo[kGvFxaa].value, 1.f, 0.f, 1.f, "Off|On" },
-            { "Warn when too heavy", RowKind::Toggle, "GameVideoWarn", &bmvr::g_GameVideoWarn, nullptr, 0, 0, 0, nullptr },
+            { "Warn about heavy options", RowKind::Toggle, "GameVideoWarn", &bmvr::g_GameVideoWarn, nullptr, 0, 0, 0, nullptr },
             { "PERFORMANCE", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Frame cap", RowKind::Choice, "FrameCap", nullptr, &bmvr::g_FrameCapMode, 1.f, 0.f, 2.f, "Off|Headset +10|2x headset" },
             // Below the headset rate: every frame shown twice (45 on 90 Hz) instead
@@ -938,28 +795,9 @@ namespace
             // foliage and fences look more solid, at the cost of detail. Does
             // not fix the shimmering sand outdoors. Menus and the HUD stay sharp.
             { "Texture calm (LOD bias)", RowKind::Number, "LodBias", nullptr, &bmvr::g_LodBias, 0.25f, -0.5f, 2.f, "%+.2f" },
-            { "LENS FLARES", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Fade out at angle", RowKind::Number, "FlareFadeAngle", nullptr, &bmvr::g_FlareFadeAngle, 5.f, 0.f, 90.f, "%.0f\xB0" },
-            { "Strength on the light", RowKind::Number, "FlareLightScale", nullptr, &bmvr::g_FlareLightScale, 0.05f, 0.f, 1.f, "%.2f" },
-            { "Large round haze", RowKind::Number, "FlareHazeScale", nullptr, &bmvr::g_FlareHazeScale, 0.05f, 0.f, 1.f, "%.2f" },
-            { "Haze from size", RowKind::Number, "FlareHazeMinSize", nullptr, &bmvr::g_FlareHazeMinSize, 0.05f, 0.05f, 4.f, "%.2f" },
-            { "Ghosts away from light", RowKind::Number, "FlareGhostScale", nullptr, &bmvr::g_FlareGhostScale, 0.05f, 0.f, 1.f, "%.2f" },
-            { "Reset flare values", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "flare_default" },
-            { "LIGHT GLOWS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Glow smoothing", RowKind::Number, "GlowSmooth", nullptr, &bmvr::g_GlowSmooth, 0.05f, 0.f, 0.5f, "%.2f s" },
-            { "Dark when hidden after", RowKind::Number, "GlowHideMs", nullptr, &bmvr::g_GlowHideMs, 10.f, 0.f, 500.f, "%.0f ms" },
-            { "Reset glow values", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "glow_default" },
-            // The game's terrain blend cvars, read live (user 2026-12-16). minimal_mode and
-            // fast_normals are archived by the game and also set by its video menu; single_bump
-            // reloads materials, the overrides (-1 = follow the video options) force a mat_reload
-            // (minimal_mode_override mid-map broke the ground, 2026-11-30).
-            { "TERRAIN BLEND (GAME CVARS)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "r_4way_minimal_mode", RowKind::Choice, "cvar:r_4way_minimal_mode", nullptr, &g_Eng4WayMinimal, 1.f, 0.f, 2.f, "0: full|1: cheap G-buffer|2: cheap both" },
-            { "r_4way_force_single_bump", RowKind::Choice, "cvar:r_4way_force_single_bump", nullptr, &g_Eng4WaySingleBump, 1.f, 0.f, 1.f, "0: off|1: on" },
-            { "r_4way_use_fast_normals", RowKind::Choice, "cvar:r_4way_use_fast_normals", nullptr, &g_Eng4WayFastNormals, 1.f, 0.f, 1.f, "0: off|1: on" },
-            { "r_4way_minimal_mode_override", RowKind::Choice, "cvar:r_4way_minimal_mode_override", nullptr, &g_Eng4WayMinimalOverride, 1.f, -1.f, 2.f, "-1: auto|0: full|1: cheap G-buffer|2: cheap both" },
-            { "r_4way_use_fast_normals_override", RowKind::Choice, "cvar:r_4way_use_fast_normals_override", nullptr, &g_Eng4WayFastNormalsOverride, 1.f, -1.f, 1.f, "-1: auto|0: off|1: on" },
             { "DEBUG", RowKind::Tab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Subtabs (user 2026-12-23): option groups of more than a few developer rows live here, one or two that refine an option stay beside it.
+            { "TOOLS", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // "Show developer rows" first (user 2026-12-08), so it keeps its spot (top left)
             // when the rows below appear. Shows the DevSection groups (A/B switches, tests,
             // engine cvars); saved.
@@ -991,9 +829,6 @@ namespace
             // whether a scene is CPU- or GPU-limited.
             { "GPU timing in log", RowKind::Toggle, "GpuPassTiming", &bmvr::g_GpuPassTiming, nullptr, 0, 0, 0, nullptr },
             { "Blank eye", RowKind::Choice, nullptr, nullptr, &bmvr::g_DebugBlankEye, 1.f, 0.f, 2.f, "Off|Left|Right" },
-            // HEVR (hevr_render.h): the player body, experimental, by Z!LEX.
-            { "HEVR body (experimental)", RowKind::Toggle, "HevrNativeBody", &bmvr::g_HevrNativeBody, nullptr, 0, 0, 0, nullptr },
-            { "HEVR body backset", RowKind::Number, "HevrBodyBackset", nullptr, &bmvr::g_HevrBodyBackset, .5f, -12.f, 24.f, "%+.1f HU" },
             // Support-hand grab zones on two-handed guns as wire boxes (yellow, green = hand in
             // the zone, cyan = held). Not saved.
             { "Show grip zones", RowKind::Toggle, nullptr, &bmvr::g_DebugGripZones, nullptr, 0, 0, 0, nullptr },
@@ -1006,36 +841,6 @@ namespace
             // Every wall-check box (gun / crowbar parts, the fist, the hand boxes) x this, thickness
             // only (the parts keep their length). User 2026-12-04: try sizes. Not saved.
             { "Collision box scale", RowKind::Number, nullptr, nullptr, &bmvr::g_CollisionScale, 0.1f, 0.1f, 2.f, "%.1fx" },
-            // Every row of this tab back to its built-in default (logs, A/B fixes, tests, engine rows;
-            // god/noclip/notarget off). "Show developer rows" stays as it is.
-            // Engine cvars: "cvar:" keys go to the console on the game thread
-            // (never saved); the shown value is read back while the panel is open.
-            // User 2026-12-14: what the PSVR2 through SteamVR does with haptic frequency, short
-            // lengths and strength, before the haptics are rebalanced (docs/plans in the dev
-            // workspace: haptics inventory). Buttons send straight to the helper (no 45 ms floor);
-            // steps play every 0.9 s, each step in the status row and bmvr_log "Haptic test".
-            // Not saved.
-            // Every buzz comes from one table (src/vr_haptics.cpp); these scale a whole category
-            // (user 2026-12-14: tune the balance in the headset). Saved.
-            { "HAPTIC STRENGTH", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Weapons (shots, crowbar, detonator)", RowKind::Number, "HapticScaleWeapons", nullptr, &bmvr::g_HapticScale[0], 0.1f, 0.f, 2.f, "%.1fx" },
-            { "Reloading", RowKind::Number, "HapticScaleReload", nullptr, &bmvr::g_HapticScale[1], 0.1f, 0.f, 2.f, "%.1fx" },
-            { "World (walls, valves, ladders)", RowKind::Number, "HapticScaleWorld", nullptr, &bmvr::g_HapticScale[2], 0.1f, 0.f, 2.f, "%.1fx" },
-            { "Menus, buttons, body zones", RowKind::Number, "HapticScaleUi", nullptr, &bmvr::g_HapticScale[3], 0.1f, 0.f, 2.f, "%.1fx" },
-            { "Crowbar hit: ringing after", RowKind::Toggle, "CrowbarRing", &bmvr::g_CrowbarRing, nullptr, 0, 0, 0, nullptr },
-            { "Crowbar hit: frequency", RowKind::Number, "CrowbarHitHz", nullptr, &bmvr::g_CrowbarHitHz, 5.f, 40.f, 160.f, "%.0f Hz" },
-            { "HAPTIC TEST", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Test hand", RowKind::Choice, nullptr, nullptr, &bmvr::g_HapticTestHand, 1.f, 0.f, 2.f, "Right|Left|Both" },
-            { "Test frequency (0: default)", RowKind::Number, nullptr, nullptr, &bmvr::g_HapticTestFreq, 10.f, 0.f, 1000.f, "%.0f Hz" },
-            { "Test strength", RowKind::Number, nullptr, nullptr, &bmvr::g_HapticTestAmp, 0.05f, 0.05f, 1.f, "%.2f" },
-            { "Test length", RowKind::Number, nullptr, nullptr, &bmvr::g_HapticTestMs, 5.f, 5.f, 500.f, "%.0f ms" },
-            // Right above the buttons: "3/10: 0.30, 160 Hz, 45 ms" per step, then "DONE (10 of 10)".
-            { "Playing", RowKind::Info, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test" },
-            { "Buzz once", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test0" },
-            { "Buzz, then a shotgun shot", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test1" },
-            { "Strength steps 0.1 to 1.0", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test2" },
-            { "Length steps 5 to 200 ms", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test3" },
-            { "Frequency steps default, 40 to 1000 Hz", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test4" },
             { "CHEATS", RowKind::Section, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "sv_cheats", RowKind::Toggle, "cvar:sv_cheats", &g_EngSvCheats, nullptr, 0, 0, 0, nullptr },
             // Turning one on also sets sv_cheats 1.
@@ -1054,35 +859,12 @@ namespace
             { "r_dopixelvisibility", RowKind::Toggle, "cvar:r_dopixelvisibility", &g_EngPixelVis, nullptr, 0, 0, 0, nullptr },
             { "r_3dsky", RowKind::Toggle, "cvar:r_3dsky", &g_Eng3dSky, nullptr, 0, 0, 0, nullptr },
             { "rope_smooth_minwidth", RowKind::Number, "cvar:rope_smooth_minwidth", nullptr, &g_EngRopeMinWidth, 0.1f, 0.f, 3.f, "%.1f" },
-            // Live per-weapon pose, support hand + mag seat trim for the weapon in the hand (saved in
-            // VR/viewmodel_offsets.txt by VR::SyncHeldWeaponAngleRows), on top of the built-in table.
-            // Pose rows back since collapsible sections (user 2026-12-11), finer steps than the
-            // old 2.5 deg rows; position rows = the numpad ox oy oz.
-            { "HELD WEAPON TUNING (SAVED PER WEAPON)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Pitch", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTunePitch, 0.25f, -90.f, 90.f, "%+.2f\xB0" },
-            { "Yaw", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneYaw, 0.25f, -90.f, 90.f, "%+.2f\xB0" },
-            { "Roll", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneRoll, 0.25f, -90.f, 90.f, "%+.2f\xB0" },
-            { "Position back (+) / forward", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneOx, 0.1f, -20.f, 20.f, "%+.1f u" },
-            { "Position left (+) / right", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneOy, 0.1f, -20.f, 20.f, "%+.1f u" },
-            { "Position down (+) / up", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneOz, 0.1f, -20.f, 20.f, "%+.1f u" },
-            { "Support hand (+ forward)", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneSupportCm, 1.f, -20.f, 20.f, "%+.0f cm" },
-            { "Mag seat distance", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneSeatCm, 0.5f, 1.f, 30.f, "%.1f cm" },
-            { "Mag seat angle (180 = any)", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneSeatDeg, 5.f, 5.f, 180.f, "%.0f deg" },
-            // Ammo panel beside the gun hand, for the weapon in the hand (VR/ammo_hud.txt,
-            // VR::SyncAmmoHudRows). User 2026-11-25: tune each weapon while playing;
-            // ranges +25% (user 2026-11-25: some guns hit the limits).
-            { "AMMO HUD (SAVED PER WEAPON)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Ammo HUD forward (- = back)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudForward, 0.25f, -10.f, 10.f, "%+.2f" },
-            { "Ammo HUD sideways (+ = out)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudSide, 0.25f, -7.5f, 7.5f, "%+.2f" },
-            { "Ammo HUD up", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudUp, 0.25f, -7.5f, 7.5f, "%+.2f" },
-            { "Ammo HUD tilt (top toward you)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudTilt, 5.f, -115.f, 115.f, "%+.0f\xB0" },
-            { "Ammo HUD turn (front toward you)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudTurn, 5.f, -115.f, 115.f, "%+.0f\xB0" },
-            { "Ammo HUD roll", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudRoll, 5.f, -225.f, 225.f, "%+.0f\xB0" },
-            { "Ammo HUD size", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudSize, 0.25f, 0.4f, 7.5f, "%.2f" },
-            // Where the health/HEV panel sits next to it with both hands on the gun
-            // (user 2026-11-27), in the ammo panel's plane.
-            { "Health HUD with two hands", RowKind::Choice, nullptr, nullptr, &bmvr::g_AmmoHudHealthSide, 1.f, 0.f, 3.f, "Above ammo|Left of ammo|Right of ammo|Below ammo" },
-            { "Health HUD gap", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudHealthGap, 0.05f, -1.f, 2.f, "%+.2f" },
+            { "LEVERS, DOORS", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "LADDERS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Ladder distance follows arms", RowKind::Toggle, "LadderBodyFollowsArms", &bmvr::g_LadderBodyFollowsArms, nullptr, 0, 0, 0, nullptr },
+            { "Centre on the ladder", RowKind::Toggle, "LadderCentreHead", &bmvr::g_LadderCentreHead, nullptr, 0, 0, 0, nullptr },
+            { "Hand wraps the rung", RowKind::Toggle, "LadderHandWrap", &bmvr::g_LadderHandWrap, nullptr, 0, 0, 0, nullptr },
+            { "Hand distance from rung", RowKind::Number, "LadderHandBack", nullptr, &bmvr::g_LadderHandBack, 0.5f, 0.f, 10.f, "%.1f" },
             // Per ladder model, for the last rung held (VR::SyncLadderGripRows).
             { "LADDER GRIP TUNING (SAVED PER LADDER MODEL)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Grip out (toward you)", RowKind::Number, nullptr, nullptr, &bmvr::g_LadderTuneOutCm, 0.5f, -10.f, 10.f, "%+.1f cm" },
@@ -1107,6 +889,16 @@ namespace
             { "Lever grip fingers curl", RowKind::Number, nullptr, nullptr, &bmvr::g_LeverTuneCurl, 0.05f, 0.f, 1.f, "%.2f" },
             { "Lever grip thumb curl", RowKind::Number, nullptr, nullptr, &bmvr::g_LeverTuneThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
             { "Lever grip thumb in/out", RowKind::Number, nullptr, nullptr, &bmvr::g_LeverTuneThumbSwingDeg, 5.f, -60.f, 60.f, "%+.0f\xB0" },
+            { "TRAMS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // The orange rail trams' speed lever (vr_tram.cpp). Developer row.
+            { "Trams hold you on slopes", RowKind::Toggle, "TramHoldRider", &bmvr::g_TramHoldRider, nullptr, 0, 0, 0, nullptr },
+            { "Trams reverse smoothly in bends", RowKind::Toggle, "TramEaseTurn", &bmvr::g_TramEaseTurn, nullptr, 0, 0, 0, nullptr },
+            { "Tram lever by hand", RowKind::Toggle, "PhysicalTramLever", &bmvr::g_PhysicalTramLever, nullptr, 0, 0, 0, nullptr },
+            { "XEN LEVERS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Xen lever: length", RowKind::Number, "XenLeverLength", nullptr, &bmvr::g_XenLeverLength, 0.05f, 1.00f, 1.80f, "%.2fx" },
+            { "Xen lever: bump speed", RowKind::Number, "XenLeverBump", nullptr, &bmvr::g_XenLeverBumpCmS, 5.f, 5.f, 200.f, "%.0f cm/s" },
+            { "Xen lever: grip works too", RowKind::Toggle, "XenLeverGrab", &bmvr::g_XenLeverGrab, nullptr, 0, 0, 0, nullptr },
+            { "Xen lever: tips over after", RowKind::Number, "XenLeverTipCm", nullptr, &bmvr::g_XenLeverTipCm, 1.f, 5.f, 60.f, "%.0f cm" },
             // One set for every valve wheel, saved (user 2026-12-08: the bm_c1a1c and
             // bm_c1a2c wheels were off by the same amount).
             { "VALVE GRIP TUNING (ALL WHEELS)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
@@ -1119,6 +911,251 @@ namespace
             { "Valve grip fingers curl", RowKind::Number, "ValveTuneCurl", nullptr, &bmvr::g_ValveTuneCurl, 0.05f, 0.f, 1.f, "%.2f" },
             { "Valve grip thumb curl", RowKind::Number, "ValveTuneThumbCurl", nullptr, &bmvr::g_ValveTuneThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
             { "Valve grip thumb in/out", RowKind::Number, "ValveTuneThumbSwingDeg", nullptr, &bmvr::g_ValveTuneThumbSwingDeg, 5.f, -60.f, 60.f, "%+.0f\xB0" },
+            // Physical doors tuning (developer rows, user 2026-12-18: the gun pushed weaker than hands / body).
+            { "DOORS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Door push: hand strength", RowKind::Number, "DoorPushHand", nullptr, &bmvr::g_DoorPushHand, 0.1f, 0.f, 3.f, "%.1fx" },
+            { "Door push: hand / gun bump", RowKind::Number, "DoorHandSmash", nullptr, &bmvr::g_DoorHandSmash, 0.25f, 0.f, 4.f, "%.2fx" },
+            { "Door push: gun strength", RowKind::Number, "DoorPushGun", nullptr, &bmvr::g_DoorPushGun, 0.1f, 0.f, 3.f, "%.1fx" },
+            { "Door push: body strength", RowKind::Number, "DoorPushBody", nullptr, &bmvr::g_DoorPushBody, 0.1f, 1.f, 3.f, "%.1fx" },
+            { "Door push: gun gap", RowKind::Number, "DoorPushGapHu", nullptr, &bmvr::g_DoorPushGapHu, 0.5f, 0.f, 8.f, "%.1f u" },
+            { "Door push: body distance", RowKind::Number, "DoorBodyGapHu", nullptr, &bmvr::g_DoorBodyGapHu, 1.f, 16.f, 40.f, "%.0f u" },
+            { "Door handle: let-go speed", RowKind::Number, "DoorThrow", nullptr, &bmvr::g_DoorThrow, 0.25f, 0.f, 4.f, "%.2fx" },
+            { "Push bar: smash strength", RowKind::Number, "DoorBarKick", nullptr, &bmvr::g_DoorBarKick, 0.25f, 0.f, 4.f, "%.2fx" },
+            { "Door swing: slowdown", RowKind::Number, "DoorFriction", nullptr, &bmvr::g_DoorFriction, 0.2f, 0.f, 8.f, "%.1f /s" },
+            { "Door swing: drag", RowKind::Number, "DoorDrag", nullptr, &bmvr::g_DoorDrag, 5.f, 0.f, 120.f, "%.0f deg/s\xB2" },
+            { "Door swing: top speed", RowKind::Number, "DoorMaxSpeed", nullptr, &bmvr::g_DoorMaxSpeed, 30.f, 30.f, 720.f, "%.0f deg/s" },
+            { "BUTTONS, ITEMS", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "BUTTON FINGER", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Pointing finger pose (developer rows, user 2026-12-11: tune it in the headset).
+            { "Button finger: straighten", RowKind::Number, "ButtonFingerStraight", nullptr, &bmvr::g_ButtonFingerStraight, 0.05f, 0.f, 1.5f, "%.2f" },
+            { "Button finger base: bend", RowKind::Number, "ButtonFingerBaseBend", nullptr, &bmvr::g_ButtonFingerRot[0][0], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger base: side", RowKind::Number, "ButtonFingerBaseSide", nullptr, &bmvr::g_ButtonFingerRot[0][1], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger base: twist", RowKind::Number, "ButtonFingerBaseTwist", nullptr, &bmvr::g_ButtonFingerRot[0][2], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger middle: bend", RowKind::Number, "ButtonFingerMidBend", nullptr, &bmvr::g_ButtonFingerRot[1][0], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger middle: side", RowKind::Number, "ButtonFingerMidSide", nullptr, &bmvr::g_ButtonFingerRot[1][1], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger middle: twist", RowKind::Number, "ButtonFingerMidTwist", nullptr, &bmvr::g_ButtonFingerRot[1][2], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger tip: bend", RowKind::Number, "ButtonFingerTipBend", nullptr, &bmvr::g_ButtonFingerRot[2][0], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger tip: side", RowKind::Number, "ButtonFingerTipSide", nullptr, &bmvr::g_ButtonFingerRot[2][1], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger tip: twist", RowKind::Number, "ButtonFingerTipTwist", nullptr, &bmvr::g_ButtonFingerRot[2][2], 2.f, -90.f, 90.f, "%.0f\xB0" },
+            { "Button finger: thumb curl", RowKind::Number, "ButtonThumbCurl", nullptr, &bmvr::g_ButtonThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
+            // How far the fingertip goes into a small button's (invisible) Use box before it presses; -3 = just
+            // before it, as before the hands passed those boxes (2026-12-18).
+            { "Button finger: press depth", RowKind::Number, "ButtonPressDepth", nullptr, &bmvr::g_ButtonPressDepthCm, 0.5f, -3.f, 20.f, "%.1f cm" },
+            { "CHARGER HAND", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Flat hand on chargers and big buttons (developer rows, 2026-12-13). Big buttons: a flat-hand slam on the
+            // drawn button only (big red console buttons, fire boxes after the glass; 2026-12-21), at this hand speed.
+            { "Charger hand: straighten", RowKind::Number, "ButtonFlatStraight", nullptr, &bmvr::g_ButtonFlatStraight, 0.05f, 0.f, 1.5f, "%.2f" },
+            { "Charger hand: finger bend", RowKind::Number, "ButtonFlatBend", nullptr, &bmvr::g_ButtonFlatBendDeg, 2.f, -45.f, 90.f, "%.0f\xB0" },
+            { "Charger hand: finger spread", RowKind::Number, "ButtonFlatSpread", nullptr, &bmvr::g_ButtonFlatSpreadDeg, 1.f, -20.f, 20.f, "%.0f\xB0" },
+            { "Charger hand: thumb curl", RowKind::Number, "ButtonFlatThumbCurl", nullptr, &bmvr::g_ButtonFlatThumbCurl, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Charger hand: thumb in", RowKind::Number, "ButtonFlatThumbSwing", nullptr, &bmvr::g_ButtonFlatThumbSwingDeg, 2.f, -60.f, 60.f, "%.0f\xB0" },
+            { "Charger palm: forward", RowKind::Number, "ButtonPalmFwd", nullptr, &bmvr::g_ButtonPalmFwdCm, 0.5f, -15.f, 15.f, "%.1f cm" },
+            { "Charger palm: right", RowKind::Number, "ButtonPalmSide", nullptr, &bmvr::g_ButtonPalmSideCm, 0.5f, -15.f, 15.f, "%.1f cm" },
+            { "Charger palm: up", RowKind::Number, "ButtonPalmUp", nullptr, &bmvr::g_ButtonPalmUpCm, 0.5f, -15.f, 15.f, "%.1f cm" },
+            { "Charger palm: size", RowKind::Number, "ButtonPalmRadius", nullptr, &bmvr::g_ButtonPalmRadiusCm, 0.5f, 0.5f, 15.f, "%.1f cm" },
+            { "THROWN AND HELD PROPS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Carried prop throws (developer A/B rows, user 2026-12-15).
+            { "Throw speed by prop weight", RowKind::Toggle, "ThrowByWeight", &bmvr::g_ThrowByWeight, nullptr, 0, 0, 0, nullptr },
+            { "Thrown supply crates break", RowKind::Toggle, "ThrowBreaksCrates", &bmvr::g_ThrowBreaksCrates, nullptr, 0, 0, 0, nullptr },
+            { "Thrown crate damage scale", RowKind::Number, "ThrowCrateEnergyScale", nullptr, &bmvr::g_ThrowCrateEnergyScale, 0.25f, 0.f, 5.f, "%.2f" },
+            { "Held crate damage scale", RowKind::Number, "CarryCrateEnergyScale", nullptr, &bmvr::g_CarryCrateEnergyScale, 0.25f, 0.f, 5.f, "%.2f" },
+            { "Crate throw: skip instant contact", RowKind::Toggle, "CrateRearmFirstImpact", &bmvr::g_CrateRearmFirstImpact, nullptr, 0, 0, 0, nullptr },
+            { "Hand closes round held props", RowKind::Toggle, "CarryFitHands", &bmvr::g_CarryFitHands, nullptr, 0, 0, 0, nullptr },
+            // A let-go prop falls out of the hand (user 2026-12-20: a dropped flare floated in it).
+            { "Let-go prop passes the hands", RowKind::Toggle, "LetGoPassesHands", &bmvr::g_LetGoPassesHands, nullptr, 0, 0, 0, nullptr },
+            { "GRENADES", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Throw at hand speed", RowKind::Toggle, "VrHandThrow", &bmvr::g_VrHandThrow, nullptr, 0, 0, 0, nullptr },
+            { "Throw strength", RowKind::Number, "ThrowScale", nullptr, &bmvr::g_ThrowScale, 0.25f, 1.f, 8.f, "%.2f" },
+            { "Throw from whole stroke (test)", RowKind::Toggle, "ThrowStroke", &bmvr::g_ThrowStroke, nullptr, 0, 0, 0, nullptr },
+            // User 2026-12-23: the snark looks alive in the hand without moving the hand
+            // (hooks.cpp GrenadeHoldCorrection, wrist anchor from the frozen idle).
+            { "Snark squirms in the hand", RowKind::Toggle, "SnarkIdleAlive", &bmvr::g_SnarkIdleAlive, nullptr, 0, 0, 0, nullptr },
+            { "GUNS", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "GUN FEEL TUNING", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Recoil strength", RowKind::Number, "VrRecoilScale", nullptr, &bmvr::g_VrRecoilScale, 0.05f, 0.25f, 3.f, "%.2f" },
+            // Kick with the second hand on the gun, as a share of one-handed (pistols x5/3, capped at 1).
+            { "Recoil with two hands", RowKind::Number, "VrRecoilTwoHand", nullptr, &bmvr::g_VrRecoilTwoHand, 0.05f, 0.f, 1.f, "%.2f" },
+            // Rapid-fire climb (VR::UpdateVrRecoil): grows with heat (shots, cooling ~4/s).
+            { "Rapid-fire climb, one hand", RowKind::Number, "RecoilClimb", nullptr, &bmvr::g_RecoilClimb, 0.05f, 0.f, 3.f, "%.2f\xB0" },
+            { "Rapid-fire climb, two hands", RowKind::Number, "RecoilClimbTwoHand", nullptr, &bmvr::g_RecoilClimbTwoHand, 0.05f, 0.f, 3.f, "%.2f\xB0" },
+            { "Rapid-fire climb: shots to full", RowKind::Number, "RecoilClimbShots", nullptr, &bmvr::g_RecoilClimbShots, 1.f, 2.f, 20.f, "%.0f" },
+            { "Rapid-fire sideways wander", RowKind::Number, "RecoilClimbWander", nullptr, &bmvr::g_RecoilClimbWander, 0.05f, 0.f, 3.f, "%.2f\xB0" },
+            // Bullet spread (issue #31): the player's primary fire (not the shotgun, not the glock
+            // alt-fire) as a share of the game's cone, by gun class and hands on the gun. 1 = game.
+            { "Spread: long gun, one hand", RowKind::Number, "VrSpreadOneHand", nullptr, &bmvr::g_VrSpreadOneHand, 0.1f, 0.f, 2.f, "%.1fx" },
+            { "Spread: long gun, two hands", RowKind::Number, "VrSpreadTwoHand", nullptr, &bmvr::g_VrSpreadTwoHand, 0.1f, 0.f, 2.f, "%.1fx" },
+            { "Spread: pistol, one hand", RowKind::Number, "VrSpreadPistolOneHand", nullptr, &bmvr::g_VrSpreadPistolOneHand, 0.1f, 0.f, 2.f, "%.1fx" },
+            { "Spread: pistol, two hands", RowKind::Number, "VrSpreadPistolTwoHand", nullptr, &bmvr::g_VrSpreadPistolTwoHand, 0.1f, 0.f, 2.f, "%.1fx" },
+            // Gun weight (user 2026-12-11, "loose" guns): the gun's turn follows the hands through
+            // a spring (VR::ApplyGunWeight). 0 = off; the rows under it need it on. Recoil goes
+            // through the spring while it is on (fixed kick only with weight off).
+            { "Gun weight", RowKind::Number, "GunWeight", nullptr, &bmvr::g_GunWeight, 0.1f, 0.f, 2.f, "%.1f" },
+            { "Gun weight: two hands steadier", RowKind::Number, "GunWeightTwoHand", nullptr, &bmvr::g_GunWeightTwoHand, 0.25f, 1.f, 4.f, "%.2fx" },
+            { "Gun weight: fine aim stays crisp", RowKind::Toggle, "GunWeightCrisp", &bmvr::g_GunWeightCrisp, nullptr, 0, 0, 0, nullptr },
+            { "Gun weight: one-hand droop", RowKind::Number, "GunWeightDroop", nullptr, &bmvr::g_GunWeightDroop, 0.5f, 0.f, 12.f, "%.1f\xB0" },
+            { "Gun weight: heavy lift, dip on letting go", RowKind::Toggle, "GunWeightLift", &bmvr::g_GunWeightLift, nullptr, 0, 0, 0, nullptr },
+            // Letting go of the support hand: the gun stays where two hands held it and
+            // eases onto the gun hand's aim over the seconds below (user 2026-12-17).
+            { "Gun weight: hold aim on letting go", RowKind::Toggle, "GunWeightReleaseHold", &bmvr::g_GunWeightReleaseHold, nullptr, 0, 0, 0, nullptr },
+            { "Gun weight: ease onto gun hand", RowKind::Number, "GunWeightReleaseSec", nullptr, &bmvr::g_GunWeightReleaseSec, 0.25f, 0.25f, 8.f, "%.2f s" },
+            // Slower way back down during a burst (user 2026-12-15), 1.00 = old.
+            { "Recoil return speed in a burst", RowKind::Number, "RecoilReturn", nullptr, &bmvr::g_RecoilReturn, 0.05f, 0.1f, 1.f, "%.2fx" },
+            // Developer: the rows above become that preset (config GunFeelLight/Standard/Heavy,
+            // replaces the built-in values until removed; baked into code after tuning).
+            { "Save values as Light", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save0" },
+            { "Save values as Standard", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save1" },
+            { "Save values as Heavy", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "gunfeel_save2" },
+            // Live per-weapon pose, support hand + mag seat trim for the weapon in the hand (saved in
+            // VR/viewmodel_offsets.txt by VR::SyncHeldWeaponAngleRows), on top of the built-in table.
+            // Pose rows back since collapsible sections (user 2026-12-11), finer steps than the
+            // old 2.5 deg rows; position rows = the numpad ox oy oz.
+            { "HELD WEAPON TUNING (SAVED PER WEAPON)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Pitch", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTunePitch, 0.25f, -90.f, 90.f, "%+.2f\xB0" },
+            { "Yaw", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneYaw, 0.25f, -90.f, 90.f, "%+.2f\xB0" },
+            { "Roll", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneRoll, 0.25f, -90.f, 90.f, "%+.2f\xB0" },
+            { "Position back (+) / forward", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneOx, 0.1f, -20.f, 20.f, "%+.1f u" },
+            { "Position left (+) / right", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneOy, 0.1f, -20.f, 20.f, "%+.1f u" },
+            { "Position down (+) / up", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneOz, 0.1f, -20.f, 20.f, "%+.1f u" },
+            { "Support hand (+ forward)", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneSupportCm, 1.f, -20.f, 20.f, "%+.0f cm" },
+            { "Mag seat distance", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneSeatCm, 0.5f, 1.f, 30.f, "%.1f cm" },
+            { "Mag seat angle (180 = any)", RowKind::Number, nullptr, nullptr, &bmvr::g_VmTuneSeatDeg, 5.f, 5.f, 180.f, "%.0f deg" },
+            { "GUN TWEAKS (TESTING)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Share of the walking speed a dropped / ejected magazine keeps (user 2026-12-20: it fell beside you while walking).
+            { "Dropped magazine keeps walking speed", RowKind::Number, "DroppedMagWalkCarry", nullptr, &bmvr::g_DroppedMagWalkCarry, 0.25f, 0.f, 1.f, "%.2f" },
+            // No game wait once the hands finished a reload (until the first shot; Physical weapons only).
+            { "Fire right after a manual reload", RowKind::Toggle, "FastFireAfterReload", &bmvr::g_FastFireAfterReload, nullptr, 0, 0, 0, nullptr },
+            // Off (default) = new pull after the pump (disconnector); on = held trigger fires as it closes.
+            { "Shotgun: slam fire", RowKind::Toggle, "ShotgunSlamFire", &bmvr::g_ShotgunSlamFire, nullptr, 0, 0, 0, nullptr },
+            // 0.25 s refire, one hit per swing, the game's crowbar wait cut.
+            { "Crowbar: quicker second hit", RowKind::Toggle, "CrowbarFastRefire", &bmvr::g_CrowbarFastRefire, nullptr, 0, 0, 0, nullptr },
+            // User 2026-12-06: low ready = both hands down, muzzle diagonally down past the
+            // off-side foot; raise quicker. Long guns only (pistols keep their pose). Not saved.
+            { "GUN LOWERING AT WALLS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Raise speed", RowKind::Number, nullptr, nullptr, &bmvr::g_GunRaisePerSec, 0.5f, 0.5f, 20.f, "%.1f /s" },
+            { "Long guns: hands down", RowKind::Number, nullptr, nullptr, &bmvr::g_GunLowerDropCm, 2.f, 0.f, 50.f, "%.0f cm" },
+            { "Long guns: muzzle down", RowKind::Number, nullptr, nullptr, &bmvr::g_GunLowerDownDeg, 5.f, 10.f, 85.f, "%.0f\xB0" },
+            { "Long guns: muzzle to off side", RowKind::Number, nullptr, nullptr, &bmvr::g_GunLowerInDeg, 5.f, 0.f, 80.f, "%.0f\xB0" },
+            { "TAU / GLUON GRIP", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // User 2026-12-06: tau/gluon two-handed felt smoothed. Off = support hand turns the gun (old,
+            // default until headset-tested); saved.
+            { "Tau/gluon: gun hand aims", RowKind::Toggle, "XenHandleGunHandAims", &bmvr::g_XenHandleGunHandAims, nullptr, 0, 0, 0, nullptr },
+            // User 2026-12-19: both controllers' rotations turn the gun, as a rigid handle held in two
+            // hands (no short lever). Overrides "gun hand aims"; share = support hand's weight.
+            { "Tau/gluon: hold like one rigid object", RowKind::Toggle, "XenHandleRigid", &bmvr::g_XenHandleRigid, nullptr, 0, 0, 0, nullptr },
+            // With it on: 0 = the support hand does nothing, 1 = all its swing (= off).
+            // Rigid hold: the support hand's weight in the blend (0.5 = both alike).
+            { "Tau/gluon: support hand share", RowKind::Number, "XenHandleSupportShare", nullptr, &bmvr::g_XenHandleSupportShare, 0.1f, 0.f, 1.f, "%.1f" },
+            { "AIM, HUD", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "RED DOT AND LASER", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Red dot size", RowKind::Number, "VrCrosshairScale", nullptr, &bmvr::g_VrCrosshairScale, 0.05f, 0.2f, 3.f, "%.2f" },
+            // Developer rows (2026-12-21, on by default): the red dot as the RPG dot's glow sprite in the world
+            // (water reflections, bloom) vs the flat disc over the eye image; glow size = share of the RPG dot's at red dot size 0.7.
+            { "Red dot as world glow", RowKind::Toggle, "VrAimDotWorld", &bmvr::g_VrAimDotWorld, nullptr, 0, 0, 0, nullptr },
+            { "Red dot glow strength", RowKind::Number, "VrAimDotWorldGlow", nullptr, &bmvr::g_VrAimDotWorldGlow, 0.05f, 0.f, 2.f, "%.2f" },
+            { "Red dot solid centre", RowKind::Toggle, "VrAimDotWorldSolid", &bmvr::g_VrAimDotWorldSolid, nullptr, 0, 0, 0, nullptr },
+            { "Red dot daylight contrast", RowKind::Number, "VrAimDotWorldContrast", nullptr, &bmvr::g_VrAimDotWorldContrast, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Red dot glow size", RowKind::Number, "VrAimDotWorldGlowSize", nullptr, &bmvr::g_VrAimDotWorldGlowSize, 0.01f, 0.05f, 1.f, "%.2f" },
+            { "Laser width", RowKind::Number, "VrLaserWidth", nullptr, &bmvr::g_VrLaserWidth, 0.01f, 0.01f, 0.3f, "%.2f" },
+            // Developer rows (2026-12-23, on by default): the beam in the world, with hazy air and dust (vr_world_beam.h).
+            { "Laser beam as world glow", RowKind::Toggle, "VrBeamWorld", &bmvr::g_VrBeamWorld, nullptr, 0, 0, 0, nullptr },
+            { "Laser under water", RowKind::Number, "VrLaserUnderWater", nullptr, &bmvr::g_VrLaserUnderWater, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Laser fades in fog", RowKind::Toggle, "VrLaserFog", &bmvr::g_VrLaserFog, nullptr, 0, 0, 0, nullptr },
+            { "Laser beam brightness", RowKind::Number, "VrBeamWorldCore", nullptr, &bmvr::g_VrBeamWorldCore, 0.01f, 0.f, 1.f, "%.2f" },
+            { "Laser beam glow", RowKind::Number, "VrBeamWorldGlow", nullptr, &bmvr::g_VrBeamWorldGlow, 0.05f, 0.f, 2.f, "%.2f" },
+            { "Laser beam glow size", RowKind::Number, "VrBeamWorldGlowSize", nullptr, &bmvr::g_VrBeamWorldGlowSize, 0.5f, 2.f, 30.f, "%.1fx" },
+            { "Laser beam haze", RowKind::Number, "VrBeamWorldHaze", nullptr, &bmvr::g_VrBeamWorldHaze, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Laser beam haze patch size", RowKind::Number, "VrBeamWorldHazeCm", nullptr, &bmvr::g_VrBeamWorldHazeCm, 5.f, 10.f, 200.f, "%.0f cm" },
+            { "Laser beam dust specks", RowKind::Number, "VrBeamWorldDust", nullptr, &bmvr::g_VrBeamWorldDust, 0.05f, 0.f, 2.f, "%.2f" },
+            { "Laser beam speck size", RowKind::Number, "VrBeamWorldDustSize", nullptr, &bmvr::g_VrBeamWorldDustSize, 0.05f, 0.3f, 3.f, "%.2f" },
+            { "Laser beam speck brightness", RowKind::Number, "VrBeamWorldDustLight", nullptr, &bmvr::g_VrBeamWorldDustLight, 0.05f, 0.f, 2.f, "%.2f" },
+            { "Laser beam air speed", RowKind::Number, "VrBeamWorldDrift", nullptr, &bmvr::g_VrBeamWorldDrift, 0.05f, 0.f, 4.f, "%.2f" },
+            { "CROSSBOW SCOPE", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Raise distance", RowKind::Number, "ScopeRaiseMeters", nullptr, &bmvr::g_ScopeRaiseMeters, 0.02f, 0.1f, 0.6f, "%.2f m" },
+            { "Zoom smoothing", RowKind::Number, "ScopeGunSmoothSec", nullptr, &bmvr::g_ScopeGunSmoothSec, 0.02f, 0.f, 0.5f, "%.2f s" },
+            { "Scope: motion smoothing", RowKind::Choice, "ScopeMotionSmoothing", nullptr, &bmvr::g_ScopeMotionSmoothing, 1.f, 0.f, 2.f, "Off|Scoped|In hand" },
+            { "Scope: smoothing strength", RowKind::Number, "ScopeMotionSmoothingStrength", nullptr, &bmvr::g_ScopeMotionSmoothingStrength, 0.1f, 0.f, 1.f, "%.1f" },
+            { "Scope picture", RowKind::Choice, "ScopePip", nullptr, &bmvr::g_ScopePip, 1.f, 0.f, 2.f, "Off|Near the eye|Always" },
+            { "Scope picture: fade starts at", RowKind::Number, "ScopePipStartCm", nullptr, &bmvr::g_ScopePipStartCm, 2.f, 10.f, 100.f, "%.0f cm" },
+            { "Scope picture: fade length", RowKind::Number, "ScopePipFadeCm", nullptr, &bmvr::g_ScopePipFadeCm, 2.f, 2.f, 80.f, "%.0f cm" },
+            { "Scope picture: field of view", RowKind::Number, "ScopePipFov", nullptr, &bmvr::g_ScopePipFov, 1.f, 2.f, 60.f, "%.0f\xB0" },
+            { "Scope picture: every Nth frame", RowKind::Number, "ScopePipEvery", nullptr, &bmvr::g_ScopePipEvery, 1.f, 1.f, 4.f, "%.0f" },
+            { "Scope picture: shading rate", RowKind::Choice, "ScopePipCoarse", nullptr, &bmvr::g_ScopePipCoarse, 1.f, 0.f, 2.f, "Full|2x2|4x4" },
+            { "Scope picture: MSAA", RowKind::Toggle, "ScopePipMsaa", &bmvr::g_ScopePipMsaa, nullptr, 0, 0, 0, nullptr },
+            { "Scope picture: on the lens", RowKind::Toggle, "ScopePipLens", &bmvr::g_ScopePipLens, nullptr, 0, 0, 0, nullptr },
+            { "Scope picture: dark off-axis", RowKind::Number, "ScopePipEyebox", nullptr, &bmvr::g_ScopePipEyebox, 0.25f, 0.f, 1.f, "%.2f" },
+            { "Scope picture: edge distortion", RowKind::Number, "ScopePipBulge", nullptr, &bmvr::g_ScopePipBulge, 0.1f, 0.f, 0.6f, "%.1f" },
+            { "Scope picture: crosshair", RowKind::Toggle, "ScopePipReticle", &bmvr::g_ScopePipReticle, nullptr, 0, 0, 0, nullptr },
+            { "HEALTH HUD PLACEMENT", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Up from the hand", RowKind::Number, "HandHudUp", nullptr, &bmvr::g_HandHudUp, 0.25f, -4.f, 8.f, "%+.2f" },
+            { "Forward (- = to the wrist)", RowKind::Number, "HandHudForward", nullptr, &bmvr::g_HandHudForward, 0.25f, -8.f, 8.f, "%+.2f" },
+            { "Sideways (+ = left)", RowKind::Number, "HandHudSide", nullptr, &bmvr::g_HandHudSide, 0.25f, -6.f, 6.f, "%+.2f" },
+            { "Tilt", RowKind::Number, "HandHudTilt", nullptr, &bmvr::g_HandHudTilt, 2.f, -90.f, 90.f, "%+.0f\xB0" },
+            { "Roll toward you", RowKind::Number, "HandHudRoll", nullptr, &bmvr::g_HandHudRoll, 2.f, -180.f, 180.f, "%+.0f\xB0" },
+            // Ammo panel beside the gun hand, for the weapon in the hand (VR/ammo_hud.txt,
+            // VR::SyncAmmoHudRows). User 2026-11-25: tune each weapon while playing;
+            // ranges +25% (user 2026-11-25: some guns hit the limits).
+            { "AMMO HUD (SAVED PER WEAPON)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Ammo HUD forward (- = back)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudForward, 0.25f, -10.f, 10.f, "%+.2f" },
+            { "Ammo HUD sideways (+ = out)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudSide, 0.25f, -7.5f, 7.5f, "%+.2f" },
+            { "Ammo HUD up", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudUp, 0.25f, -7.5f, 7.5f, "%+.2f" },
+            { "Ammo HUD tilt (top toward you)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudTilt, 5.f, -115.f, 115.f, "%+.0f\xB0" },
+            { "Ammo HUD turn (front toward you)", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudTurn, 5.f, -115.f, 115.f, "%+.0f\xB0" },
+            { "Ammo HUD roll", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudRoll, 5.f, -225.f, 225.f, "%+.0f\xB0" },
+            { "Ammo HUD size", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudSize, 0.25f, 0.4f, 7.5f, "%.2f" },
+            // Where the health/HEV panel sits next to it with both hands on the gun
+            // (user 2026-11-27), in the ammo panel's plane.
+            { "Health HUD with two hands", RowKind::Choice, nullptr, nullptr, &bmvr::g_AmmoHudHealthSide, 1.f, 0.f, 3.f, "Above ammo|Left of ammo|Right of ammo|Below ammo" },
+            { "Health HUD gap", RowKind::Number, nullptr, nullptr, &bmvr::g_AmmoHudHealthGap, 0.05f, -1.f, 2.f, "%+.2f" },
+            // Main + pause menu panel tuning (user 2026-11-24: whole section dev-only).
+            { "GAME MENUS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Distance", RowKind::Number, "MenuForwardMeters", nullptr, &bmvr::g_MenuForwardMeters, 0.1f, 0.5f, 3.f, "%.1f m" },
+            { "Size", RowKind::Number, "MenuWidthMeters", nullptr, &bmvr::g_MenuWidthMeters, 0.1f, 0.6f, 3.f, "%.1f m" },
+            { "Height", RowKind::Number, "MenuHeightOffsetMeters", nullptr, &bmvr::g_MenuHeightOffsetMeters, 0.05f, -0.4f, 0.4f, "%+.2f m" },
+            { "Pointer smoothing", RowKind::Number, "MenuCursorSmoothSec", nullptr, &bmvr::g_MenuCursorSmoothSec, 0.01f, 0.02f, 0.3f, "%.2f s" },
+            // User 2026-12-08: main menu background map on its own bigger quad behind the
+            // menu (new game UI). Saved: the panel is not up in the main menu.
+            { "Main menu: background map size", RowKind::Choice, "MenuBackgroundSize", nullptr, &bmvr::g_MenuBackgroundSize, 1.f, 0.f, 3.f, "Off|1.5x|2x|3x" },
+            // User 2026-12-08: the game's ~0.74 menu backdrop hid too much of the map.
+            { "Main menu: backdrop opacity", RowKind::Number, "MenuBackdropOpacity", nullptr, &bmvr::g_MenuBackdropOpacity, 0.05f, 0.f, 1.f, "%.2f" },
+            { "HANDS", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "GLOVES", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Gloves are always built from the installed game's own first-person arms.
+            { "Hand size", RowKind::Number, "VrHandsBlackMesaScale", nullptr, &bmvr::g_VrHandsBlackMesaScale, 0.05f, 0.4f, 1.5f, "%.2f" },
+            { "Gun's own right hand", RowKind::Toggle, "VrGunRightHand", &bmvr::g_VrGunRightHand, nullptr, 0, 0, 0, nullptr },
+            // User 2026-12-02: the glove overlay is shaded unlike the gun's own hands.
+            { "Off hand drawn by the game", RowKind::Toggle, "VrEngineOffHand", &bmvr::g_EngineOffHand, nullptr, 0, 0, 0, nullptr },
+            { "Hand roll (thumb up)", RowKind::Number, "VrHandsRollDeg", nullptr, &bmvr::g_VrHandsRollDeg, 5.f, -135.f, 135.f, "%+.0f\xB0" },
+            // Satchel hands (user 2026-12-14: tune the bag hold and the detonator hand in the headset).
+            // Bag: fist curl, top depth in the fist, then turn/roll/spin about the left controller and
+            // in/up/side (hooks.cpp SatchelBagToLeftHand). Detonator: trim on top of the palm match.
+            { "SATCHEL HANDS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Bag hand: finger curl", RowKind::Number, "SatchelGripCurl", nullptr, &bmvr::g_SatchelGripCurl, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Bag: top into the fist", RowKind::Number, "SatchelBagDepth", nullptr, &bmvr::g_SatchelBagDepth, 0.5f, -5.f, 8.f, "%+.1f" },
+            { "Bag: tip toward / away", RowKind::Number, "SatchelBagTurn", nullptr, &bmvr::g_SatchelBagTurn, 5.f, -180.f, 180.f, "%+.0f\xB0" },
+            { "Bag: roll", RowKind::Number, "SatchelBagRoll", nullptr, &bmvr::g_SatchelBagRoll, 5.f, -180.f, 180.f, "%+.0f\xB0" },
+            { "Bag: spin", RowKind::Number, "SatchelBagSpin", nullptr, &bmvr::g_SatchelBagSpin, 5.f, -180.f, 180.f, "%+.0f\xB0" },
+            { "Bag: in (toward the fist)", RowKind::Number, "SatchelBagIn", nullptr, &bmvr::g_SatchelBagInCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
+            { "Bag: up", RowKind::Number, "SatchelBagUp", nullptr, &bmvr::g_SatchelBagUpCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
+            { "Bag: right", RowKind::Number, "SatchelBagSide", nullptr, &bmvr::g_SatchelBagSideCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
+            { "Bag hand: thumb curl (vs fingers)", RowKind::Number, "SatchelThumbCurl", nullptr, &bmvr::g_SatchelThumbCurl, 0.05f, -1.f, 1.f, "%+.2f" },
+            { "Bag hand: thumb in/out", RowKind::Number, "SatchelThumbSwing", nullptr, &bmvr::g_SatchelThumbSwing, 5.f, -60.f, 60.f, "%+.0f\xB0" },
+            { "Detonator hand: forward", RowKind::Number, "SatchelRadioFwd", nullptr, &bmvr::g_SatchelRadioFwdCm, 0.5f, -15.f, 15.f, "%+.1f cm" },
+            { "Detonator hand: right", RowKind::Number, "SatchelRadioSide", nullptr, &bmvr::g_SatchelRadioSideCm, 0.5f, -15.f, 15.f, "%+.1f cm" },
+            { "Detonator hand: up", RowKind::Number, "SatchelRadioUp", nullptr, &bmvr::g_SatchelRadioUpCm, 0.5f, -15.f, 15.f, "%+.1f cm" },
+            // RPG rocket held through the left fist (user 2026-12-14: re-added to retune; rows were
+            // removed 2026-11-24). Turn/roll/spin about the left controller's right/forward/up axes,
+            // round the rocket's own centre; forward/up/right move the rocket (hooks.cpp, VrClipHandRpg).
+            { "RPG ROCKET IN THE HAND", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Rocket hand: finger curl", RowKind::Number, "RpgFistCurl", nullptr, &bmvr::g_RpgFistCurl, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Rocket hand: thumb curl (vs fingers)", RowKind::Number, "RpgThumbCurl", nullptr, &bmvr::g_RpgThumbCurl, 0.05f, -1.f, 1.f, "%+.2f" },
+            { "Rocket hand: thumb in/out", RowKind::Number, "RpgThumbSwing", nullptr, &bmvr::g_RpgThumbSwing, 5.f, -60.f, 60.f, "%+.0f\xB0" },
+            { "Rocket: out of the palm", RowKind::Number, "RpgFistOut", nullptr, &bmvr::g_RpgFistOutCm, 0.5f, -5.f, 10.f, "%+.1f cm" },
+            { "Rocket: tip toward / away", RowKind::Number, "RpgHandTurn", nullptr, &bmvr::g_RpgHandTurn, 5.f, -180.f, 180.f, "%+.0f\xB0" },
+            { "Rocket: roll", RowKind::Number, "RpgHandRoll", nullptr, &bmvr::g_RpgHandRoll, 5.f, -180.f, 180.f, "%+.0f\xB0" },
+            { "Rocket: spin", RowKind::Number, "RpgHandSpin", nullptr, &bmvr::g_RpgHandSpin, 5.f, -180.f, 180.f, "%+.0f\xB0" },
+            { "Rocket: forward", RowKind::Number, "RpgHandFwd", nullptr, &bmvr::g_RpgHandFwdCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
+            { "Rocket: up", RowKind::Number, "RpgHandUp", nullptr, &bmvr::g_RpgHandUpCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
+            { "Rocket: right", RowKind::Number, "RpgHandSide", nullptr, &bmvr::g_RpgHandSideCm, 0.5f, -30.f, 30.f, "%+.1f cm" },
             // G-Man gesture (grip while he is in view); "Force gesture" shows it anywhere.
             // Middle finger rows = the push-button finger model (straighten, then per joint).
             { "G-MAN GESTURE TUNING", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
@@ -1136,11 +1173,29 @@ namespace
             { "Gesture fingers: fold", RowKind::Number, "VrGmanFoldCurl", nullptr, &bmvr::g_VrGmanFoldCurl, 0.05f, 0.f, 1.f, "%.2f" },
             { "Gesture thumb: curl", RowKind::Number, "VrGmanThumbCurl", nullptr, &bmvr::g_VrGmanThumbCurl, 0.05f, 0.f, 2.f, "%.2f" },
             { "Gesture thumb: across", RowKind::Number, "VrGmanThumbSwingDeg", nullptr, &bmvr::g_VrGmanThumbSwingDeg, 2.f, -45.f, 90.f, "%.0f\xB0" },
+            { "EFFECTS", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "LENS FLARES", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Fade out at angle", RowKind::Number, "FlareFadeAngle", nullptr, &bmvr::g_FlareFadeAngle, 5.f, 0.f, 90.f, "%.0f\xB0" },
+            { "Strength on the light", RowKind::Number, "FlareLightScale", nullptr, &bmvr::g_FlareLightScale, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Large round haze", RowKind::Number, "FlareHazeScale", nullptr, &bmvr::g_FlareHazeScale, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Haze from size", RowKind::Number, "FlareHazeMinSize", nullptr, &bmvr::g_FlareHazeMinSize, 0.05f, 0.05f, 4.f, "%.2f" },
+            { "Ghosts away from light", RowKind::Number, "FlareGhostScale", nullptr, &bmvr::g_FlareGhostScale, 0.05f, 0.f, 1.f, "%.2f" },
+            { "Reset flare values", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "flare_default" },
+            { "LIGHT GLOWS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Glow smoothing", RowKind::Number, "GlowSmooth", nullptr, &bmvr::g_GlowSmooth, 0.05f, 0.f, 0.5f, "%.2f s" },
+            { "Dark when hidden after", RowKind::Number, "GlowHideMs", nullptr, &bmvr::g_GlowHideMs, 10.f, 0.f, 500.f, "%.0f ms" },
+            { "Reset glow values", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "glow_default" },
             // bmvr_* fixes and tests (on/off for A/B) by subject; rows without a key are
             // not saved: a restart brings back the defaults. No forced column break here
             // (user 2026-12-08: the tuning sections had grown the left column and with it
             // every tab): the tab splits at the heading that best halves it.
             { "GLOWS & FLARES", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // User 2026-12-23 (BetterVR 1.0.3's idea): sprites that swing when looking around.
+            { "Smoke faces you", RowKind::Toggle, "SpriteFace", &bmvr::g_SpriteFace, nullptr, 0, 0, 0, nullptr },
+            { "Smoke faces you from", RowKind::Number, "SpriteFaceFrom", nullptr, &bmvr::g_SpriteFaceFrom, 4.f, 4.f, 200.f, "%.0f u" },
+            { "Light glows face", RowKind::Choice, "GlowFaceMode", nullptr, &bmvr::g_GlowFaceMode, 1.f, 0.f, 1.f, "Each eye|Between the eyes" },
+            // User 2026-12-23: monitors flicker far more in the headset than on a desktop. 1 = the game's own.
+            { "Monitor flicker", RowKind::Number, "ScreenFlicker", nullptr, &bmvr::g_ScreenFlicker, 0.1f, 0.f, 1.f, "%.1fx" },
             { "Glow queries per eye", RowKind::Toggle, nullptr, &bmvr::g_PixelVisPerEye, nullptr, 0, 0, 0, nullptr },
             { "Glow through objects fix", RowKind::Toggle, nullptr, &bmvr::g_GlowCountDepthFix, nullptr, 0, 0, 0, nullptr },
             { "Flares on each eye's axis", RowKind::Toggle, nullptr, &bmvr::g_FlareEyeAxis, nullptr, 0, 0, 0, nullptr },
@@ -1184,9 +1239,51 @@ namespace
             { "Light shadows: once per frame", RowKind::Toggle, "ShadowsOncePerFrame", &bmvr::g_ShadowsOncePerFrame, nullptr, 0, 0, 0, nullptr },
             { "Post copies: swap, no copy", RowKind::Toggle, "PostCopySwap", &bmvr::g_PostCopySwap, nullptr, 0, 0, 0, nullptr },
             { "World model leak fix", RowKind::Toggle, "WorldModelFix", &bmvr::g_WorldModelFix, nullptr, 0, 0, 0, nullptr },
+            // The game's terrain blend cvars, read live (user 2026-12-16). minimal_mode and
+            // fast_normals are archived by the game and also set by its video menu; single_bump
+            // reloads materials, the overrides (-1 = follow the video options) force a mat_reload
+            // (minimal_mode_override mid-map broke the ground, 2026-11-30).
+            { "TERRAIN BLEND (GAME CVARS)", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "r_4way_minimal_mode", RowKind::Choice, "cvar:r_4way_minimal_mode", nullptr, &g_Eng4WayMinimal, 1.f, 0.f, 2.f, "0: full|1: cheap G-buffer|2: cheap both" },
+            { "r_4way_force_single_bump", RowKind::Choice, "cvar:r_4way_force_single_bump", nullptr, &g_Eng4WaySingleBump, 1.f, 0.f, 1.f, "0: off|1: on" },
+            { "r_4way_use_fast_normals", RowKind::Choice, "cvar:r_4way_use_fast_normals", nullptr, &g_Eng4WayFastNormals, 1.f, 0.f, 1.f, "0: off|1: on" },
+            { "r_4way_minimal_mode_override", RowKind::Choice, "cvar:r_4way_minimal_mode_override", nullptr, &g_Eng4WayMinimalOverride, 1.f, -1.f, 2.f, "-1: auto|0: full|1: cheap G-buffer|2: cheap both" },
+            { "r_4way_use_fast_normals_override", RowKind::Choice, "cvar:r_4way_use_fast_normals_override", nullptr, &g_Eng4WayFastNormalsOverride, 1.f, -1.f, 1.f, "-1: auto|0: off|1: on" },
+            { "HAPTICS, BODY", RowKind::SubTab, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            // Every row of this tab back to its built-in default (logs, A/B fixes, tests, engine rows;
+            // god/noclip/notarget off). "Show developer rows" stays as it is.
+            // Engine cvars: "cvar:" keys go to the console on the game thread
+            // (never saved); the shown value is read back while the panel is open.
+            // User 2026-12-14: what the PSVR2 through SteamVR does with haptic frequency, short
+            // lengths and strength, before the haptics are rebalanced (docs/plans in the dev
+            // workspace: haptics inventory). Buttons send straight to the helper (no 45 ms floor);
+            // steps play every 0.9 s, each step in the status row and bmvr_log "Haptic test".
+            // Not saved.
+            // Every buzz comes from one table (src/vr_haptics.cpp); these scale a whole category
+            // (user 2026-12-14: tune the balance in the headset). Saved.
+            { "HAPTIC STRENGTH", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Weapons (shots, crowbar, detonator)", RowKind::Number, "HapticScaleWeapons", nullptr, &bmvr::g_HapticScale[0], 0.1f, 0.f, 2.f, "%.1fx" },
+            { "Reloading", RowKind::Number, "HapticScaleReload", nullptr, &bmvr::g_HapticScale[1], 0.1f, 0.f, 2.f, "%.1fx" },
+            { "World (walls, valves, ladders)", RowKind::Number, "HapticScaleWorld", nullptr, &bmvr::g_HapticScale[2], 0.1f, 0.f, 2.f, "%.1fx" },
+            { "Menus, buttons, body zones", RowKind::Number, "HapticScaleUi", nullptr, &bmvr::g_HapticScale[3], 0.1f, 0.f, 2.f, "%.1fx" },
+            { "Crowbar hit: ringing after", RowKind::Toggle, "CrowbarRing", &bmvr::g_CrowbarRing, nullptr, 0, 0, 0, nullptr },
+            { "Crowbar hit: frequency", RowKind::Number, "CrowbarHitHz", nullptr, &bmvr::g_CrowbarHitHz, 5.f, 40.f, 160.f, "%.0f Hz" },
+            { "HAPTIC TEST", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "Test hand", RowKind::Choice, nullptr, nullptr, &bmvr::g_HapticTestHand, 1.f, 0.f, 2.f, "Right|Left|Both" },
+            { "Test frequency (0: default)", RowKind::Number, nullptr, nullptr, &bmvr::g_HapticTestFreq, 10.f, 0.f, 1000.f, "%.0f Hz" },
+            { "Test strength", RowKind::Number, nullptr, nullptr, &bmvr::g_HapticTestAmp, 0.05f, 0.05f, 1.f, "%.2f" },
+            { "Test length", RowKind::Number, nullptr, nullptr, &bmvr::g_HapticTestMs, 5.f, 5.f, 500.f, "%.0f ms" },
+            // Right above the buttons: "3/10: 0.30, 160 Hz, 45 ms" per step, then "DONE (10 of 10)".
+            { "Playing", RowKind::Info, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test" },
+            { "Buzz once", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test0" },
+            { "Buzz, then a shotgun shot", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test1" },
+            { "Strength steps 0.1 to 1.0", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test2" },
+            { "Length steps 5 to 200 ms", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test3" },
+            { "Frequency steps default, 40 to 1000 Hz", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "haptic_test4" },
             { "TRACKING, HANDS & HUD", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Hands + laser per-frame snapshot", RowKind::Toggle, nullptr, &bmvr::g_McHandSnapshot, nullptr, 0, 0, 0, nullptr },
             { "Pump stroke at the controller", RowKind::Toggle, nullptr, &bmvr::g_PumpStrokeAtController, nullptr, 0, 0, 0, nullptr },
+            { "Hands, gun, body seen in water", RowKind::Toggle, "HeldInWater", &bmvr::g_HeldInWater, nullptr, 0, 0, 0, nullptr },
             // Test (user 2026-12-08): wet, shiny blood over the game's own on the gloves and guns.
             { "Wet blood on hands and guns (test)", RowKind::Toggle, "WetBlood", &bmvr::g_WetBlood, nullptr, 0, 0, 0, nullptr },
             // User 2026-12-01 (Blue Shift gun hand ended in a long open "stick"): forearm
@@ -1199,25 +1296,27 @@ namespace
             { "Head hold: angle", RowKind::Number, "PoseHoldDeg", nullptr, &bmvr::g_PoseHoldDeg, 0.02f, 0.f, 1.f, "%.2f\xB0" },
             { "Head hold: distance", RowKind::Number, "PoseHoldMm", nullptr, &bmvr::g_PoseHoldMm, 0.5f, 0.f, 20.f, "%.1f mm" },
             { "Freeze head pose", RowKind::Toggle, nullptr, &bmvr::g_FreezeHead, nullptr, 0, 0, 0, nullptr },
+            // The player body (hevr_render.h), experimental, by Z!LEX. All off with the first row off.
+            { "HEVR PLAYER BODY", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
+            { "HEVR body (experimental)", RowKind::Toggle, "HevrNativeBody", &bmvr::g_HevrNativeBody, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: follows the headset (roomscale)", RowKind::Toggle, "HevrBodyTracking", &bmvr::g_HevrBodyTracking, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: suit model", RowKind::Choice, "HevrSuitModel", nullptr, &bmvr::g_HevrSuitModel, 1.f, 0.f, 1.f, "Gordon|Multiplayer" },
+            { "HEVR body backset", RowKind::Number, "HevrBodyBackset", nullptr, &bmvr::g_HevrBodyBackset, .5f, -12.f, 24.f, "%+.1f HU" },
+            { "HEVR body to the side", RowKind::Number, "HevrBodySide", nullptr, &bmvr::g_HevrBodySide, .5f, -12.f, 12.f, "%+.1f HU" },
+            { "HEVR: arms", RowKind::Toggle, "HevrShowArms", &bmvr::g_HevrShowArms, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: arms stretch", RowKind::Toggle, "HevrStretch", &bmvr::g_HevrStretch, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: shoulders reach along", RowKind::Toggle, "HevrAdaptiveReach", &bmvr::g_HevrAdaptiveReach, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: hide chest when crouched", RowKind::Toggle, "HevrChestClearance", &bmvr::g_HevrChestClearance, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: chest in the air", RowKind::Toggle, "HevrShowChestInAir", &bmvr::g_HevrShowChestInAir, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: the game's walk animation", RowKind::Toggle, "HevrLegacyWalking", &bmvr::g_HevrLegacyWalking, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: native stock motion", RowKind::Toggle, "HevrBank", &bmvr::g_HevrBank, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: tiptoe (stock motion)", RowKind::Toggle, "HevrTiptoe", &bmvr::g_HevrTiptoe, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: blood and acid stains", RowKind::Toggle, "HevrStains", &bmvr::g_HevrStains, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: death gibs (factory pending)", RowKind::Toggle, "HevrGibs", &bmvr::g_HevrGibs, nullptr, 0, 0, 0, nullptr },
+            { "HEVR: gib diagnostics", RowKind::Toggle, "HevrGibDiagnostics", &bmvr::g_HevrGibDiagnostics, nullptr, 0, 0, 0, nullptr },
             // Report 2026-12-06 (roomscale sluggish/nauseating vs HL2VR): off = old follow.
             { "ROOMSCALE", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             { "Body keeps up, view held only at walls", RowKind::Toggle, nullptr, &bmvr::g_RoomscaleKeepUp, nullptr, 0, 0, 0, nullptr },
-            // User 2026-12-06: low ready = both hands down, muzzle diagonally down past the
-            // off-side foot; raise quicker. Long guns only (pistols keep their pose). Not saved.
-            { "GUN LOWERING AT WALLS", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
-            { "Raise speed", RowKind::Number, nullptr, nullptr, &bmvr::g_GunRaisePerSec, 0.5f, 0.5f, 20.f, "%.1f /s" },
-            { "Long guns: hands down", RowKind::Number, nullptr, nullptr, &bmvr::g_GunLowerDropCm, 2.f, 0.f, 50.f, "%.0f cm" },
-            { "Long guns: muzzle down", RowKind::Number, nullptr, nullptr, &bmvr::g_GunLowerDownDeg, 5.f, 10.f, 85.f, "%.0f\xB0" },
-            { "Long guns: muzzle to off side", RowKind::Number, nullptr, nullptr, &bmvr::g_GunLowerInDeg, 5.f, 0.f, 80.f, "%.0f\xB0" },
-            // User 2026-12-06: tau/gluon two-handed felt smoothed. Off = support hand turns the gun (old,
-            // default until headset-tested); saved.
-            { "Tau/gluon: gun hand aims", RowKind::Toggle, "XenHandleGunHandAims", &bmvr::g_XenHandleGunHandAims, nullptr, 0, 0, 0, nullptr },
-            // User 2026-12-19: both controllers' rotations turn the gun, as a rigid handle held in two
-            // hands (no short lever). Overrides "gun hand aims"; share = support hand's weight.
-            { "Tau/gluon: hold like one rigid object", RowKind::Toggle, "XenHandleRigid", &bmvr::g_XenHandleRigid, nullptr, 0, 0, 0, nullptr },
-            // With it on: 0 = the support hand does nothing, 1 = all its swing (= off).
-            // Rigid hold: the support hand's weight in the blend (0.5 = both alike).
-            { "Tau/gluon: support hand share", RowKind::Number, "XenHandleSupportShare", nullptr, &bmvr::g_XenHandleSupportShare, 0.1f, 0.f, 1.f, "%.1f" },
             { "GRAB ZONES: FOLLOW YOUR BODY", RowKind::DevSection, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // Shoulder / hip / pouch zones turn with an estimated body direction
             // instead of the head (VR::UpdateBodyFrame).
@@ -1233,6 +1332,8 @@ namespace
             { "Close", RowKind::Close, nullptr, nullptr, nullptr, 0, 0, 0, nullptr },
             // In the bottom bar, far left: resets the tab shown (second click confirms).
             { "Reset tab", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "tab_default" },
+            // Title bar, right (developer rows on): the section of what is or was last in the hands.
+            { "Tune held item", RowKind::Button, nullptr, nullptr, nullptr, 0, 0, 0, "tune_held" },
         };
         return rows;
     }
@@ -1249,17 +1350,16 @@ namespace
             "PickupCarryGlow",   // user 2026-12-15: not for players
             "ControlsPicture", "DamageFlashStrength", "VrHandsBlackMesaScale", "VrGunRightHand", "VrEngineOffHand", "VrHandsRollDeg",
             "HandHudUp", "HandHudForward", "HandHudSide", "HandHudTilt", "HandHudRoll",
-            "ScopeRaiseMeters", "ScopeGunSmoothSec", "ScopeMotionSmoothing", "ScopeMotionSmoothingStrength", "VirtualStock", "VirtualStockXen", "HevrNativeBody", "HevrBodyBackset", "ThrowStroke", "MountedGunGain", "LastShotHapticStrength", "DryFireHapticStrength", "VrClipHandPose", "VrClipHandSnap",
-            "VrCrosshairScale", "VrAimDotWorld", "VrAimDotWorldGlow", "VrAimDotWorldGlowSize", "VrAimDotWorldContrast", "VrAimDotWorldSolid", "VrLaserWidth", "FlashlightPitchOffset", "FlashlightYawOffset", "FlashlightHandAheadCm", "OffhandGunCollision", "XenHandleGunHandAims", "XenHandleRigid", "XenHandleSupportShare", "StopBrake", "ValveUseButton", "ValveHandTurnDeg", "ButtonFingerStraight", "ButtonThumbCurl", "ButtonPressDepth", "ButtonFingerBaseBend", "ButtonFingerBaseSide", "ButtonFingerBaseTwist", "ButtonFingerMidBend", "ButtonFingerMidSide", "ButtonFingerMidTwist", "ButtonFingerTipBend", "ButtonFingerTipSide", "ButtonFingerTipTwist", "ButtonFlatStraight", "ButtonFlatBend", "ButtonFlatSpread", "ButtonFlatThumbCurl", "ButtonFlatThumbSwing", "ButtonPalmFwd", "ButtonPalmSide", "ButtonPalmUp", "ButtonPalmRadius", "ButtonSlamSpeed", "VentSmashSpeed", "VentSmashDamage", "PhysicalXenLevers", "XenLeverLength", "XenLeverGain",
+            "ScopeRaiseMeters", "ScopeGunSmoothSec", "ScopeMotionSmoothing", "ScopeMotionSmoothingStrength", "VirtualStock", "VirtualStockXen", "ThrowStroke", "LastShotHapticStrength", "DryFireHapticStrength", "VrClipHandPose", "VrClipHandSnap",
+            "VrCrosshairScale", "VrAimDotWorld", "VrAimDotWorldGlow", "VrAimDotWorldGlowSize", "VrAimDotWorldContrast", "VrAimDotWorldSolid", "VrLaserWidth", "VrBeamWorld", "VrLaserUnderWater", "VrLaserFog", "VrBeamWorldCore", "VrBeamWorldGlow", "VrBeamWorldGlowSize", "VrBeamWorldHaze", "VrBeamWorldHazeCm", "VrBeamWorldDust", "VrBeamWorldDustSize", "VrBeamWorldDustLight", "VrBeamWorldDrift", "OffhandGunCollision", "XenHandleGunHandAims", "XenHandleRigid", "XenHandleSupportShare", "StopBrake", "ValveUseButton", "ValveHandTurnDeg", "ButtonFingerStraight", "ButtonThumbCurl", "ButtonPressDepth", "ButtonFingerBaseBend", "ButtonFingerBaseSide", "ButtonFingerBaseTwist", "ButtonFingerMidBend", "ButtonFingerMidSide", "ButtonFingerMidTwist", "ButtonFingerTipBend", "ButtonFingerTipSide", "ButtonFingerTipTwist", "ButtonFlatStraight", "ButtonFlatBend", "ButtonFlatSpread", "ButtonFlatThumbCurl", "ButtonFlatThumbSwing", "ButtonPalmFwd", "ButtonPalmSide", "ButtonPalmUp", "ButtonPalmRadius", "ButtonSlamSpeed", "VentSmashSpeed", "VentSmashDamage", "PropSmashSpeed", "PropSmashThrowSpeed", "PropSmashLightSpeed", "XenLeverLength", "XenLeverBump", "XenLeverGrab", "XenLeverTipCm",
             "RoomscaleCloserGapCm", "RoomscaleCloserPlainGapCm", "RoomscaleCloserUseM",
-            "PropBodySlim",   // user 2026-12-22: developer toggle, off
+            "PropBodySlim",   // developer toggle, on (user 2026-12-24)
             "RoomscaleLeanCm",   // lean distance: developer tuning (2026-12-21)
-            "PhysicalDoors",   // user 2026-12-20: developer toggle, off, hidden from players
             "LadderPullOver",  // user 2026-12-20: developer row, off; shown to a player who turned it on (DevRowShownChanged)
-            "PhysicalTramLever", "TramHoldRider",
-            "DoorUseButton", "DoorPushHand", "DoorPushGun", "DoorPushBody", "DoorPushGapHu", "DoorBodyGapHu", "DoorFriction", "DoorDrag", "DoorMaxSpeed", "DoorBarKick", "DoorThrow", "DoorHandSmash",
+            "PhysicalTramLever", "TramHoldRider", "TramEaseTurn",
+            "DoorPushHand", "DoorPushGun", "DoorPushBody", "DoorPushGapHu", "DoorBodyGapHu", "DoorFriction", "DoorDrag", "DoorMaxSpeed", "DoorBarKick", "DoorThrow", "DoorHandSmash",
             "ValveTuneRimOutCm", "ValveTuneTowardCm", "ValveTuneKnucklesCm", "ValveTuneWristCm", "ValveTuneRollDeg", "ValveTuneTiltDeg", "ValveTuneCurl", "ValveTuneThumbCurl", "ValveTuneThumbSwingDeg",
-            "ThrowByWeight", "ThrowBreaksCrates", "ThrowCrateEnergyScale", "CarryCrateEnergyScale", "CrateRearmFirstImpact", "LetGoPassesHands", "CarryFlareScale", "CarryFlareTilt", "CarryFlareSideTilt", "CarryFlareGrip", "CarryFlareForward", "CarryFlareUp", "CarryFlareLeft", "CarryFlareFingerCurl", "CarryFlareIndexCurl", "CarryFlareThumbCurl", "CarryFlareThumbSwing",
+            "ThrowByWeight", "ThrowBreaksCrates", "ThrowCrateEnergyScale", "CarryCrateEnergyScale", "CrateRearmFirstImpact", "LetGoPassesHands", "CarryFitHands",
             "McDupSkip", "HandoffThread", "HelperReadWaitMs", "HelperWaitStopsEarly", "HelperPhaseMode", "MsaaParticles1x", "FxaaSubpixel", "FxaaEdgeThreshold", "FxaaEdgeThresholdMin",
             "EnvmapScaleWorld", "EnvmapScaleModels", "LodBias",
             "FlareFadeAngle", "FlareLightScale", "FlareHazeScale", "FlareHazeMinSize", "FlareGhostScale", "flare_default",
@@ -1278,12 +1378,43 @@ namespace
         return false;
     }
 
+    // Row i starts a page: a Tab, or a SubTab that is not the first of its tab.
+    bool PageStart(size_t i)
+    {
+        const auto& rows = Rows();
+        return rows[i].kind == RowKind::Tab
+            || (rows[i].kind == RowKind::SubTab && i > 0 && rows[i - 1].kind != RowKind::Tab);
+    }
+    int PageOf(int row)
+    {
+        int p = -1;
+        for (int i = 0; i <= row && i < static_cast<int>(Rows().size()); ++i)
+            p += PageStart(i) ? 1 : 0;
+        return p;
+    }
+    // First page of the tab that page `page` belongs to.
+    int TabPage(int page)
+    {
+        const auto& rows = Rows();
+        int p = -1, base = 0;
+        for (size_t i = 0; i < rows.size(); ++i)
+        {
+            if (!PageStart(i))
+                continue;
+            if (++p > page)
+                break;
+            if (rows[i].kind == RowKind::Tab)
+                base = p;
+        }
+        return base;
+    }
+
     int PictureAreaHeight(int hand);
     // GESTURES tab figure (PaintGestureFigure): its row height, the slot row
     // under a texture point (px absolute, ly from the row top), and the grab
     // zones a hand is in now (bit z = left hand, bit 8 + z = right hand; set
     // by VR::DrawSettingsPanel while the tab shows, lights the zone up).
-    constexpr int kGestureFigureH = 990;
+    constexpr int kGestureFigureH = 1050;
     int GestureFigureHit(bool rightSide, int px, int ly);
     bool IsGestureSlotRow(const Row& r);
     unsigned g_GestureHot = 0;
@@ -1309,9 +1440,11 @@ namespace
     std::atomic<int> g_Wiz{ -1 };
     // GUNS page: no style is highlighted until the player picks one (user 2026-12-22:
     // let them choose, no default). On the first start Next waits for the pick; "Run
-    // setup again" may keep the style it has.
+    // setup again" may keep the style it has, and so may a player who already has settings of
+    // their own when the wizard comes back by itself (user 2026-12-24: had to give up their mix).
     std::atomic<bool> g_WizGunPicked{ false };
-    bool WizNeedsGunPick() { return g_Wiz == 3 && !g_WizGunPicked && !bmvr::g_VrWelcomeSeen; }   // 3 = kWizGuns
+    std::atomic<bool> g_WizOwnStyle{ false };   // set by OpenSetupWizard
+    bool WizNeedsGunPick() { return g_Wiz == 3 && !g_WizGunPicked && !g_WizOwnStyle && !bmvr::g_VrWelcomeSeen; }   // 3 = kWizGuns
 
     // Left/right swapped in a label (left-handed mode: the gesture slots and
     // controller headings are by role, the words by side).
@@ -1465,7 +1598,7 @@ namespace
     // the right edge, in "wings" of the panel texture), so the panel keeps its
     // size. Inside, one card per button; a line runs from each card out of the
     // panel to its button. Card lines are the hand's Bind rows (same picker).
-    constexpr int kPicW = 460, kPicH = 760;
+    constexpr int kPicW = bmvr::ctlmodel::kPictureW, kPicH = bmvr::ctlmodel::kPictureH;
     constexpr int kWingPx = kPicW + 40;
     constexpr int kCardX0 = 40, kCardW = kColW - 80, kCardHeadPx = 38, kCardLinePx = 46, kCardGap = 10;
 
@@ -1557,17 +1690,10 @@ namespace
                 if (BindRowHidden(r))
                     continue;
                 const BindRowSpec b = ParseBindRow(r);
-                int part = bmvr::ctlmodel::kStick;
+                int part = bmvr::ctlmodel::PartOf(g_PanelFamily, hand, b.input);
                 std::string caption;
                 switch (b.input)
                 {
-                case bmvr::BindInput::Trigger: part = bmvr::ctlmodel::kTrigger; break;
-                case bmvr::BindInput::Grip: part = bmvr::ctlmodel::kGrip; break;
-                case bmvr::BindInput::Face1: part = bmvr::ctlmodel::kFace1; break;
-                case bmvr::BindInput::Face2: part = bmvr::ctlmodel::kFace2; break;
-                case bmvr::BindInput::Face3: part = bmvr::ctlmodel::kFace3; break;
-                case bmvr::BindInput::Face4: part = bmvr::ctlmodel::kFace4; break;
-                case bmvr::BindInput::Bumper: part = bmvr::ctlmodel::kBumper; break;
                 case bmvr::BindInput::StickClick: caption = "Click"; break;
                 case bmvr::BindInput::StickUp: caption = "Up"; break;
                 case bmvr::BindInput::StickDown: caption = "Down"; break;
@@ -1580,7 +1706,6 @@ namespace
                         || b.input == bmvr::BindInput::Face3 || b.input == bmvr::BindInput::Face4);
                 if (dpad)
                 {
-                    part = bmvr::ctlmodel::kFace1;
                     caption = b.input == bmvr::BindInput::Face1 ? "Down" : b.input == bmvr::BindInput::Face2 ? "Right"
                         : b.input == bmvr::BindInput::Face3 ? "Left" : "Up";
                 }
@@ -1632,7 +1757,7 @@ namespace
             // steadies the gun and has the action zones, the gun hand the weapon zones.
             const bool offHand = hand == (bmvr::g_LeftHanded ? 1 : 0);
             std::string grab = offHand ? "Gun with two hands" : "";
-            if (bmvr::g_PhysicalLadders)
+            if (bmvr::LaddersByHand())
                 grab += grab.empty() ? "Ladders" : ", ladders";
             if (!grab.empty())
                 fixedLine("Grab", grab);
@@ -1855,7 +1980,7 @@ namespace
             const RowKind k = rows[j].kind;
             if (k == RowKind::DevSection)
                 return true;
-            if (k == RowKind::Section || k == RowKind::Tab || k == RowKind::Close)
+            if (k == RowKind::Section || k == RowKind::Tab || k == RowKind::SubTab || k == RowKind::Close)
                 return false;
         }
         return false;
@@ -1883,8 +2008,8 @@ namespace
         if (PanelNoDevTest())
             return false;
         const auto& rows = Rows();
-        // A tuned HEVR fit is private to the developer panel, even when changed.
-        if (rows[i].f == &bmvr::g_HevrBodyBackset)
+        // The HEVR body's options stay developer rows, even when changed; its on/off row shows like any other.
+        if (rows[i].key && std::strncmp(rows[i].key, "Hevr", 4) == 0 && rows[i].b != &bmvr::g_HevrNativeBody)
             return false;
         if (g_DevShownSticky.size() != rows.size())
             g_DevShownSticky.assign(rows.size(), 0);
@@ -1930,7 +2055,7 @@ namespace
         std::vector<Row>& rows = Rows();
         size_t i = 0;
         for (int t = -1; i < rows.size(); ++i)
-            if (rows[i].kind == RowKind::Tab && ++t == tab)
+            if (PageStart(i) && ++t == tab)
                 break;
         if (i >= rows.size())
             return 0;
@@ -1938,7 +2063,7 @@ namespace
         std::vector<std::string> toggles, cvars;
         int changed = 0;
         bool binds = false;
-        for (++i; i < rows.size() && rows[i].kind != RowKind::Tab && rows[i].kind != RowKind::Close; ++i)
+        for (++i; i < rows.size() && !PageStart(i) && rows[i].kind != RowKind::Close; ++i)
         {
             Row& r = rows[i];
             if (DevRowHidden(i))
@@ -2156,7 +2281,7 @@ namespace
               // Stacked (user 2026-12-08): Arcade = every row off, Casual = physical .. reload guides,
               // Simulation = all of them (easy catch off = "precise fit" on) except two shells at once
               // (user 2026-12-12: one shell per push; a full tube + pump holds 9) and lost rounds
-              // (user 2026-12-15: "Ejected rounds are lost" is off in every preset, players turn it on). Simulation's aim marker:
+              // (user 2026-12-15: "Ejected magazines are lost" is off in every preset, players turn it on). Simulation's aim marker:
               // guns without sights (was off). Recoil moved to Gun feel (plan bmvr-gun-feel,
               // 2026-12-14); a kept Custom copy's VrRecoil is skipped (unknown key).
               //                physical discard 2shells slidein easy guides grabany +1  aim
@@ -2433,7 +2558,8 @@ namespace
     {
         std::vector<int> tab, col, top, x0, x1;   // tab -1 = shown on every tab, -2 = hidden
         std::vector<int> folded;                  // per heading: rows folded away (0 = open)
-        int tabCount = 0;
+        int tabCount = 0;             // pages (PageStart)
+        std::vector<char> subBar;     // per page: its tab shows the subtab bar
         int closeTop = 0;   // of the tab shown (GetLayout sets it per tab)
         int bottom = 0;
         std::vector<int> tabContent;  // content bottom per tab
@@ -2451,9 +2577,13 @@ namespace
         out.x1.assign(n, 0);
         out.folded.assign(n, 0);
         std::vector<int> tabRows;
+        int mainTabs = 0;
         for (int i = 0; i < n; ++i)
-            if (rows[i].kind == RowKind::Tab)
+            if (PageStart(i))
+            {
                 tabRows.push_back(i);
+                mainTabs += rows[i].kind == RowKind::Tab ? 1 : 0;
+            }
         out.tabCount = static_cast<int>(tabRows.size());
         // Developer-only rows: everything from a DevSection to the next heading/tab.
         std::vector<bool> hidden(n, false);
@@ -2461,7 +2591,7 @@ namespace
         for (int i = 0; i < n; ++i)
         {
             const RowKind k = rows[i].kind;
-            if (k == RowKind::Tab || k == RowKind::Close || k == RowKind::Section)
+            if (k == RowKind::Tab || k == RowKind::SubTab || k == RowKind::Close || k == RowKind::Section)
                 inDev = false;
             else if (k == RowKind::DevSection)
                 inDev = true;
@@ -2484,7 +2614,7 @@ namespace
             for (int j = i + 1; j < n; ++j)
             {
                 const RowKind k = rows[j].kind;
-                if (IsHeading(k) || k == RowKind::Tab || k == RowKind::Close || k == RowKind::ColumnBreak)
+                if (IsHeading(k) || k == RowKind::Tab || k == RowKind::SubTab || k == RowKind::Close || k == RowKind::ColumnBreak)
                     break;
                 if (!hidden[j])
                 {
@@ -2495,6 +2625,44 @@ namespace
             if (!any)
                 hidden[i] = true;
         }
+        // Subtabs with nothing to show go (developer rows off: only those with a changed
+        // row stay), and with one page left the whole bar.
+        out.subBar.assign(tabRows.size(), 0);
+        for (int t = 0; t < out.tabCount;)
+        {
+            int end = t + 1;
+            while (end < out.tabCount && rows[tabRows[end]].kind == RowKind::SubTab)
+                ++end;
+            std::vector<int> shown;   // SubTab rows
+            for (int p = t; p < end; ++p)
+            {
+                const int sub = tabRows[p] + (p == t ? 1 : 0);
+                if (rows[sub].kind != RowKind::SubTab)
+                    continue;
+                bool any = p == t;
+                for (int i = sub + 1; i < n && !any && !PageStart(i) && rows[i].kind != RowKind::Close; ++i)
+                    any = !hidden[i];
+                out.tab[sub] = -2;
+                hidden[sub] = true;   // placed here, not with the page's rows
+                if (any)
+                    shown.push_back(sub);
+            }
+            if (shown.size() > 1)
+            {
+                const int k = static_cast<int>(shown.size());
+                const int w = (kTexW - 80 - (k - 1) * kSubTabGapPx) / k;
+                for (int j = 0; j < k; ++j)
+                {
+                    out.tab[shown[j]] = t;
+                    out.top[shown[j]] = kContentTop;
+                    out.x0[shown[j]] = 40 + j * (w + kSubTabGapPx);
+                    out.x1[shown[j]] = out.x0[shown[j]] + w;
+                }
+                for (int p = t; p < end; ++p)
+                    out.subBar[p] = 1;
+            }
+            t = end;
+        }
         // Folded headings (developer rows on only): their shown rows go, the heading stays.
         if (devRows)
             for (int i = 0; i < n; ++i)
@@ -2504,7 +2672,7 @@ namespace
                 for (int j = i + 1; j < n; ++j)
                 {
                     const RowKind k = rows[j].kind;
-                    if (IsHeading(k) || k == RowKind::Tab || k == RowKind::Close)
+                    if (IsHeading(k) || k == RowKind::Tab || k == RowKind::SubTab || k == RowKind::Close)
                         break;
                     if (k == RowKind::ColumnBreak || hidden[j])
                         continue;
@@ -2512,18 +2680,23 @@ namespace
                     ++out.folded[i];
                 }
             }
-        const int tabW = out.tabCount > 0 ? (kTexW - 80 - (out.tabCount - 1) * kTabGapPx) / out.tabCount : 0;
+        const int tabW = mainTabs > 0 ? (kTexW - 80 - (mainTabs - 1) * kTabGapPx) / mainTabs : 0;
+        int mainTab = 0;
         int contentBottom = kContentTop;
         std::string colLog;   // per tab: left/right column px (log on change)
         for (int t = 0; t < out.tabCount; ++t)
         {
             const int ti = tabRows[t];
-            out.top[ti] = kHeaderPx;
-            out.x0[ti] = 40 + t * (tabW + kTabGapPx);
-            out.x1[ti] = out.x0[ti] + tabW;
+            if (rows[ti].kind == RowKind::Tab)
+            {
+                out.top[ti] = kHeaderPx;
+                out.x0[ti] = 40 + mainTab++ * (tabW + kTabGapPx);
+                out.x1[ti] = out.x0[ti] + tabW;
+            }
+            const int top0 = kContentTop + (out.subBar[t] ? kSubTabPx + 20 : 0);
             const int first = ti + 1;
             int last = first;   // one past this tab's rows
-            while (last < n && rows[last].kind != RowKind::Tab && rows[last].kind != RowKind::Close)
+            while (last < n && !PageStart(last) && rows[last].kind != RowKind::Close)
                 ++last;
             int total = 0;
             for (int i = first; i < last; ++i)
@@ -2555,18 +2728,19 @@ namespace
             }
             if (forced >= 0)
                 split = forced;
-            int y[2] = { kContentTop, kContentTop };
+            int y[2] = { top0, top0 };
             for (int i = first; i < last; ++i)
             {
                 if (hidden[i])
                 {
-                    out.tab[i] = -2;
+                    if (rows[i].kind != RowKind::SubTab)
+                        out.tab[i] = -2;
                     continue;
                 }
                 const int c = i < split ? 0 : 1;
                 // A gap above every heading but a column's first, so a new
                 // section reads as one (user 2026-11-19).
-                if (IsHeading(rows[i].kind) && y[c] > kContentTop)
+                if (IsHeading(rows[i].kind) && y[c] > top0)
                     y[c] += kSectionGapPx;
                 out.tab[i] = t;
                 out.col[i] = c;
@@ -2598,10 +2772,10 @@ namespace
                     }
                 }
             }
-            const int tabBottom = (std::max)({ kContentTop, y[0], y[1] });
+            const int tabBottom = (std::max)({ top0, y[0], y[1] });
             out.tabContent.push_back(tabBottom);
             colLog += std::string(colLog.empty() ? "" : ", ") + rows[ti].label + " " + std::to_string(y[0] - kContentTop)
-                + "/" + std::to_string(y[1] - kContentTop);
+                + "/" + std::to_string(y[1] - kContentTop);   // with the subtab bar
             contentBottom = (std::max)(contentBottom, tabBottom);
         }
         out.contentMax = contentBottom;
@@ -2618,6 +2792,13 @@ namespace
         out.bottom = out.closeTop + kRowPx;
         for (int i = 0; i < n; ++i)
         {
+            if (IsTuneRow(rows[i]))
+            {
+                out.top[i] = 12;
+                out.x0[i] = kTuneX0;
+                out.x1[i] = kTexW - 40;
+                continue;
+            }
             if (r_IsTabReset(rows[i]))
             {
                 out.top[i] = out.closeTop;
@@ -2658,8 +2839,8 @@ namespace
         if (page != kWizWelcome)
             return kWizIntro[page];
         return bmvr::g_LeftHanded
-            ? "A few quick choices to get you started. Point with the left controller and pull its trigger.\nWhich hand holds your gun?"
-            : "A few quick choices to get you started. Point with the right controller and pull its trigger.\nWhich hand holds your gun?";
+            ? "A few quick choices first. Aim at one with your left controller and pull the trigger to pick it.\nWhich hand do you want to shoot with?"
+            : "A few quick choices first. Aim at one with your right controller and pull the trigger to pick it.\nWhich hand do you want to shoot with?";
     }
     struct WizRow { int page; const char* id; const char* help; };   // id = config key, or label of a row without one
     const WizRow kWizRows[] = {
@@ -2672,7 +2853,7 @@ namespace
         { kWizComfort, "FollowScriptedCamera", "On: cutscenes that move the camera move your view too.\nTry off if those scenes feel bad." },
         { kWizComfort, "MenuRoomFront", "On: the main and pause menu open at the front of\nyour play area. Off: they open where you are looking." },
         { kWizGuns, "AimMarker", "Shows where your gun points. Each style above sets its own;\nchange it here if you like." },
-        { kWizGuns, "PickupPointing", "Point a free hand at an item: it glows, and Use takes it.\nWalking over items still picks them up too." },
+        { kWizGuns, "PickupMode", "Grabbing: point a free hand at an item until it glows, press\nUse and it flies to you. Both: walking over it works too." },
         { kWizControls, "Preset", "Ready-made button layouts." },
     };
     // Choice cards; `lines` split at '\n'.
@@ -2873,6 +3054,8 @@ namespace
     bool RowVisible(int index)
     {
         const int t = GetLayout().tab[index];
+        if (Rows()[index].kind == RowKind::SubTab)
+            return g_Wiz < 0 && t >= 0 && t == TabPage(g_Tab);
         return t == -1 || t == g_Tab;
     }
     // Rows that only act while another setting allows it (user, 2026-11-18:
@@ -2892,34 +3075,40 @@ namespace
         using namespace bmvr;
         if (IsGameValueKey(r.key))
             return r.f && *r.f == kEngUnread;   // not read (or the game no longer has it)
+        if (is({ "HevrStretch", "HevrAdaptiveReach" }))
+            return !g_HevrNativeBody || !g_HevrShowArms;
+        if (is({ "HevrTiptoe" }))
+            return !g_HevrNativeBody || !g_HevrBank;
+        if (r.key && std::strncmp(r.key, "Hevr", 4) == 0 && r.b != &g_HevrNativeBody)
+            return !g_HevrNativeBody;
         if (is({ "game_video_fix" }))
-            return GameVideoCount(1) + GameVideoCount(2) == 0;
+            return GameVideoCount(2) == 0;
         if (is({ "AimMarker" }))
             return WizNeedsGunPick();   // the style picked sets it
+        if (is({ "PickupGlow" }))
+            return !PickupGrabOn();
         if (is({ "SnapTurnAngle" }))
             return !g_SnapTurning;
         if (is({ "TurnSpeed" }))
             return g_SnapTurning;
-        if (is({ "LadderBodyFollowsArms", "LadderCentreHead", "LadderGunHand", "LadderHandBack", "LadderHandWrap", "LadderStickClimb", "LadderPullOver" }))
-            return !g_PhysicalLadders;
-        if (is({ "ValveUseButton" }))
-            return !g_PhysicalValves && !g_PhysicalLevers;
+        if (is({ "LadderBodyFollowsArms", "LadderCentreHead", "LadderGunHand", "LadderHandBack", "LadderHandWrap", "LadderPullOver" }))
+            return !LaddersByHand();
         if (is({ "ValveHandTurnDeg" }))
-            return !g_PhysicalValves;
-        if (is({ "DoorUseButton", "DoorPushHand", "DoorPushGun", "DoorPushBody", "DoorPushGapHu", "DoorBodyGapHu", "DoorFriction", "DoorDrag", "DoorMaxSpeed", "DoorBarKick", "DoorThrow", "DoorHandSmash" }))
-            return !g_PhysicalDoors;
-        if (is({ "PhysicalXenLevers", "PhysicalTramLever" }))
-            return !g_PhysicalLevers;
+            return !ValvesByHand();
+        if (is({ "DoorPushHand", "DoorPushGun", "DoorPushBody", "DoorPushGapHu", "DoorBodyGapHu", "DoorFriction", "DoorDrag", "DoorMaxSpeed", "DoorBarKick", "DoorThrow", "DoorHandSmash" }))
+            return !DoorsByHand();
+        if (is({ "PhysicalTramLever", "XenLeverLength", "XenLeverBump", "XenLeverGrab" }))
+            return !LeversByHand();
         if (is({ "ButtonFingerStraight", "ButtonThumbCurl", "ButtonPressDepth", "ButtonFingerBaseBend", "ButtonFingerBaseSide", "ButtonFingerBaseTwist", "ButtonFingerMidBend", "ButtonFingerMidSide", "ButtonFingerMidTwist", "ButtonFingerTipBend", "ButtonFingerTipSide", "ButtonFingerTipTwist", "ButtonSlamSpeed" }))
-            return !g_PhysicalSmallButtons;   // charger hand/palm rows (ButtonFlat*, ButtonPalm*) stay: chargers are always on
+            return !ButtonsByHand();   // charger hand/palm rows (ButtonFlat*, ButtonPalm*) stay: chargers are always on
         if (is({ "VentSmashSpeed", "VentSmashDamage" }))
             return !g_PhysicalVents;
-        if (is({ "XenLeverLength", "XenLeverGain" }))
-            return !g_PhysicalLevers || !g_PhysicalXenLevers;
+        if (is({ "PropSmashSpeed", "PropSmashThrowSpeed", "PropSmashLightSpeed" }))
+            return !g_PropSmash;
+        if (is({ "XenLeverTipCm" }))
+            return !LeversByHand() || !g_XenLeverGrab;
         if (is({ "OffhandGunCollision" }))
             return !g_WeaponCollision;
-        if (is({ "FlashlightPitchOffset", "FlashlightYawOffset", "FlashlightHandAheadCm" }))
-            return g_FlashlightFrom >= 1.5f;
         if (is({ "PhysicalCrouchDropCm" }))
             return !g_PhysicalCrouch;
         if (is({ "RoomscaleDeadzoneCm", "RoomscaleLean" }))
@@ -2930,8 +3119,10 @@ namespace
             return !g_Roomscale || !g_RoomscaleLean || !g_RoomscaleCloser;
         if (is({ "DamageFlashStrength" }))
             return !g_DamageFlash;
-        if (is({ "HandHudSize", "HandHudUp", "HandHudForward", "HandHudSide", "HandHudTilt", "HandHudRoll", "AmmoHudLayout", "AmmoHudScale", "HudLeadingZeros" }))
-            return !g_HandHud;
+        if (is({ "HandHudSize", "HandHudUp", "HandHudForward", "HandHudSide", "HandHudTilt", "HandHudRoll", "AmmoHudLayout", "AmmoHudScale", "HudLeadingZeros", "VrWristHud", "hudspot" }))
+            return !g_HandHud || (g_VrWristHud && is({ "HandHudSize", "HandHudUp", "HandHudForward", "HandHudSide", "HandHudTilt", "HandHudRoll", "hudspot" }));
+        if (is({ "VrWristHudLook" }))
+            return !g_HandHud || !g_VrWristHud;
         if (is({ "VrMagDiscard", "VrClipHandPose", "VrClipHandSnap", "VrClipHandRpg", "VrClipHandRpgFlip", "VrReloadGuides", "ShotgunTwoShells", "ChamberPlusOne", "MagSlideIn", "MagCaptureEasy",
                 "CrossbowLeftHandle", "ActionGrabAnyTime", "FastFireAfterReload", "ShotgunSlamFire" }))
             return !g_PhysicalWeapons;
@@ -2953,8 +3144,12 @@ namespace
             return AimMarkerMode() == 0 || !g_VrCrosshairDot;
         if (is({ "VrAimDotWorldGlow", "VrAimDotWorldGlowSize", "VrAimDotWorldContrast", "VrAimDotWorldSolid" }))
             return AimMarkerMode() == 0 || !g_VrCrosshairDot || !g_VrAimDotWorld;
-        if (is({ "VrLaserWidth" }))
+        if (is({ "VrLaserWidth", "VrBeamWorld" }))
             return !AimLaserBeamOn();
+        if (is({ "VrLaserUnderWater", "VrLaserFog" }))
+            return AimMarkerMode() == 0 || !((g_VrAimDotWorld && g_VrCrosshairDot) || (AimLaserBeamOn() && g_VrBeamWorld));
+        if (is({ "VrBeamWorldCore", "VrBeamWorldGlow", "VrBeamWorldGlowSize", "VrBeamWorldHaze", "VrBeamWorldHazeCm", "VrBeamWorldDust", "VrBeamWorldDustSize", "VrBeamWorldDustLight", "VrBeamWorldDrift" }))
+            return !AimLaserBeamOn() || !g_VrBeamWorld;
         if (is({ "LastShotHapticStrength" }))
             return g_LastShotHaptic < 0.5f;
         if (is({ "DryFireHapticStrength" }))
@@ -2979,6 +3174,9 @@ namespace
         const Layout& l = GetLayout();
         const bool wiz = g_Wiz >= 0;   // no tab bar, Reset or Close there
         const int c = px < kColW ? 0 : 1;
+        for (int i = static_cast<int>(rows.size()) - 1; i >= 0 && !wiz && py < kHeaderPx && TuneNow(); --i)
+            if (IsTuneRow(rows[i]))
+                return px >= l.x0[i] && px < l.x1[i] && py >= l.top[i] && py < l.top[i] + kTuneH ? i : -1;
         // Bottom bar, far left: "Reset tab" (only while something on the tab is changed).
         for (int i = static_cast<int>(rows.size()) - 1; i >= 0 && !wiz; --i)
             if (r_IsTabReset(rows[i]))
@@ -2996,6 +3194,12 @@ namespace
                     continue;
                 const int h = k == RowKind::Tab ? kTabPx : kRowPx;
                 if (px >= l.x0[i] && px < l.x1[i] && py >= l.top[i] && py < l.top[i] + h)
+                    return i;
+                continue;
+            }
+            if (k == RowKind::SubTab)
+            {
+                if (RowVisible(i) && px >= l.x0[i] && px < l.x1[i] && py >= l.top[i] && py < l.top[i] + kSubTabPx)
                     return i;
                 continue;
             }
@@ -3117,7 +3321,7 @@ namespace
     bool RowHoldResets(const Row& r)
     {
         if (const int gv = GameVideoIndex(r.key); gv >= 0)
-            return GameVideoLevel(gv) > 0;
+            return GameVideoLevel(gv) > 0 || (g_GameVideo[gv].value != kEngUnread && g_GameVideo[gv].value > g_GameVideo[gv].rec + 0.5f);
         return r.kind != RowKind::Preset && RowChanged(r);
     }
     // The default as the row would show it ("OFF", "0.25", "Double", "Jump").
@@ -3161,7 +3365,7 @@ namespace
             const Row& r = rows[i];
             if (r.kind == RowKind::Close)
                 break;
-            if (r.kind == RowKind::Tab)
+            if (PageStart(i))
             {
                 if (++t > tab)
                     break;
@@ -3182,7 +3386,7 @@ namespace
             const Row& r = rows[i];
             if (r.kind == RowKind::Close)
                 break;
-            if (r.kind == RowKind::Tab)
+            if (PageStart(i))
             {
                 if (++t > tab)
                     break;
@@ -3296,88 +3500,7 @@ namespace
         g_Gfx = PanelGfx{};
     }
 
-    // GDI canvas: top-down 32-bit DIB.
-    struct Canvas
-    {
-        HDC dc = nullptr;
-        HBITMAP bmp = nullptr;
-        HGDIOBJ old = nullptr;
-        uint32_t* px = nullptr;
-        int w = 0, h = 0;
-        Canvas(int width, int height) : w(width), h(height)
-        {
-            BITMAPINFO bi{};
-            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-            bi.bmiHeader.biWidth = width;
-            bi.bmiHeader.biHeight = -height;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
-            dc = CreateCompatibleDC(nullptr);
-            void* bits = nullptr;
-            bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-            px = static_cast<uint32_t*>(bits);
-            if (dc && bmp)
-                old = SelectObject(dc, bmp);
-            SetBkMode(dc, TRANSPARENT);
-        }
-        ~Canvas()
-        {
-            if (dc && old) SelectObject(dc, old);
-            if (bmp) DeleteObject(bmp);
-            if (dc) DeleteDC(dc);
-        }
-        bool ok() const { return dc && bmp && px; }
-        void fill(int x0, int y0, int x1, int y1, COLORREF c)
-        {
-            RECT r{ x0, y0, x1, y1 };
-            HBRUSH b = CreateSolidBrush(c);
-            FillRect(dc, &r, b);
-            DeleteObject(b);
-        }
-        int textWidth(const char* s, int height, bool bold)
-        {
-            HFONT f = CreateFontA(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-                ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, "Arial");
-            HGDIOBJ of = SelectObject(dc, f);
-            SIZE sz{};
-            GetTextExtentPoint32A(dc, s, static_cast<int>(std::strlen(s)), &sz);
-            SelectObject(dc, of);
-            DeleteObject(f);
-            return sz.cx;
-        }
-        void text(const char* s, int x0, int y0, int x1, int y1, COLORREF c, int height, bool bold, UINT align)
-        {
-            HFONT f = CreateFontA(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-                ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, "Arial");
-            HGDIOBJ of = SelectObject(dc, f);
-            SetTextColor(dc, c);
-            RECT r{ x0, y0, x1, y1 };
-            DrawTextA(dc, s, -1, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, of);
-            DeleteObject(f);
-        }
-        // GDI leaves alpha undefined; the whole panel gets one opacity.
-        void setAlpha(uint8_t a)
-        {
-            GdiFlush();
-            for (int i = 0; i < w * h; ++i)
-                px[i] = (px[i] & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24);
-        }
-        void setAlpha(uint8_t a, const RECT& r)
-        {
-            GdiFlush();
-            const int x0 = (std::max)(0, static_cast<int>(r.left)), x1 = (std::min)(w, static_cast<int>(r.right));
-            for (int y = (std::max)(0, static_cast<int>(r.top)); y < (std::min)(h, static_cast<int>(r.bottom)); ++y)
-                for (int x = x0; x < x1; ++x)
-                {
-                    uint32_t& p = px[static_cast<size_t>(y) * w + x];
-                    p = (p & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24);
-                }
-        }
-    };
+    using bmvr::Canvas;
 
     // Hover-only repaints (2026-11-27 handover: a full repaint per hover change
     // cost ~41 ms on the render thread on the DEBUG tab): body-texture rects
@@ -3396,22 +3519,6 @@ namespace
             if (RectsOverlap(c, r))
                 return true;
         return false;
-    }
-
-    bool Upload(IDirect3DDevice9* device, const Canvas& c, IDirect3DTexture9*& sys, IDirect3DTexture9*& gpu)
-    {
-        if (!sys && FAILED(device->CreateTexture(c.w, c.h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, nullptr)))
-            return false;
-        if (!gpu && FAILED(device->CreateTexture(c.w, c.h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &gpu, nullptr)))
-            return false;
-        D3DLOCKED_RECT lr{};
-        if (FAILED(sys->LockRect(0, &lr, nullptr, 0)))
-            return false;
-        for (int y = 0; y < c.h; ++y)
-            std::memcpy(static_cast<uint8_t*>(lr.pBits) + static_cast<size_t>(y) * lr.Pitch,
-                c.px + static_cast<size_t>(y) * c.w, static_cast<size_t>(c.w) * 4u);
-        sys->UnlockRect(0);
-        return SUCCEEDED(device->UpdateTexture(sys, gpu));
     }
 
     // Panel canvases, kept between repaints while the panel is open. Each
@@ -3597,10 +3704,10 @@ namespace
         {
             const int heavy = GameVideoCount(2), notes = GameVideoCount(1);
             if (heavy > 0)
-                return std::to_string(heavy) + (heavy == 1 ? " option is" : " options are") + " too heavy for VR";
+                return std::to_string(heavy) + (heavy == 1 ? " option costs" : " options cost") + " a lot";
             if (GameVideoNeedsRestart())
                 return "Restart the game to finish";
-            return notes > 0 ? "Yes, one tip below" : "Yes";
+            return notes > 0 ? "Nothing heavy, one tip below" : "Nothing heavy";
         }
         if (r.fmt && std::strcmp(r.fmt, "haptic_test") == 0)
             return bmvr::HapticTestStatusText();
@@ -3617,6 +3724,16 @@ namespace
         else
             _snprintf(buf, sizeof(buf) - 1, "%d gameplay, %d debug", game, debug);
         return buf;
+    }
+
+    // Opens a list to pick from: an arrow down, as "<" / ">" step through the values (user 2026-12-24).
+    void PaintOpensList(Canvas& c, int cx, int cy, COLORREF ink)
+    {
+        for (int i = 0; i < 10; ++i)
+        {
+            c.fill(cx - 11 + i, cy - 6 + i, cx - 7 + i, cy - 3 + i, ink);
+            c.fill(cx + 7 - i, cy - 6 + i, cx + 11 - i, cy - 3 + i, ink);
+        }
     }
 
     // One card: amber head, then a line per CardLine (fixed lines dim, the
@@ -3647,7 +3764,7 @@ namespace
             const COLORREF ink = hv ? RGB(0, 0, 0) : ln.fixed ? kDim : ln.changed ? kAmber : kText;
             c.text(text.c_str(), tx0, ly0, tx1, ly1, ink, fontPx, !ln.fixed, DT_LEFT);
             if (!ln.fixed)
-                c.text(">", cx1 - 44, ly0, cx1 - 14, ly1 - 2, hv ? RGB(0, 0, 0) : kDim, 28, true, DT_CENTER);
+                PaintOpensList(c, cx1 - 29, (ly0 + ly1) / 2, hv ? RGB(0, 0, 0) : kDim);
         }
     }
 
@@ -3782,8 +3899,37 @@ namespace
         b.y1 += kFigDy;
         return b;
     }
+    // Where a grab area sits (dragged by its hologram), not what it does.
+    bool IsGesturePosRow(const Row& r)
+    {
+        return r.f && ((r.f >= &bmvr::g_GestureZoneCm[0][0] && r.f <= &bmvr::g_GestureZoneCm[bmvr::kGestureZoneCount - 1][2])
+            || r.f == &bmvr::g_GestureHipUpCm[0] || r.f == &bmvr::g_GestureHipUpCm[1]);
+    }
+    bool IsGesturePosReset(const Row& r)
+    {
+        return r.kind == RowKind::Button && r.fmt && std::strcmp(r.fmt, "gesture_pos_default") == 0;
+    }
+    // The figure's "Reset area positions" row while an area was moved, else -1.
+    int GesturePosResetRow()
+    {
+        const auto& rows = Rows();
+        int row = -1;
+        bool moved = false;
+        for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+        {
+            if (IsGesturePosReset(rows[i]))
+                row = i;
+            else if (IsGesturePosRow(rows[i]))
+                moved = moved || RowChanged(rows[i]);
+        }
+        return moved ? row : -1;
+    }
+    // Under the right column's cards; the note below it goes to y + 90.
+    constexpr int kPosResetY = 866, kPosResetH = 50;
     bool IsGestureSlotRow(const Row& r)
     {
+        if (IsGesturePosReset(r))
+            return true;
         if (!r.f)
             return false;
         for (int z = 0; z < bmvr::kGestureZoneCount; ++z)
@@ -3792,9 +3938,7 @@ namespace
         for (int z = 0; z < bmvr::kGestureWeaponZoneCount; ++z)
             if (r.f == &bmvr::g_GestureRight[z])
                 return true;
-        if (r.f >= &bmvr::g_GestureZoneCm[0][0] && r.f <= &bmvr::g_GestureZoneCm[bmvr::kGestureZoneCount - 1][2])
-            return true;
-        return r.f == &bmvr::g_GestureHipUpCm[0] || r.f == &bmvr::g_GestureHipUpCm[1];
+        return IsGesturePosRow(r);
     }
     struct GestureCard
     {
@@ -3864,6 +4008,8 @@ namespace
                 if (ly >= y && ly < y + kCardLinePx && !c.lines[k].fixed)
                     return c.lines[k].row;
             }
+        if (rightSide && ly >= kPosResetY && ly < kPosResetY + kPosResetH)
+            return GesturePosResetRow();
         return -1;
     }
     bool GestureZoneOn(int z)
@@ -4027,6 +4173,13 @@ namespace
                 SelectObject(dc, op);
                 DeleteObject(pen);
             }
+            // How a Dynamic holster works, while one is set (user 2026-12-23).
+            bool dynamicZone = false;
+            for (int z = 0; z < bmvr::kGestureWeaponZoneCount; ++z)
+                dynamicZone = dynamicZone || std::lround(bmvr::g_GestureRight[z]) == bmvr::kGestureDynamic;
+            if (dynamicZone && bmvr::g_DynamicHolsterLongSwap)
+                c.text("Dynamic holsters: short grip draws the weapon, hold grip to put the one in your hand there",
+                    40, top + kGestureFigureH - 84, kTexW - 40, top + kGestureFigureH - 44, kText, 32, false, DT_CENTER);
             // Manual reload with no zone set to Ammo: no way to reload.
             bool ammoZone = false;
             for (int z = 0; z < bmvr::kGestureZoneCount; ++z)
@@ -4037,6 +4190,15 @@ namespace
                     40, top + kGestureFigureH - 34, kTexW - 40, top + kGestureFigureH, kAlert, 28, true, DT_CENTER);
         }
         const int cx0 = rightSide ? kGCardR0 : kGCardL0, cx1 = cx0 + kGCardW;
+        if (const int reset = rightSide ? GesturePosResetRow() : -1; reset >= 0)
+        {
+            const bool hv = hoverRow == reset, armed = g_ZoneResetArmedAt != 0;
+            const int y0 = top + kPosResetY, y1 = y0 + kPosResetH;
+            c.fill(cx0, y0, cx1, y1, hv ? kBtnHover : RGB(26, 31, 38));
+            c.text(armed ? "Click again to reset positions" : Rows()[reset].label, cx0 + 10, y0, cx1 - 10, y1,
+                hv ? RGB(0, 0, 0) : armed ? kAmber : kDim, 28, armed, DT_CENTER);
+            c.text("Only where the areas are. What they do stays.", cx0, y1 + 4, cx1, y1 + 40, kDim, 24, false, DT_CENTER);
+        }
         for (const GestureCard& card : GestureCards(rightSide))
         {
             PaintCard(c, cx0, cx1, top + card.y0, top + card.y1, card.head, card.lines, hoverRow);
@@ -4078,6 +4240,10 @@ namespace
         const Layout& l = GetLayout();
         if (r.kind == RowKind::Tab)   // with the missing-hooks frame
             return RECT{ l.x0[i] - 6, l.top[i] - 2, l.x1[i] + 6, l.top[i] + kTabPx + 6 };
+        if (r.kind == RowKind::SubTab)
+            return RECT{ l.x0[i], l.top[i], l.x1[i], l.top[i] + kSubTabPx };
+        if (IsTuneRow(r))
+            return RECT{ l.x0[i], l.top[i], l.x1[i], l.top[i] + kTuneH };
         if (r_IsTabReset(r))          // with the "+N dev rows changed" note
             return RECT{ l.x0[i], l.top[i], l.x1[i] + 340, l.top[i] + kRowPx };
         if (r.kind == RowKind::Close)
@@ -4121,7 +4287,8 @@ namespace
         if (hover >= static_cast<int>(rows.size()) || g_PickerRow >= 0)
             return false;
         const Row& r = rows[hover];
-        const bool always = r.kind == RowKind::Tab || r.kind == RowKind::Close || r_IsTabReset(r);
+        const bool always = r.kind == RowKind::Tab || r.kind == RowKind::Close || r.kind == RowKind::SubTab
+            || r_IsTabReset(r) || IsTuneRow(r);
         if (!always && (GetLayout().tab[hover] != g_Tab || r.kind == RowKind::BindPicture || r.kind == RowKind::GestureFigure
             || IsGestureSlotRow(r)))
             return false;
@@ -4157,26 +4324,34 @@ namespace
         const Row& r = Rows()[i];
         const int x1 = x + kMinusX0 - (r.kind == RowKind::Bind ? 130 : 10);
         const int gv = GameVideoIndex(r.key), level = GameVideoLevel(gv);
-        if (level > 0 && !(hover && i == g_ResetHoldRow && g_ResetHoldStep > 0))
+        const char* cost = GameVideoCost(gv);
+        if (*cost && !(hover && i == g_ResetHoldRow && g_ResetHoldStep > 0))
         {
-            // Name over what we recommend; too heavy with the warning sign.
+            // Name over what the level costs; heavy with the warning sign.
             const int lx = level == 2 ? x + 92 : x + 40;
             if (level == 2)
                 PaintWarnSign(c, x + 40, y0 + 12, 40);
             c.text(label, lx, y0, x1, y0 + 38, ink, 30, level == 2, DT_LEFT);
-            const std::string sub = gv == kGvLights && g_GameTerrainHeavy && g_GameVideo[gv].value <= g_GameVideo[gv].rec
-                ? std::string("Terrain still on a heavy level") : "Recommended: " + RowDefaultText(r);
-            c.text(sub.c_str(), lx, y0 + 32, x1, y1 - 2, kText, 24, false, DT_LEFT);
+            int px = 24;
+            while (px > 18 && c.textWidth(cost, px, false) > x1 - lx)
+                px -= 2;
+            c.text(cost, lx, y0 + 32, x1, y1 - 2, kText, px, false, DT_LEFT);
             return;
         }
         if (!hover || !RowHoldResets(r))
         {
-            c.text(label, x + 40, y0, x + kMinusX0 - 10, y1, ink, 34, false, DT_LEFT);
+            int px = 34;   // long names get a smaller font instead of being cut off
+            while (px > 22 && c.textWidth(label, px, false) > kMinusX0 - 50)
+                px -= 2;
+            c.text(label, x + 40, y0, x + kMinusX0 - 10, y1, ink, px, false, DT_LEFT);
             return;
         }
         if (i == g_ResetHoldRow && g_ResetHoldStep > 0)
             c.fill(x + 32, y0 + 4, x + 32 + (x1 - x - 32) * g_ResetHoldStep / kResetHoldSteps, y1 - 4, RGB(120, 84, 0));
-        c.text(label, x + 40, y0, x1, y0 + 36, ink, 30, false, DT_LEFT);
+        int px = 30;
+        while (px > 20 && c.textWidth(label, px, false) > x1 - x - 40)
+            px -= 2;
+        c.text(label, x + 40, y0, x1, y0 + 36, ink, px, false, DT_LEFT);
         c.text(("Hold: reset to " + RowDefaultText(r)).c_str(), x + 40, y0 + 32, x1, y1 - 2, kText, 26, false, DT_LEFT);
     }
 
@@ -4263,6 +4438,9 @@ namespace
                 lines(l.what, 780, c.w - 40, y + 32, 42, 34, false, kText, DT_LEFT);
                 y += 128;
             }
+            // A last word from us, in the open space above "Start playing" (user 2026-12-24).
+            lines("Black Mesa is the amazing work of Crowbar Collective. Thank you for bringing it to life!\nThis VR mod is made by fans, out of love for the Half-Life universe.\nWe hope you enjoy playing it as much as we enjoy making it!",
+                40, c.w - 40, (y + GetLayout().closeTop) / 2, 56, 40, true, kAmber, DT_CENTER);
         }
     }
 
@@ -4290,19 +4468,22 @@ namespace
             // Tab bar: active tab amber, the others like buttons.
             c.fill(40, kHeaderPx + kTabPx + 4, c.w - 40, kHeaderPx + kTabPx + 8, kAmber);
             // Column divider.
-            c.fill(kColW - 2, kContentTop, kColW + 2, l.closeTop - 8, RGB(90, 70, 20));
+            const bool subs = g_Tab >= 0 && g_Tab < static_cast<int>(l.subBar.size()) && l.subBar[g_Tab];
+            c.fill(kColW - 2, kContentTop + (subs ? kSubTabPx + 20 : 0), kColW + 2, l.closeTop - 8, RGB(90, 70, 20));
         }
         const auto& rows = Rows();
-        int tabIndex = 0;
+        int page = -1;
+        const int shownTab = TabPage(g_Tab);
         for (int i = 0; i < static_cast<int>(rows.size()); ++i)
         {
+            page += PageStart(i) ? 1 : 0;
             const Row& r = rows[i];
             const bool hover = (i == hoverRow);
-            if (wiz >= 0 && (r.kind == RowKind::Tab || r.kind == RowKind::Close || r_IsTabReset(r)))
+            if (wiz >= 0 && (r.kind == RowKind::Tab || r.kind == RowKind::Close || r.kind == RowKind::SubTab || r_IsTabReset(r) || IsTuneRow(r)))
                 continue;
             if (r.kind == RowKind::Tab)
             {
-                const bool active = (tabIndex++ == g_Tab);
+                const bool active = page == shownTab;
                 if (clip)
                 {
                     const RECT pr = RowPaintRect(i);
@@ -4330,12 +4511,43 @@ namespace
                 while (tabPx > 22 && c.textWidth(tabText, tabPx, true) > l.x1[i] - l.x0[i] - 36)
                     tabPx -= 2;
                 c.text(tabText, l.x0[i], y0 + 4, l.x1[i], y1, active ? RGB(0, 0, 0) : kText, tabPx, true, DT_CENTER);
-                // The game's own video options are too heavy: the warning sign shows from any tab.
+                // One of the game's own video options is heavy: the warning sign shows from any tab.
                 if (std::strcmp(r.label, "GRAPHICS") == 0 && GameVideoCount(2) > 0)
                     PaintWarnSign(c, l.x0[i] + 12, y0 + 18, 40);
                 // Something on this tab differs from the defaults: a dot in the corner.
-                if (TabChangedCount(tabIndex - 1) > 0)
+                int changedPages = 0;
+                for (int p = page; p < static_cast<int>(l.subBar.size()) && TabPage(p) == page; ++p)
+                    changedPages += TabChangedCount(p) > 0 ? 1 : 0;
+                if (changedPages > 0)
                     c.fill(l.x1[i] - 22, y0 + 12, l.x1[i] - 10, y0 + 24, active ? RGB(0, 0, 0) : kAmber);
+                continue;
+            }
+            if (r.kind == RowKind::SubTab)
+            {
+                if (!RowVisible(i))
+                    continue;
+                const bool active = page == g_Tab;
+                const int x0 = l.x0[i], x1 = l.x1[i], y0 = l.top[i], y1 = y0 + kSubTabPx;
+                if (clip && !ClipHits(clip, x0, y0, x1, y1))
+                    continue;
+                c.fill(x0, y0, x1, y1, active ? kAmber : hover ? kRowHover : kBtn);
+                int px = 28;
+                while (px > 18 && c.textWidth(r.label, px, true) > x1 - x0 - 44)
+                    px -= 2;
+                c.text(r.label, x0, y0, x1, y1, active ? RGB(0, 0, 0) : kText, px, true, DT_CENTER);
+                if (TabChangedCount(page) > 0)
+                    c.fill(x1 - 18, y0 + 8, x1 - 8, y0 + 18, active ? RGB(0, 0, 0) : kAmber);
+                continue;
+            }
+            if (IsTuneRow(r))
+            {
+                const TuneTarget* tt = TuneNow();
+                const int x0 = l.x0[i], x1 = l.x1[i], y0 = l.top[i], y1 = y0 + kTuneH;
+                if (!tt || (clip && !ClipHits(clip, x0, y0, x1, y1)))
+                    continue;
+                c.fill(x0, y0, x1, y1, hover ? kBtnHover : kBtn);
+                c.fill(x0, y0, x0 + 8, y1, kDevMark);
+                c.text((std::string("Tune: ") + tt->name).c_str(), x0 + 16, y0, x1 - 8, y1, hover ? RGB(0, 0, 0) : kText, 34, true, DT_CENTER);
                 continue;
             }
             if (clip && (r_IsTabReset(r) || RowVisible(i)))
@@ -4380,6 +4592,8 @@ namespace
             {
                 int tx = x + 40;
                 std::string head = SectionText(r);
+                if (i == g_TuneMark && wiz < 0)
+                    c.fill(x + 16, y0 + 2, x + cw - 16, y1 - 2, RGB(90, 60, 0));
                 if (bmvr::g_PanelDevRows && wiz < 0)
                 {
                     // Fold arrow: right (folded) or down (open), from 2 px strips.
@@ -4452,7 +4666,10 @@ namespace
                 while (fontPx > 20 && c.textWidth(name.c_str(), fontPx, true) > (kPlusX1 - 36 - kMinusX0 + 120) - 16)
                     fontPx -= 2;
                 c.text(name.c_str(), bx0, y0, x + kPlusX1 - 36, y1, hover ? RGB(0, 0, 0) : ink, fontPx, true, DT_CENTER);
-                c.text(">", x + kPlusX1 - 40, y0, x + kPlusX1 - 8, y1 - 2, hover ? RGB(0, 0, 0) : kDim, 30, true, DT_CENTER);
+                if (r.kind == RowKind::Bind)
+                    PaintOpensList(c, x + kPlusX1 - 24, (y0 + y1) / 2, hover ? RGB(0, 0, 0) : kDim);
+                else
+                    c.text(">", x + kPlusX1 - 40, y0, x + kPlusX1 - 8, y1 - 2, hover ? RGB(0, 0, 0) : kDim, 30, true, DT_CENTER);
                 continue;
             }
             if (r.kind == RowKind::Close)
@@ -4514,21 +4731,25 @@ namespace
             // Depends on a setting that is off: everything in kDim, dark buttons.
             const bool dis = RowDisabled(r);
             const bool changed = RowChanged(r);
-            // The game's own option above what VR can take: red, not the amber of a changed setting.
+            // One of the game's own options at a heavy level: red, not the amber of a changed setting.
             const int gameLevel = GameVideoLevel(GameVideoIndex(r.key));
             const COLORREF ink = dis ? kDim : gameLevel == 2 ? RGB(255, 255, 255) : changed || gameLevel == 1 ? kAmber : kText;
             const COLORREF btn = dis ? kDisabledBtn : gameLevel == 2 ? kAlert : kBtn;
             PaintRowLabel(c, i, RowLabelText(r).c_str(), x, y0, y1, ink, hover && !dis);
             if (r.kind == RowKind::Choice || r.kind == RowKind::Preset)
             {
-                // One wide button (the -/+ span); a click picks the next value.
+                // One wide button (the -/+ span): left half = previous value, right half = next, or it opens the list.
                 c.fill(x + kMinusX0, y0 + 10, x + kPlusX1, y1 - 10, hover ? kBtnHover : btn);
-                const std::string name = r.kind == RowKind::Preset ? PresetText(r) : ChoiceText(r);
+                std::string name = r.kind == RowKind::Preset ? PresetText(r) : ChoiceText(r);
                 // Long names ("Headset +10 (default)") get a smaller font instead of spilling over.
-                int fontPx = 30;
-                while (fontPx > 20 && c.textWidth(name.c_str(), fontPx, true) > (kPlusX1 - 36 - kMinusX0) - 16)
-                    fontPx -= 2;
                 const bool steps = RowSteps(r);
+                const int room = (kPlusX1 - 36 - kMinusX0) - (steps ? 36 : 0) - 8;
+                // Still too long: without " (default)" (the amber of a changed row tells it too).
+                if (const size_t def = name.rfind(" (default)"); def != std::string::npos && c.textWidth(name.c_str(), 22, true) > room)
+                    name.resize(def);
+                int fontPx = 30;
+                while (fontPx > 18 && c.textWidth(name.c_str(), fontPx, true) > room)
+                    fontPx -= 2;
                 c.text(name.c_str(), x + kMinusX0 + (steps ? 36 : 0), y0, x + kPlusX1 - 36, y1, hover ? RGB(0, 0, 0) : ink,
                     fontPx, true, DT_CENTER);
                 // Arrow under the pointer drawn bold black, the other one dim.
@@ -4536,8 +4757,11 @@ namespace
                 if (steps)
                     c.text("<", x + kMinusX0 + 8, y0, x + kMinusX0 + 40, y1 - 2,
                         hover && hoverZone == 0 ? RGB(0, 0, 0) : arrowIdle, hover && hoverZone == 0 ? 36 : 30, true, DT_CENTER);
-                c.text(">", x + kPlusX1 - 40, y0, x + kPlusX1 - 8, y1 - 2,
-                    hover && (!steps || hoverZone != 0) ? RGB(0, 0, 0) : arrowIdle, hover && steps && hoverZone == 2 ? 36 : 30, true, DT_CENTER);
+                if (!steps)
+                    PaintOpensList(c, x + kPlusX1 - 24, (y0 + y1) / 2, hover ? RGB(0, 0, 0) : arrowIdle);
+                else
+                    c.text(">", x + kPlusX1 - 40, y0, x + kPlusX1 - 8, y1 - 2,
+                    hover && hoverZone != 0 ? RGB(0, 0, 0) : arrowIdle, hover && hoverZone == 2 ? 36 : 30, true, DT_CENTER);
             }
             else if (r.kind == RowKind::Toggle)
             {
@@ -4869,14 +5093,7 @@ IDirect3DTexture9* VR::SettingsGearTexture(IDirect3DDevice9* device)
         c.fill(0, 0, c.w, c.h, RGB(0, 0, 0));
         c.text("VR", 0, 0, c.w, 92, RGB(255, 255, 255), 84, true, DT_CENTER);
         c.text("SETTINGS", 0, 84, c.w, 124, RGB(255, 255, 255), 30, true, DT_CENTER);
-        // Alpha from brightness: white text on a transparent background.
-        GdiFlush();
-        for (int i = 0; i < c.w * c.h; ++i)
-        {
-            const uint32_t p = c.px[i];
-            const uint32_t a = (std::max)({ p & 0xFF, (p >> 8) & 0xFF, (p >> 16) & 0xFF });
-            c.px[i] = (a << 24) | 0x00FFFFFFu;
-        }
+        c.whiteOnClear();
         IDirect3DTexture9* sys = nullptr;
         if (!Upload(device, c, sys, g_Gfx.gearGpu))
         {
@@ -4994,6 +5211,20 @@ void VR::OpenSettingsPanel()
     g_ResetHoldStep = 0;
     g_DevShownSticky.clear();
     ++g_DevShownGen;
+    // Latest first: what a hand held within the last minute, then the gun.
+    g_TuneAt = 0;
+    g_TuneMark = -1;
+    const bool held = g_TuneHeld.name[0] && GetTickCount() - g_TuneHeldMs < kTuneHeldForMs;
+    g_Tune[0] = held ? g_TuneHeld : g_TuneGun;
+    g_Tune[1] = held ? g_TuneGun : TuneTarget{};
+    // On a subtab that no longer shows (developer rows off, nothing changed there): its tab.
+    if (const int base = TabPage(g_Tab); g_Wiz < 0 && base != g_Tab)
+    {
+        const Layout& l = GetLayout();
+        for (int i = 0; i < static_cast<int>(Rows().size()); ++i)
+            if (Rows()[i].kind == RowKind::SubTab && PageOf(i) == g_Tab && l.tab[i] < 0)
+                g_Tab = base;
+    }
     LatchSettingsPanel();
     m_SettingsOpen = true;
     m_SettingsHover = -1;
@@ -5011,7 +5242,7 @@ void VR::OpenSettingsPanel()
 }
 
 // On every phase change (UpdateVrPhase): log Black Mesa's own video options when they changed (updates,
-// addon switches and quality presets write them), and warn once in the headset while some are too heavy.
+// addon switches and quality presets write them), and warn once in the headset while some are heavy.
 // Never changed by the mod itself: the player decides (user 2026-11-30, 2026-12-22).
 void VR::CheckGameVideoOptions()
 {
@@ -5028,8 +5259,8 @@ void VR::CheckGameVideoOptions()
                 GameVideoLevel(i) == 2 ? "!" : "");
             line += one;
         }
-        Game::logMsg("Game video options%s:%s%s (! = too heavy for VR; phase %s, map %s)", first ? "" : " CHANGED",
-            line.c_str(), g_GameTerrainHeavy ? " full-terrain-blend" : "", VrPhaseName(m_VrPhase), m_CurrentMapName.c_str());
+        Game::logMsg("Game video options%s:%s (! = heavy; phase %s, map %s)", first ? "" : " CHANGED",
+            line.c_str(), VrPhaseName(m_VrPhase), m_CurrentMapName.c_str());
         m_SettingsDirty = true;
     }
     if (GameVideoCount(2) == 0)
@@ -5047,9 +5278,9 @@ void VR::CheckGameVideoOptions()
             names += (names.empty() ? "" : ", ") + std::string(g_GameVideo[i].name);
     if (listed > 3)
         names += " and more";
-    names += "\nFix it in one click: VR settings, GRAPHICS tab";
-    ShowToast("GAME VIDEO OPTIONS TOO HEAVY FOR VR", 12000, names.c_str());
-    Game::logMsg("Game video options: too heavy warning shown (%d)", listed);
+    names += "\nShort on frame rate? Turn them down: VR settings, GRAPHICS tab";
+    ShowToast("SOME VIDEO OPTIONS COST A LOT IN VR", 12000, names.c_str());
+    Game::logMsg("Game video options: warning shown (%d)", listed);
 }
 
 void VR::ResetDevCheatRows()
@@ -5156,6 +5387,8 @@ void VR::OpenSetupWizard(const char* why)
         SaveSettingsPanel();
     g_PickerRow = -1;
     g_WizGunPicked = false;
+    if (const StyleSet* s = FindStyleSet("gunplay"))
+        g_WizOwnStyle = StyleIndex(*s) != s->def || !s->custom->empty();
     WizLayout(0, LayoutWant());   // built before the render thread can see the page
     g_Wiz = 0;
     if (wasOpen)
@@ -5185,7 +5418,7 @@ void VR::ShowSetupWizardPage(int page)
             { bmvr::BindAction::VrSettings, "Opens the VR menu: every setting, also the ones you just picked." },
             { bmvr::BindAction::Pause, "Pause menu: save, load, the game's own options and quit." },
             { bmvr::BindAction::WeaponMenu, "Weapon menu: point at a weapon and let go to take it." },
-            { bmvr::BindAction::Use, "Use: buttons, doors, chargers, picking things up." },
+            { bmvr::BindAction::Use, "Use: items from a distance, and what your hands cannot do themselves." },
         };
         int n = 0;
         for (const auto& l : kLines)
@@ -5308,7 +5541,70 @@ void VR::SettingsPanelFrame(Vector& origin, Vector& fwd, Vector& right, Vector& 
     up = Vector(0.f, 0.f, 1.f);
 }
 
-// Show tab t (0 = GENERAL ... 5 = DEBUG): the tab buttons and the harness
+// What the hands hold, for the panel's "Tune" button (only while it is closed: the
+// panel itself needs the hands). Every frame, cheap.
+void VR::NoteTuneTargets()
+{
+    if (!m_GameplayEligible)
+        return;
+    auto set = [](TuneTarget& t, const char* name, const char* section) {
+        if (std::strcmp(t.name, name) != 0)
+        {
+            _snprintf(t.name, sizeof(t.name) - 1, "%s", name);
+            t.name[sizeof(t.name) - 1] = 0;
+        }
+        t.section = section;
+    };
+    const char *name = nullptr, *section = nullptr;
+    for (int h = 0; h < 2 && !name; ++h)
+    {
+        const ValvePin& p = m_ValvePin[h];
+        if (p.valid)
+        {
+            const bool xen = p.lever && !p.door && bmvr::IsXenLeverModel(p.model);
+            name = p.door ? "door" : p.tram ? "train lever" : p.gun ? "mounted gun" : xen ? "Xen lever"
+                : p.lever ? "lever" : "valve";
+            section = p.door ? "DOORS" : xen ? "XEN LEVERS"
+                : p.lever ? "LEVER GRIP TUNING (SAVED PER LEVER MODEL)" : "VALVE GRIP TUNING (ALL WHEELS)";
+        }
+        else if (m_LadderPin[h].valid)
+        {
+            name = "ladder";
+            section = "LADDER GRIP TUNING (SAVED PER LADDER MODEL)";
+        }
+    }
+    if (name)
+    {
+        set(g_TuneHeld, name, section);
+        g_TuneHeldMs = GetTickCount();
+    }
+    std::string key;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_ControllerMutex);
+        if (m_HasHeldWeapon && !m_EmptyHands)
+            key = m_VmClass.numpadKey;
+    }
+    static const struct { const char *key, *name, *section; } kGuns[] = {
+        { "satchel", "satchel", "SATCHEL HANDS" }, { "rpg", "RPG rocket", "RPG ROCKET IN THE HAND" },
+        { "crossbow", "crossbow scope", "CROSSBOW SCOPE" }, { "mp5", "MP5", nullptr }, { "gauss", "tau", nullptr },
+        { "hgun", "hivehand", nullptr }, { "357", ".357", nullptr }, { "default", "held weapon", nullptr },
+    };
+    const char* const kGunRows = "HELD WEAPON TUNING (SAVED PER WEAPON)";
+    if (key.empty())
+    {
+        g_TuneGun = TuneTarget{};
+        return;
+    }
+    for (const auto& g : kGuns)
+        if (key == g.key)
+        {
+            set(g_TuneGun, g.name, g.section ? g.section : kGunRows);
+            return;
+        }
+    set(g_TuneGun, key.c_str(), kGunRows);
+}
+
+// Show page t (0 = GENERAL ... 5 = DEBUG, then DEBUG's further subtabs): the tab buttons and the harness
 // (VR/paneltab.txt, bm-scenario "paneltab N") both come here.
 void VR::SwitchSettingsTab(int t)
 {
@@ -5316,7 +5612,7 @@ void VR::SwitchSettingsTab(int t)
     const char* label = "?";
     for (const Row& r : Rows())
     {
-        if (r.kind != RowKind::Tab)
+        if (!PageStart(static_cast<size_t>(&r - Rows().data())))
             continue;
         if (tabs == t)
             label = r.label;
@@ -5326,6 +5622,7 @@ void VR::SwitchSettingsTab(int t)
         return;
     const int hBefore = TexH();
     g_Tab = t;
+    g_TuneMark = -1;
     m_SettingsDirty = true;
     // A taller tab (DEBUG with developer rows) moves the panel back to
     // fit, the others come forward again (in the latched frame, like
@@ -5366,7 +5663,10 @@ void VR::UpdateSettingsPanel()
         }
     }
     if (!m_SettingsOpen)
+    {
+        NoteTuneTargets();
         return;
+    }
     // Test aid: VR/paneltab.txt "<n>" switches the open panel to tab n
     // (bm-scenario "paneltab N"; aiming the fake laser at the tab bar was
     // unreliable toward its ends).
@@ -5398,6 +5698,11 @@ void VR::UpdateSettingsPanel()
         CloseSettingsPanel("pause");
         return;
     }
+    if (g_ZoneResetArmedAt && (!GestureTabShown() || GetTickCount() - g_ZoneResetArmedAt > 3000))
+    {
+        g_ZoneResetArmedAt = 0;
+        m_SettingsDirty = true;
+    }
     // GESTURES tab: grab a zone with a grip and move it.
     UpdateGestureZoneDrag(GestureTabShown());
     if (SetPanelController(m_OpenXrLastInputState))
@@ -5407,7 +5712,7 @@ void VR::UpdateSettingsPanel()
             L4D2VR_ControllerFamilyName(g_PanelFamily));
     }
     if (bmvr::g_ControlsPicture && (g_PanelFamily != 0 || g_PanelSystem[0]))
-        bmvr::ctlmodel::Request(g_PanelFamily, g_PanelSystem, kPicW, kPicH);
+        bmvr::ctlmodel::Request(g_PanelFamily, g_PanelSystem);
     Vector origin, fwd, right, up;
     SettingsPanelFrame(origin, fwd, right, up);
 
@@ -5463,12 +5768,17 @@ void VR::UpdateSettingsPanel()
                     // -/+ zones only on number rows; elsewhere the zone
                     // flickered across the pill and repainted every frame.
                     const int cx = px - RowX(r);
-                    if ((Rows()[r].kind == RowKind::Number || RowSteps(Rows()[r])) && !IsGestureSlotRow(Rows()[r]))
+                    // "<" / ">" rows: the button's left half and a margin beside it go back, the right half on. With only
+                    // the 90 px at the "<", a click just beside it went forward (user 2026-12-24, log: x 592).
+                    const bool steps = RowSteps(Rows()[r]) && !IsGestureSlotRow(Rows()[r]);
+                    if (steps)
+                        zone = cx < kMinusX0 - 60 ? 1 : cx < (kMinusX0 + kPlusX1) / 2 ? 0 : 2;
+                    else if (Rows()[r].kind == RowKind::Number && !IsGestureSlotRow(Rows()[r]))
                         zone = (cx >= kMinusX0 && cx < kMinusX1) ? 0 : (cx >= kPlusX0 && cx < kPlusX1) ? 2 : 1;
                     else
                         zone = 1;
                     onLabel = Rows()[r].kind == RowKind::Bind || IsGestureSlotRow(Rows()[r])
-                        || cx < (Rows()[r].kind == RowKind::Toggle ? kPillX0 : kMinusX0);
+                        || cx < (Rows()[r].kind == RowKind::Toggle ? kPillX0 : steps ? kMinusX0 - 60 : kMinusX0);
                 }
             }
         }
@@ -5496,10 +5806,7 @@ void VR::UpdateSettingsPanel()
         auto rowTab = [&](int idx) {
             if (g_Wiz >= 0)
                 return g_Tab;
-            int t = -1;
-            for (int i = 0; i <= idx && i < static_cast<int>(rows.size()); ++i)
-                t += rows[i].kind == RowKind::Tab ? 1 : 0;
-            return t;
+            return PageOf(idx);
         };
         auto lower = [](std::string v) {
             for (char& ch : v)
@@ -5574,7 +5881,7 @@ void VR::UpdateSettingsPanel()
             for (int pass = 0; pass < 2 && found < 0; ++pass)
             for (int i = 0, t = -1; i < static_cast<int>(rows.size()); ++i)
             {
-                if (rows[i].kind == RowKind::Tab)
+                if (PageStart(i))
                     ++t;
                 const Row& rr = rows[i];
                 if (rr.kind == RowKind::Tab || IsHeading(rr.kind) != (pass == 1) || (g_Wiz >= 0 && !RowVisible(i) && !(g_Wiz == kWizControls && rr.kind == RowKind::Bind)
@@ -5588,7 +5895,7 @@ void VR::UpdateSettingsPanel()
                 if (found < 0 || (t == g_Tab && foundTab != g_Tab))
                 {
                     found = i;
-                    foundTab = t;
+                    foundTab = IsTuneRow(rr) || r_IsTabReset(rr) || rr.kind == RowKind::SubTab ? g_Tab : t;
                 }
             }
             s_tcRow = -1;
@@ -5989,10 +6296,18 @@ void VR::UpdateSettingsPanel()
         }
         break;
     case RowKind::Tab:
+    case RowKind::SubTab:
     {
-        int t = 0;
-        for (int i = 0; i < row; ++i)
-            t += Rows()[i].kind == RowKind::Tab ? 1 : 0;
+        // A tab with subtabs opens on the one it was left on (its button again = the first).
+        static std::map<int, int> s_lastPage;   // tab's first page -> page
+        int t = PageOf(row);
+        const int from = TabPage(g_Tab);
+        s_lastPage[from] = g_Tab;
+        if (r.kind == RowKind::Tab && t != from)
+            if (const auto it = s_lastPage.find(t); it != s_lastPage.end())
+                for (int i = 0; i < static_cast<int>(Rows().size()); ++i)
+                    if (Rows()[i].kind == RowKind::SubTab && PageOf(i) == it->second && GetLayout().tab[i] >= 0)
+                        t = it->second;
         if (t != g_Tab)
         {
             SwitchSettingsTab(t);
@@ -6004,6 +6319,29 @@ void VR::UpdateSettingsPanel()
         CloseSettingsPanel("close row");
         return;
     case RowKind::Button:
+        if (IsTuneRow(r))
+        {
+            const TuneTarget* tt = TuneNow();
+            if (!tt)
+                return;
+            int at = -1;
+            for (int i = 0; i < static_cast<int>(Rows().size()) && at < 0; ++i)
+                if (IsHeading(Rows()[i].kind) && std::strcmp(Rows()[i].label, tt->section) == 0)
+                    at = i;
+            Game::logMsg("VR settings: tune %s -> %s (row %d)", tt->name, tt->section, at);
+            if (at < 0)
+                return;
+            // Folded: opened for now, the saved list keeps it (the next fold click saves).
+            if (SectionFolded(Rows()[at].label))
+                ToggleSectionFold(Rows()[at].label);
+            SwitchSettingsTab(PageOf(at));
+            g_TuneMark = at;
+            if (g_Tune[1 - g_TuneAt].name[0])
+                g_TuneAt = 1 - g_TuneAt;   // the button offers the other one next
+            m_SettingsDirty = true;
+            Buzz(bmvr::haptics::Ev::PanelClick, GunHandRole());
+            return;
+        }
         // First click arms, a second one within 3 s resets the tab (nothing is lost by a stray click).
         if (r_IsTabReset(r))
         {
@@ -6035,6 +6373,25 @@ void VR::UpdateSettingsPanel()
                 m_SettingsPausedGame = bmvr::g_VrSettingsPause;
                 m_PendingPauseCmd.store(m_SettingsPausedGame ? 1 : 2, std::memory_order_release);
             }
+            break;
+        }
+        // Two clicks, as "Reset tab"; the areas' actions and weapons stay.
+        if (IsGesturePosReset(r))
+        {
+            if (GesturePosResetRow() < 0)
+                return;
+            if (!g_ZoneResetArmedAt)
+            {
+                g_ZoneResetArmedAt = std::max<DWORD>(GetTickCount(), 1u);
+                m_SettingsDirty = true;
+                Buzz(bmvr::haptics::Ev::PanelClick, GunHandRole());
+                return;
+            }
+            g_ZoneResetArmedAt = 0;
+            for (Row& pos : Rows())
+                if (IsGesturePosRow(pos))
+                    *pos.f = RowDefault(pos);
+            Game::logMsg("VR settings: gesture area positions reset");
             break;
         }
         if (r.fmt && std::strcmp(r.fmt, "game_video_fix") == 0)
@@ -6573,311 +6930,6 @@ void VR::DrawSettingsPanel(IDirect3DDevice9* device, int stereoEye, UINT w, UINT
 
 namespace
 {
-    // Usage hints are remembered per playthrough, on disk (user 2026-11-30:
-    // they came back every time the game was started again). VR\
-    // hints_seen.txt (Blue Shift: hints_seen_bshift.txt): "hint <name>
-    // <count>" and "sound <group>" lines; the campaign's first map clears it
-    // (a new game). Names, not numbers, so new hints never shift old counts.
-    const char* const kUsageHintNames[] = {
-        "ChargingHandle", "RackSlide", "Pump", "FlickClose", "TiltDump", "CarryThrow", "MountedFire",
-        "GrabMag", "GrabShell", "GrabRocket", "GrabLoader", "EjectMag", "InsertMag", "GrenadeThrow",
-        "DrawString",
-    };
-    struct HintMemory
-    {
-        bool loaded = false;
-        bool blueShift = false;
-        int shown[64]{};
-        std::vector<std::string> sounded; // groups whose first hint already blipped
-    };
-    HintMemory g_HintMemory;
-
-    std::string HintMemoryFile()
-    {
-        return bmvr::VrFilePath(bmvr::IsBlueShift() ? "hints_seen_bshift.txt" : "hints_seen.txt");
-    }
-
-    void SaveHintMemory()
-    {
-        FILE* f = nullptr;
-        if (fopen_s(&f, HintMemoryFile().c_str(), "wb") != 0 || !f)
-            return;
-        std::fprintf(f, "# Black Mesa VR: usage hints shown this playthrough (a new game clears it).\n");
-        for (size_t i = 0; i < sizeof(kUsageHintNames) / sizeof(kUsageHintNames[0]); ++i)
-            if (g_HintMemory.shown[i] > 0)
-                std::fprintf(f, "hint %s %d\n", kUsageHintNames[i], g_HintMemory.shown[i]);
-        for (const std::string& g : g_HintMemory.sounded)
-            std::fprintf(f, "sound %s\n", g.c_str());
-        std::fclose(f);
-    }
-
-    void LoadHintMemory()
-    {
-        if (g_HintMemory.loaded && g_HintMemory.blueShift == bmvr::IsBlueShift())
-            return;
-        g_HintMemory = HintMemory{};
-        g_HintMemory.loaded = true;
-        g_HintMemory.blueShift = bmvr::IsBlueShift();
-        FILE* f = nullptr;
-        if (fopen_s(&f, HintMemoryFile().c_str(), "rb") != 0 || !f)
-            return;
-        char line[128];
-        int hints = 0;
-        while (std::fgets(line, sizeof(line), f))
-        {
-            char kind[16]{}, name[64]{};
-            int count = 0;
-            const int got = std::sscanf(line, "%15s %63s %d", kind, name, &count);
-            if (got >= 3 && std::strcmp(kind, "hint") == 0)
-            {
-                for (size_t i = 0; i < sizeof(kUsageHintNames) / sizeof(kUsageHintNames[0]); ++i)
-                    if (std::strcmp(name, kUsageHintNames[i]) == 0)
-                    {
-                        g_HintMemory.shown[i] = count;
-                        ++hints;
-                    }
-            }
-            else if (got >= 2 && std::strcmp(kind, "sound") == 0)
-                g_HintMemory.sounded.emplace_back(name);
-        }
-        std::fclose(f);
-        Game::logMsg("Usage hints: %d already shown this playthrough (%s)", hints, HintMemoryFile().c_str());
-    }
-}
-
-void VR::ResetUsageHints(const char* why)
-{
-    LoadHintMemory();
-    const bool blue = g_HintMemory.blueShift;
-    g_HintMemory = HintMemory{};
-    g_HintMemory.loaded = true;
-    g_HintMemory.blueShift = blue;
-    SaveHintMemory();
-    Game::logMsg("Usage hints: reset (%s)", why);
-}
-
-bool VR::ShowUsageHint(UsageHint id, const char* text, int maxPerStart, const char* detail)
-{
-    static_assert(sizeof(kUsageHintNames) / sizeof(kUsageHintNames[0]) == static_cast<size_t>(UsageHint::Count),
-        "a name for every usage hint");
-    const int i = static_cast<int>(id);
-    if (!bmvr::g_VrUsageHints || i < 0 || i >= static_cast<int>(UsageHint::Count))
-        return false;
-    LoadHintMemory();
-    if (g_HintMemory.shown[i] >= maxPerStart)
-        return false;
-    ++g_HintMemory.shown[i];
-    // 3.6 s (user 2026-11-30: 1.8 s went too quickly).
-    ShowToast(text, detail ? 4000 : 3600, detail);
-    m_ToastSmall = !detail;
-    // A short notification blip, like Half-Life: Alyx's hint sound: the HEV
-    // suit's own (hev_vox). Only with a weapon's (or action's) first hint
-    // this playthrough, not with each step after it (user 2026-11-30).
-    char group[32];
-    if (id == UsageHint::GrenadeThrow)
-        strncpy_s(group, "grenade", _TRUNCATE);
-    else if (id == UsageHint::CarryThrow)
-        strncpy_s(group, "carry", _TRUNCATE);
-    else if (id == UsageHint::MountedFire)
-        strncpy_s(group, "mounted", _TRUNCATE);
-    else
-        std::snprintf(group, sizeof(group), "%s", MagReload::Def(MagReload::g_Weapon.load()).name);
-    const bool firstOfGroup = std::find(g_HintMemory.sounded.begin(), g_HintMemory.sounded.end(), group)
-        == g_HintMemory.sounded.end();
-    if (firstOfGroup)
-    {
-        g_HintMemory.sounded.emplace_back(group);
-        if (m_Game)
-            m_Game->PlayUiSound("hev_vox/blip.wav");
-    }
-    SaveHintMemory();
-    Game::logMsg("Usage hint %d: \"%s\"%s (%d/%d this playthrough%s)", i, text, detail ? " + detail line" : "",
-        g_HintMemory.shown[i], maxPerStart, firstOfGroup ? ", blip" : "");
-    return true;
-}
-
-// Usage hints and LOADING in the wrist HUD's 5x7 pixel font (vr_hud_font.h)
-// and its amber, with a dark orange glow round the letters and the reload
-// guides' VHS look: thin scanlines rolling down, the same tape flicker and
-// pulse; new hints type in left to right. One time per frame (both eyes
-// alike), head-locked where the old toast sat.
-void VR::DrawHoloToast(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
-    const Vector& eyeOrig, const Vector& fwd, const Vector& right, const Vector& up)
-{
-    EyeProjection ep;
-    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
-        return;
-    auto project = [&](const Vector& world, float& sx, float& sy, float& rhw) { return ep.Project(world, sx, sy, rhw); };
-    // One time per frame (the HUD's present tick), so both eyes match.
-    const float t = OverlaySeconds();
-    auto hash = [](float n) { const float x = std::sin(n) * 43758.5453f; return x - std::floor(x); };
-
-    const char* text = m_ToastText;
-    const int len = static_cast<int>(std::strlen(text));
-    if (len <= 0)
-        return;
-    const bool loading = std::strcmp(text, "LOADING") == 0;
-    // Same spot as the old toast: 30 units ahead, 5 down, head-locked.
-    const Vector po = HeadDrawOrigin() + fwd * 30.f - up * 5.f;
-    // Cell = one font pixel; advance 6 cells, line pitch 10. Every hint has
-    // the same letter size (user 2026-11-30: long ones came out smaller);
-    // a long one wraps at spaces onto more lines instead.
-    const float cell = loading ? 0.17f : 0.11f;
-    const int maxCols = (std::max)(8, static_cast<int>(16.f / (6.f * cell)));
-    struct Line { int start, count; };
-    Line lines[6]{};
-    int lineCount = 0;
-    for (int pos = 0; pos < len && lineCount < 6;)
-    {
-        while (pos < len && text[pos] == ' ')
-            ++pos;
-        if (pos >= len)
-            break;
-        int end = (std::min)(len, pos + maxCols);
-        if (end < len)
-        {
-            int brk = end;
-            while (brk > pos && text[brk] != ' ')
-                --brk;
-            if (brk > pos)
-                end = brk;
-        }
-        int count = end - pos;
-        while (count > 0 && text[pos + count - 1] == ' ')
-            --count;
-        lines[lineCount++] = { pos, count };
-        pos = end;
-    }
-    if (lineCount == 0)
-        return;
-    const float linePitch = 10.f * cell;
-    const float blockH = (lineCount - 1) * linePitch + 7.f * cell;
-
-    const DWORD now = GetTickCount();
-    const float age = m_ToastStartMs ? (now - m_ToastStartMs) * 0.001f : 1.f;
-    const int left = static_cast<int>(m_ToastUntilMs - now);
-    // LOADING is painted on the eye pair the helper then holds, frozen,
-    // through the load: no fade-in (painted at age 0 it was invisible until
-    // the load ended) and no animation (user 2026-11-30), a still frame of
-    // the same look.
-    const float fadeIn = loading ? 1.f : (std::min)(1.f, age / 0.12f);
-    const float fade = (std::min)(1.f, (std::max)(0.f, left / 400.f)) * fadeIn;
-    const float ta = loading ? 0.f : t;
-    // The reload guides' VHS look, stronger (user 2026-11-30): a deeper tape
-    // flicker, a strong breathing glow, scanlines rolling down through the
-    // letters with a clear dark gap, and now and then one row slipping
-    // sideways like a tracking error.
-    const float flicker = loading ? 1.f : 0.6f + 0.4f * hash(std::floor(ta * 14.f));
-    const float pulse = loading ? 0.6f : 0.5f + 0.5f * std::sin(ta * 4.4f);
-    auto scanline = [&](float v) {
-        // v in font pixels; one thin line per ~1.2 pixels, rolling down.
-        const float x = v / 1.2f - ta * 2.6f;
-        const float d = std::fabs(x - std::floor(x) - 0.5f) * 2.f; // 1 at a line
-        return d > 0.65f ? 1.f : 0.f;
-    };
-    const float slot = std::floor(ta * 6.f);
-    const int slipRow = (!loading && hash(slot * 1.7f) > 0.8f) ? static_cast<int>(hash(slot * 3.1f) * 7.f) : -1;
-    const float slip = (hash(slot * 5.3f) - 0.5f) * 1.6f * cell;
-    // Typing in: ~30 characters a second, line after line.
-    const int shown = loading ? len : static_cast<int>(age * 30.f) + 1;
-
-    // The wrist HUD's colours (amber, or Blue Shift blue) with a dark glow.
-    const bool blue = bmvr::UseBlueHud();
-    struct Rgb { int r, g, b; };
-    const Rgb core = blue ? Rgb{ 64, 168, 255 } : Rgb{ 255, 176, 0 };
-    const Rgb glow = blue ? Rgb{ 10, 50, 150 } : Rgb{ 150, 48, 0 };
-
-    std::vector<MenuVert> quads;
-    quads.reserve(static_cast<size_t>(len) * 35 * 18);
-    bool ok = true;
-    Vector origin = po;
-    auto quad = [&](float u, float v, float qw, float qh, const Rgb& c, float a) {
-        if (a <= 0.003f)
-            return;
-        const int ai = (std::min)(255, static_cast<int>(a * 255.f));
-        const D3DCOLOR col = D3DCOLOR_ARGB(ai, (std::min)(255, c.r), (std::min)(255, c.g), (std::min)(255, c.b));
-        const Vector p[4] = { origin + right * u - up * v, origin + right * (u + qw) - up * v,
-            origin + right * u - up * (v + qh), origin + right * (u + qw) - up * (v + qh) };
-        MenuVert mv[4]{};
-        for (int i = 0; i < 4; ++i)
-        {
-            if (!project(p[i], mv[i].x, mv[i].y, mv[i].rhw))
-            {
-                ok = false;
-                return;
-            }
-            mv[i].color = col;
-        }
-        const int order[6] = { 0, 1, 2, 1, 3, 2 };
-        for (int k : order)
-            quads.push_back(mv[k]);
-    };
-    // Layer: 0 = outer glow, 1 = inner glow, 2 = the letters (three strips
-    // per font pixel, so the scanlines are thinner than the pixels).
-    const float glowA = fade * flicker * (0.65f + 0.7f * pulse);
-    const float letterFlicker = 0.72f + 0.28f * (flicker - 0.6f) / 0.4f;
-    for (int layer = 0; layer < 3 && ok; ++layer)
-    {
-        int typed = 0;
-        for (int ln = 0; ln < lineCount && ok; ++ln)
-        {
-            const Line& L = lines[ln];
-            const float lineW = (L.count * 6.f - 1.f) * cell;
-            origin = po - right * (lineW * 0.5f) + up * (blockH * 0.5f - ln * linePitch);
-            for (int i = 0; i < L.count && ok; ++i, ++typed)
-            {
-                if (typed >= shown)
-                    break;
-                const uint8_t* g = bmvr::HudGlyph5x7(text[L.start + i]);
-                if (!g)
-                    continue;
-                for (int row = 0; row < 7; ++row)
-                {
-                    const float dx = (row == slipRow && ln == static_cast<int>(slot) % lineCount) ? slip : 0.f;
-                    for (int col = 0; col < 5; ++col)
-                    {
-                        if (!(g[row] & (0x10 >> col)))
-                            continue;
-                        const float u = (i * 6.f + col) * cell + dx, v = row * cell;
-                        switch (layer)
-                        {
-                        case 0: { const float e = cell * 1.2f; quad(u - e, v - e, cell + 2.f * e, cell + 2.f * e, glow, 0.11f * glowA); break; }
-                        case 1: { const float e = cell * 0.5f; quad(u - e, v - e, cell + 2.f * e, cell + 2.f * e, glow, 0.22f * glowA); break; }
-                        default:
-                            for (int s3 = 0; s3 < 3; ++s3)
-                            {
-                                // The wrist HUD's own amber at its opacity; the
-                                // scanlines and flicker change only how bright
-                                // it is, so the dark glow under the letters
-                                // never shifts the tone.
-                                const float sv = v + s3 * cell * 0.28f;
-                                const float k = (0.6f + 0.4f * scanline(row + (s3 + 0.5f) / 3.f)) * letterFlicker;
-                                const Rgb c{ static_cast<int>(core.r * k), static_cast<int>(core.g * k), static_cast<int>(core.b * k) };
-                                quad(u, sv, cell * 0.84f, cell * 0.28f, c, (235.f / 255.f) * fade);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (!ok || quads.empty())
-        return;
-    device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-    device->SetTexture(0, nullptr);
-    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-    device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(quads.size() / 3), quads.data(), sizeof(MenuVert));
-}
-
-namespace
-{
     // Grab-zone hologram shaders (GESTURES tab). The vertex shader takes eye
     // space (x right, y up, z ahead, Source units) and projects like the
     // panel's overlay (off-center NDC), with the near plane as clip z, so
@@ -7308,7 +7360,7 @@ void VR::DrawGestureZoneHolograms(IDirect3DDevice9* device, int stereoEye, UINT 
     device->SetRenderState(D3DRS_DESTBLEND, oldDst);
 }
 
-bool VR::FindBoundButton(bmvr::BindAction a, bool holdFirst, const char*& label, int& hand, bool& hold) const
+bool VR::FindBoundButton(bmvr::BindAction a, bool holdFirst, const char*& label, int& hand, bool& hold, bmvr::BindInput* which) const
 {
     const L4D2VROpenXrInputStateDesc& in = m_OpenXrLastInputState;
     const uint32_t family = in.reserved0;
@@ -7338,6 +7390,8 @@ bool VR::FindBoundButton(bmvr::BindAction a, bool holdFirst, const char*& label,
                 label = l;
                 hand = h;
                 hold = wantHold;
+                if (which)
+                    *which = input;
                 return true;
             }
     }
@@ -7393,11 +7447,6 @@ bool VR::BoundButtonPhrase(bmvr::BindAction a, const char* fallback, const char*
 
 void VR::ShowToast(const char* text, DWORD ms, const char* detail)
 {
-    m_ToastSmall = false;
-    // A new message types in again (holographic hints); the same one shown
-    // again while still up keeps going.
-    if (!ToastVisible() || std::strcmp(m_ToastText, text ? text : "") != 0 || m_ToastStartMs == 0)
-        m_ToastStartMs = GetTickCount();
     strncpy_s(m_ToastText, text ? text : "", _TRUNCATE);
     strncpy_s(m_ToastDetail, detail ? detail : "", _TRUNCATE);
     m_ToastUntilMs = GetTickCount() + ms;
@@ -7412,30 +7461,16 @@ void VR::DrawToast(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
     const Vector& eyeOrig, const Vector& fwd, const Vector& right, const Vector& up)
 {
     // Short head-locked message (quick save), slightly below the view centre.
-    {
-        // Test only: BMVR_TEST_TOAST=<text> shows it as a small reload hint
-        // for 10 min from the first frame (headless size checks).
-        static int s_testToast = -1;
-        if (s_testToast < 0)
-        {
-            char v[64]{};
-            s_testToast = GetEnvironmentVariableA("BMVR_TEST_TOAST", v, sizeof(v)) && v[0] ? 1 : 0;
-            if (s_testToast)
-            {
-                ShowToast(v, 600000);
-                m_ToastSmall = true;
-                Game::logMsg("Test toast: \"%s\"", v);
-            }
-        }
-    }
     if (!device || !ToastVisible())
         return;
-    // Usage hints and LOADING: the holographic HUD-font look.
-    if (m_ToastDetail[0] == 0 && (m_ToastSmall || std::strcmp(m_ToastText, "LOADING") == 0))
-    {
-        DrawHoloToast(device, stereoEye, w, h, eyeOrig, fwd, right, up);
+    // Sharp text: it sits partly in the left eye's coarse zone.
+    if (bmvr::g_FoveatedAtStart)
+        bmvr::FoveationSelect(device, 0, m_RenderWidth, m_RenderHeight, 0.5f, 0.5f);
+    EyeProjection ep;
+    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
         return;
-    }
+    if (m_ToastDetail[0] == 0 && std::strcmp(m_ToastText, "LOADING") == 0 && DrawLoadingText(device, ep))
+        return;
     if (g_Gfx.device && g_Gfx.device != device)
         ReleaseGfx();
     g_Gfx.device = device;
@@ -7500,17 +7535,12 @@ void VR::DrawToast(IDirect3DDevice9* device, int stereoEye, UINT w, UINT h,
     }
     if (!g_Gfx.toastGpu)
         return;
-
-    EyeProjection ep;
-    if (!MakeEyeProjection(stereoEye, w, h, eyeOrig, fwd, right, up, ep))
-        return;
     // Both eyes share the head-centred placement, so it fuses at 30 HU.
     const Vector po = HeadDrawOrigin() + fwd * 30.f - up * 5.f;
     const Vector qr = right, qu = up;
-    // Small (reload hints): 4.2 (3.5 was hard to read, user 2026-11-18).
     // hw is per 512 texels, so a wider texture keeps the letter size.
     const float texScale = static_cast<float>(g_Gfx.toastW) / 512.f;
-    const float hw0 = m_ToastSmall ? 4.2f : detail ? 10.f : 6.f;  // warnings: larger, readable
+    const float hw0 = detail ? 10.f : 6.f;  // warnings: larger, readable
     const float hw = hw0 * texScale, hh = hw0 * static_cast<float>(texH) / 512.f;
     const Vector corners[4] = { po - qr * hw + qu * hh, po + qr * hw + qu * hh, po - qr * hw - qu * hh, po + qr * hw - qu * hh };
     const int left = static_cast<int>(m_ToastUntilMs - GetTickCount());

@@ -8,7 +8,8 @@ Full guide, screenshots and bug tracker:
 
 1) What you need
 ----------------
-- Black Mesa on Steam, up to date on the default branch (no beta).
+- Black Mesa on Steam, up to date: the normal version or the public
+  beta, both work.
   On Linux, use the Proton version of the game, not a native build.
 - A PC VR headset with an OpenXR runtime: SteamVR, Meta Link,
   Virtual Desktop (VDXR), WMR and others.
@@ -88,7 +89,8 @@ Grab gestures: reach behind a shoulder, to a hip or (left hand) to your
 forehead and squeeze grip. By default the right hand draws the crowbar
 (right shoulder), pistol (right hip) and MP5 (left hip); the left hand
 quick saves (left shoulder), takes ammo (left hip) and toggles the
-flashlight (forehead).
+flashlight (forehead). The left hip and left shoulder are Dynamic: a short
+grip draws the weapon there, holding grip puts the one in your hand there.
 
 Menus: point the right controller at them and pull the trigger or press
 Cross (A). Circle (B) or Triangle (Y) goes back a page.
@@ -109,9 +111,9 @@ Good to know:
 - Gun feel (Hands & Weapons) sets gun weight, recoil and bullet spread:
   Light, Standard (default), Heavy or Legacy. Gun interaction sets how
   much of a reload you do by hand.
-- Small buttons, valves and power switches work by hand (beta). If you
-  can't reach one, turn it off under General -> Valves, levers and
-  buttons and use the Use button.
+- Doors, valves, levers and buttons work by hand, and the Use button
+  no longer works on them. If you can't reach one, set it to Both
+  under General (Physical interactions, Betas for doors).
 
 Graphics tips:
 - Foveated rendering: Eye-tracked (default). It falls back to the lens

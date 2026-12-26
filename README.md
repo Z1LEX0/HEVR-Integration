@@ -48,9 +48,11 @@ A macOS version lives here: https://github.com/armax9/black-mesa-vr-macos
   Hands & Weapons > Gun interaction > Reload guides. Shotgun shells go in one at a time; **Shotgun: two shells at
   once** (same section) loads pairs.
 - **Grab gestures:** a hand behind a shoulder, at a hip or (left hand) at the forehead + grip. Each zone has a setting
-  per hand: the right hand draws a weapon (default: right shoulder crowbar, right hip pistol, above the left hip MP5;
-  "Dynamic" zones keep what you put away there), the left hand does an action (quick save, flashlight, ammo, quick
+  per hand: the right hand draws a weapon (default: right shoulder crowbar, right hip pistol, left shoulder and above
+  the left hip "Dynamic", the hip starting with the MP5), the left hand does an action (quick save, flashlight, ammo, quick
   load, screenshot into the Steam library, recenter; default: left shoulder quick save, left hip ammo, forehead flashlight).
+  **Dynamic holsters** keep the weapon you put there: a short grip draws it, holding grip puts the one in your hand there
+  instead (an empty zone takes it at once). A weapon with its own fixed zone is never stored in a Dynamic one.
 - **Crowbar swinging** that hits where you swing (HL2VR style); the claw can pull props.
 - **Weapons collide with world (beta):** guns lower or stop at walls, railings, pipes, floors and props, the crowbar stops instead of swinging through, and the hand buzzes on contact. One toggle, on by default.
 - **HL2VR-style weapon wheel** with a hologram look; guns with no ammo at all show red and can still be drawn. Tilt,
@@ -59,18 +61,28 @@ A macOS version lives here: https://github.com/armax9/black-mesa-vr-macos
 - **Crossbow scope you look through:** bring the scope up to your eye and its lens shows a magnified view (about
   2.5-3x) with a crosshair on the bolt's line, shaped like the curved glass; aim is smoothed a little while you look
   through it. Alt-fire still zooms.
-- **Mounted guns** (50 cal, TOW) you steer with your hands.
+- **Mounted guns** (50 cal, TOW) held by their grips: squeeze the grip buttons to take hold, aim with your hands, fire with
+  a trigger, let go to get off.
 - **Ladders that work in VR:** push the stick roughly towards a ladder to get on, also while swimming; no need to
-  face it exactly as the game normally wants. With **Physical ladders** (General tab, on by default) you climb hand
+  face it exactly as the game normally wants. By default (General tab, **Ladders**: By hand) you climb hand
   over hand by the rungs, also on ladders that only appear later (ceiling hatches, fire escapes that drop down) or
   can break.
-- **Per-hand item holding and use.**
-- **Valves and power switches by hand (beta, on by default):** grip a valve wheel and turn it with one or both hands,
-  pull a power switch handle to throw it, or back again (General > Valves, levers and buttons). Long valves turn hand
-  over hand. Other levers (breakers, freezer doors, Xen's
-  stick levers) still work with the Use button for now.
-- **Small buttons by finger (beta, on by default):** point at a keypad, door or elevator button and push it; your index
-  finger points by itself when you get close (same section, **Physical buttons**). Big buttons use the Use button.
+- **Per-hand item holding and use.** You can also walk right up to loose crates, barrels and cans: your body no longer
+  pushes them away before your hands get there.
+- **Valves and power switches by hand (on by default):** grip a valve wheel and turn it with one or both hands,
+  pull a power switch handle to throw it, or back again (General > Physical interactions). Long valves turn hand
+  over hand. Breakers, freezer doors and crane
+  levers work the same way.
+- **Xen's long levers by hand (on by default):** give the lever a good shove with your hand or gun and it goes over, or
+  grip it and push. Same setting as the other levers (**Levers**).
+- **Small buttons by finger (on by default):** point at a keypad, door or elevator button and push it; your index
+  finger points by itself when you get close (same section, **Buttons**). Big red buttons take a smack with your flat
+  hand, blasting plungers are pushed down by their handle, and the round locks on the reactor consoles are turned with
+  your wrist. The Use button no longer presses a button your hand can; set **Buttons** to Both to get it back.
+- **Blue Shift's machines by hand:** grab the throttle handle in the freight engine to drive it (middle is stop, let go
+  and it keeps its speed), and grab a forklift's lever to send the forks up or down.
+- **Doors by hand (beta, on by default):** press a door handle and swing the door open. The Use button does not open
+  these doors; set **Doors** (General > Betas) to Both or Use button if you want it to.
 - **Health and HEV chargers by hand:** rest your palm on one to charge.
 - **Physical carrying:** a prop stays in your hand the way you grabbed it and turns with your hand; swing and open your
   grip to throw it with your hand's speed; heavy props leave slower. Grab it with your free hand to pass it over.
@@ -81,9 +93,10 @@ A macOS version lives here: https://github.com/armax9/black-mesa-vr-macos
 - **Health, suit and ammo on your hands**, an ammo counter on the weapon (with health next to it while both hands hold
   the gun), and a **short red flash over the view when
   you get hit**. HUD style **Standard** or **Compact**, sizes and placement: Hands & Weapons > HUD.
-- **Usage hints:** short messages the first times you carry a prop or take a mounted gun, naming your own alt-fire
-  button, and when a reload step is missing ("PUMP IT"). General tab > Usage hints.
-- **Aim marker and laser:** one preset: off, a red dot only on guns without sights (tau, gluon, crossbow; default), a red dot on every gun, or a red dot with a laser beam.
+- **Usage hints:** a small hologram by your hand the first times something is not plain to see (which button drops the
+  magazine, where the ammo is, how to flick the revolver shut, a mounted gun), with a line to a see-through model of
+  your own controller and the button to press on it. It goes once you have done the step. General tab > Usage hints.
+- **Aim marker and laser:** one preset: off, a red dot only on guns without sights (tau, gluon, crossbow; default), a red dot on every gun, or a red dot with a laser beam. Dot and beam glow in the world itself: water reflects them, and haze and dust light up in the beam.
 - **Flashlight** on the right grip, optionally in the left hand or on the left Square/X button.
 - Snap or smooth turning, crouch while held or toggle, sprint toggle, recenter. Cutscene cameras can take your view
   with them as the scene was made; turn that off if it is too much for your VR legs.
@@ -158,7 +171,7 @@ defaults reach you with each update.
 ## Install
 
 ### What you need
-- **Black Mesa on Steam**, up to date on the default branch (no beta). On **Linux** use the **Proton** version
+- **Black Mesa on Steam**, up to date: the normal version or the public beta, both work. On **Linux** use the **Proton** version
   of the game (Properties → Compatibility), not a native build.
 - A PC VR headset with an **OpenXR runtime**: SteamVR, Meta Link, Virtual Desktop (VDXR), WMR and others.
 - An AMD, NVIDIA or **Intel Arc** graphics card. Arc support is new: confirmed by a player on an Arc B580 (Windows,
@@ -243,14 +256,22 @@ of the mod zip. Put it next to `bms.exe`. It:
   original look.
 
 ### Black Mesa's own video options
-These decide a lot of your frame rate, and a game update or an addon can put them back to heavy levels without telling
-you. You can change them from inside VR: **VR settings, GRAPHICS tab, "Black Mesa video options"**.
-- Options that are too heavy for VR show in **red** with a warning sign and the level we recommend. **"Use recommended
-  settings"** fixes them in one click. It never raises an option you have set lower.
-- Recommended: sun shadows **Off**, dynamic lights **Medium**, dynamic shadows, their detail (memory) and softness
-  **Medium**, god rays **Low**, FXAA **On** (the mod tunes it for the headset). Lower is fine if you run short on frame rate.
+You can change these from inside VR: **VR settings, GRAPHICS tab, "Black Mesa video options"**. Most of them cost little.
+The numbers below are extra time per frame, measured on an RX 9070 standing still in heavy scenes; walking around costs more
+and yours will differ. For comparison: at 90 Hz a whole frame may take 11.1 ms.
+- **Dynamic lights** cost the most on Xen: about 2 ms at High, 3 at Ultra and 6 at Ridiculous, for a small difference in
+  the picture. Medium is a good level; lower gains nothing. High holds up in many places, but drops frames in big areas.
+- **Xen terrain detail** at Full costs about 3 ms on Xen and is hard to see. The game's own menu switches it to Full together
+  with dynamic lights at High; in the VR panel it is a row of its own.
+- **Sun shadows** clearly change the picture outdoors. Potato and Low cost about 1 ms there or less. From High they drop
+  frames in big outdoor areas such as the dam in Surface Tension, with dynamic lights on High as well most of all.
+- **Dynamic shadows** at High can cost 2 ms of processor time more than Medium.
+- **Shadow detail, shadow softness and god rays** made no measurable difference in our tests.
+- Leave **FXAA On**: the mod tunes it for the headset.
+- Only the levels that cost a lot get a warning sign. **"Turn down the heavy ones"** lowers those to what we recommend and
+  leaves the rest alone. A game update or an addon can raise them without telling you, so one warning shows in the headset;
+  turn it off with "Warn about heavy options".
 - Moving dynamic lights between Medium and High needs a game restart to take full effect.
-- One warning shows in the headset while something is too heavy. Turn it off with "Warn when too heavy".
 
 ### In `VR\config.txt` (not in the panel)
 A few settings can only be changed in this file, because they set up the eye images when the game starts.
@@ -273,12 +294,8 @@ text, one `Key=value` per line).
 ## Known issues
 - **Thin lit objects stay jagged even with MSAA 4x** (railings, thin bars). Black Mesa lights the scene in a separate
   pass at 1x that MSAA cannot reach. FXAA softens it.
-- **Odd reflections in door glass and windows** look like Black Mesa's own bugs, not the mod's.
-- **Very heavy outdoor views can still drop below the headset's refresh rate:** the game draws every eye separately,
+- **Very heavy outdoor views can still drop below the headset's refresh rate:** the game draws each eye separately,
   and its render thread is the limit there.
-- **Small buttons and power switches are betas:** if you can't reach one, turn off Physical buttons or Physical
-  levers (General > Valves, levers and buttons) and use the Use button. The small turn-style door buttons on Xen are
-  pushed with a finger, not turned.
 - **Your hands disappear below the water surface** when you reach into water.
 - **Switching to an addon from the game's new menu (Blue Shift, Military, ...) restarts the game:** the game would
   restart its engine in place, which the mod cannot follow, so the mod closes the game and starts it again with the

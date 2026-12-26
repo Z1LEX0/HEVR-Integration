@@ -30,6 +30,12 @@
 # edges at headset resolution. Costs GPU in rooms with big reflective floors.
 #ReflectionRtScale=0.5
 
+# From this many metres above a water surface its reflection shows the world
+# only: no props or characters. From that far up you can hardly see them, and
+# they cost a lot (the dam in Surface Tension). 0 = off: always everything the
+# game's water detail asks for.
+#WaterReflectWorldAboveM=90
+
 # The screen copy shiny floors and wired glass sample (_rt_PowerOfTwoFB) as a
 # fraction of the eye size. At the engine's 1024x1024 the floor next to walls
 # and other floor types shows a blown-up copy of that edge: jagged junctions
@@ -149,8 +155,10 @@
 # the Steam screenshot library, recenter; rest
 # the hand there ~0.25 s until a light buzz, then grip), the right hand takes a
 # weapon (grip right away). Dynamic = the zone keeps the weapon you last put
-# away there. Defaults: left shoulder quick save, left hip ammo, forehead
-# flashlight; right shoulder crowbar, right hip pistol, above the left hip MP5.
+# there: short grip draws it, hold grip to put the one in your hand there.
+# Defaults: left shoulder quick save, left hip ammo, forehead flashlight; right
+# shoulder crowbar, right hip pistol, left shoulder Dynamic, above the left hip
+# Dynamic (starts with the MP5).
 
 # Buttons are set in the VR settings panel (CONTROLS) and saved here as
 # Bind.<controller>.<hand>.<button>[.hold]=<action>. The old switches
@@ -221,29 +229,28 @@
 # HevrRequireEngineWalking=false
 # Visual trims, in game units. Positive backset moves the body backwards.
 # Debug > Show developer rows > HEVR body backset (0.5 HU steps).
-# HevrBodyBackset=3
+# HevrBodyBackset=5.5
 # HevrBodySide=0
 # HevrBodyHeight=0
 # HevrShowArms=true
 # HevrChestClearance=true
 # HevrLadderClearance=true
-# File-only options. Restart after editing. Set HevrNativeBody and HevrBodyTracking
-# to true for the integrated solver. Roomscale uses BMVR's existing controls.
-# Set HevrBank=true only with a locally generated VR/HEVR87.bin (Dev Lab 8.7).
-# HevrBodyTracking=false
+# Debug > Haptics, body > HEVR PLAYER BODY (developer rows) has most of these, live.
+# The body follows the headset (needed for roomscale); false = it hangs on the game's player box.
+# HevrBank=true decodes installed stock animations in memory.
+# HevrBodyTracking=true
 # HevrBank=false
 # HevrStretch=false
 # HevrTiptoe=false
-# Scaling uses the existing fit at HeightOffset=12 cm. Each cm above or below
-# changes effective height by one cm, bounded to 70-130% of the stock model.
-# HevrScale=false
-# Zero uses the latched headset height. Override in cm.
-# HevrHeightCm=0
+# The suit: 0 = Gordon's, 1 = the multiplayer one. The body follows the headset and HeightOffset by itself.
+# HevrSuitModel=0
 # HevrNeutral=false
 # Glove events require WetBlood. Acid uses the HUD damage message.
 # HevrStains=false
-# Optional refinements. Height offset reference is 12 cm.
-# HevrCalibrateHeight=false
+# Experimental gib preflight only: stock physics factory not yet verified.
+# HevrGibs=false
+# HevrGibDiagnostics=false
+# Optional refinements.
 # HevrAdaptiveReach=false
 # HevrShowChestInAir=false
 # HevrRefineBend=false
@@ -251,5 +258,6 @@
 # Your body against loose things (crates, cans, chairs): half its width in cm (default 20).
 # The game uses a box 82 cm wide, which pushes them away before a hand gets there. You still
 # push what you walk into. Walls, doors and people keep the game's box.
-# Only with the developer row "Slim body against props" on (restart the game after switching it).
+# Doors you move by hand stop at the same size. PropBodySlim=false = the game's box for loose things again (restart the game).
+#PropBodySlim=true
 #PropBodyRadiusCm=20
